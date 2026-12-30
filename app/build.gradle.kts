@@ -10,10 +10,18 @@ plugins {
 }
 
 android {
+ packaging {
+ jniLibs {
+ useLegacyPackaging = true
+ }
+ }
   namespace = "com.example"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
+   ndk {
+   abiFilters.add("arm64-v8a")
+   }
     applicationId = "com.aistudio.taptunnel.qwmzrk"
     minSdk = 24
     targetSdk = 36
