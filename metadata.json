@@ -1,0 +1,6 @@
+{
+  "name": "TapTunnel",
+  "description": "Single-tap Android VPN client powered by Psiphon Tunnel Core with instant connect button, region selection, live traffic telemetry, and custom tunnel configuration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

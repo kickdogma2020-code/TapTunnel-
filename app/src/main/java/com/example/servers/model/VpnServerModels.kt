@@ -1,0 +1,278 @@
+package com.example.servers.model
+
+import kotlinx.serialization.Serializable
+
+@Serializable
+enum class VpnProtocol(
+  val displayName: String,
+  val shortTag: String,
+) {
+  VLESS("VLESS", "VLESS"),
+  VMESS("VMess", "VMESS"),
+  TROJAN("Trojan", "TROJAN"),
+  SHADOWSOCKS("Shadowsocks", "SS"),
+  HYSTERIA2("Hysteria2", "HY2"),
+  WIREGUARD("WireGuard", "WG"),
+  OPENVPN("OpenVPN", "OVPN"),
+}
+
+enum class ProtocolFilter(val label: String) {
+  ALL("Все"),
+  VLESS_REALITY("VLESS / Reality"),
+  VMESS("VMess"),
+  TROJAN("Trojan"),
+  SHADOWSOCKS("Shadowsocks"),
+  HYSTERIA2("Hysteria2"),
+  WIREGUARD("WireGuard"),
+  OPENVPN("OpenVPN"),
+}
+
+@Serializable
+data class VpnServer(
+  val id: String,
+  val name: String,
+  val countryCode: String,
+  val countryFlag: String,
+  val protocol: VpnProtocol,
+  val transport: String,
+  val security: String,
+  val host: String,
+  val port: Int,
+  val rawConfig: String,
+  val params: Map<String, String> = emptyMap(),
+  val pingMs: Long? = null,
+  val downloadMbps: Double? = null,
+  val isSpeedTesting: Boolean = false,
+  val isAvailable: Boolean? = null,
+  val isRuRelay: Boolean = false,
+  val sourceLabel: String = "",
+) {
+  val endpointKey: String
+    get() = "${host.trim().lowercase()}:$port"
+
+  val isReality: Boolean
+    get() = security.equals("reality", ignoreCase = true)
+
+  val protocolBadge: String
+    get() = buildString {
+      append(protocol.shortTag)
+      when {
+        isReality -> append(" • REALITY")
+        security.equals("tls", ignoreCase = true) && transport.isNotBlank() && !transport.equals("tcp", ignoreCase = true) -> {
+          append(" • ${transport.uppercase()} • TLS")
+        }
+        security.equals("tls", ignoreCase = true) -> append(" • TLS")
+        transport.isNotBlank() && !transport.equals("tcp", ignoreCase = true) && !transport.equals("udp", ignoreCase = true) -> {
+          append(" • ${transport.uppercase()}")
+        }
+      }
+    }
+
+  fun matchesFilter(filter: ProtocolFilter): Boolean = when (filter) {
+    ProtocolFilter.ALL -> true
+    ProtocolFilter.VLESS_REALITY -> protocol == VpnProtocol.VLESS
+    ProtocolFilter.VMESS -> protocol == VpnProtocol.VMESS
+    ProtocolFilter.TROJAN -> protocol == VpnProtocol.TROJAN
+    ProtocolFilter.SHADOWSOCKS -> protocol == VpnProtocol.SHADOWSOCKS
+    ProtocolFilter.HYSTERIA2 -> protocol == VpnProtocol.HYSTERIA2
+    ProtocolFilter.WIREGUARD -> protocol == VpnProtocol.WIREGUARD
+    ProtocolFilter.OPENVPN -> protocol == VpnProtocol.OPENVPN
+  }
+}
+
+data class SubscriptionFeed(
+  val id: String,
+  val label: String,
+  val urls: List<String>,
+  val isOpenVpnCsv: Boolean = false,
+  val isCustom: Boolean = false,
+)
+
+data class HealthCheckProgress(
+  val checked: Int = 0,
+  val total: Int = 0,
+  val alive: Int = 0,
+  val isRunning: Boolean = false,
+)
+
+data class ServerListUiState(
+  val allCheckedServers: List<VpnServer> = emptyList(),
+  val selectedServer: VpnServer? = null,
+  val selectedFilter: ProtocolFilter = ProtocolFilter.ALL,
+  val searchQuery: String = "",
+  val isFetching: Boolean = false,
+  val isSpeedTesting: Boolean = false,
+  val speedTestChecked: Int = 0,
+  val speedTestTotal: Int = 0,
+  val speedTestStatusMessage: String = "",
+  val fetchStatusMessage: String = "Нажмите «Обновить списки», чтобы загрузить и проверить серверы",
+  val errorMessage: String? = null,
+  val healthProgress: HealthCheckProgress = HealthCheckProgress(),
+  val customSubscriptionUrls: List<String> = emptyList(),
+  val openVpnEnabled: Boolean = true,
+  val lastUpdatedMillis: Long? = null,
+  val totalParsedCount: Int = 0,
+  val succeededSources: Int = 0,
+  val totalSources: Int = 0,
+) {
+  val visibleServers: List<VpnServer>
+    get() {
+      val query = searchQuery.trim().lowercase()
+      return allCheckedServers
+        .asSequence()
+        .filter { it.isAvailable == true && it.pingMs != null }
+        .filter { it.matchesFilter(selectedFilter) }
+        .filter { server ->
+          if (query.isEmpty()) true
+          else {
+            server.name.lowercase().contains(query) ||
+              server.host.lowercase().contains(query) ||
+              server.countryCode.lowercase().contains(query) ||
+              server.protocolBadge.lowercase().contains(query)
+          }
+        }
+        .sortedWith(
+          compareBy<VpnServer> { it.isRuRelay || it.countryCode.equals("RU", ignoreCase = true) }
+            .thenByDescending { it.downloadMbps != null }
+            .thenByDescending { it.downloadMbps ?: -1.0 }
+            .thenBy { it.pingMs ?: Long.MAX_VALUE },
+        )
+        .toList()
+    }
+
+  val bestForeignServer: VpnServer?
+    get() = allCheckedServers
+      .asSequence()
+      .filter { it.isAvailable == true && it.pingMs != null }
+      .filter { !it.isRuRelay && !it.countryCode.equals("RU", ignoreCase = true) }
+      .filter { it.protocol != VpnProtocol.OPENVPN }
+      .sortedWith(
+        compareByDescending<VpnServer> { it.downloadMbps != null }
+          .thenByDescending { it.downloadMbps ?: -1.0 }
+          .thenBy { it.pingMs ?: Long.MAX_VALUE },
+      )
+      .firstOrNull()
+}
+
+object CountryFlagResolver {
+  private val keywordToCode: List<Pair<String, String>> = listOf(
+    "germany" to "DE", "frankfurt" to "DE", "германи" to "DE", "de-" to "DE",
+    "netherlands" to "NL", "amsterdam" to "NL", "нидерланд" to "NL", "holland" to "NL",
+    "united states" to "US", "usa" to "US", "america" to "US", "new york" to "US",
+    "los angeles" to "US", "miami" to "US", "chicago" to "US", "dallas" to "US",
+    "ashburn" to "US", "сша" to "US",
+    "united kingdom" to "GB", "london" to "GB", "england" to "GB", "uk-" to "GB",
+    "britain" to "GB", "великобритан" to "GB",
+    "france" to "FR", "paris" to "FR", "франци" to "FR",
+    "switzerland" to "CH", "zurich" to "CH", "geneva" to "CH", "швейцари" to "CH",
+    "sweden" to "SE", "stockholm" to "SE", "швеци" to "SE",
+    "finland" to "FI", "helsinki" to "FI", "финлянд" to "FI",
+    "poland" to "PL", "warsaw" to "PL", "польш" to "PL",
+    "turkey" to "TR", "istanbul" to "TR", "турци" to "TR",
+    "japan" to "JP", "tokyo" to "JP", "osaka" to "JP", "япони" to "JP",
+    "singapore" to "SG", "сингапур" to "SG",
+    "canada" to "CA", "toronto" to "CA", "montreal" to "CA", "канад" to "CA",
+    "russia" to "RU", "moscow" to "RU", "росси" to "RU",
+    "korea" to "KR", "seoul" to "KR", "коре" to "KR",
+    "hong kong" to "HK", "гонконг" to "HK",
+    "italy" to "IT", "milan" to "IT", "итали" to "IT",
+    "spain" to "ES", "madrid" to "ES", "испани" to "ES",
+    "austria" to "AT", "vienna" to "AT", "австри" to "AT",
+    "norway" to "NO", "oslo" to "NO", "норвег" to "NO",
+    "ireland" to "IE", "dublin" to "IE",
+    "romania" to "RO", "bucharest" to "RO",
+    "czech" to "CZ", "prague" to "CZ",
+    "latvia" to "LV", "riga" to "LV",
+    "lithuania" to "LT", "vilnius" to "LT",
+    "estonia" to "EE", "tallinn" to "EE",
+    "kazakhstan" to "KZ", "almaty" to "KZ", "казахстан" to "KZ",
+    "ukraine" to "UA", "kyiv" to "UA", "украин" to "UA",
+    "brazil" to "BR", "india" to "IN", "australia" to "AU", "sydney" to "AU",
+    "uae" to "AE", "dubai" to "AE", "оаэ" to "AE",
+    "israel" to "IL", "taiwan" to "TW", "vietnam" to "VN", "thailand" to "TH",
+    "indonesia" to "ID", "iran" to "IR", "belgium" to "BE", "denmark" to "DK",
+    "hungary" to "HU", "bulgaria" to "BG", "serbia" to "RS", "portugal" to "PT",
+    "luxembourg" to "LU", "moldova" to "MD", "georgia" to "GE", "armenia" to "AM",
+  )
+
+  private val isoBracketRegex = Regex("""(?:^|[\s\[\(\|\-_/])([A-Z]{2})(?:$|[\s\]\)\|\-_/\d])""")
+
+  fun resolve(name: String, explicitCountryCode: String = ""): Pair<String, String> {
+    val cleanExplicit = explicitCountryCode.trim().uppercase()
+    if (cleanExplicit.length == 2 && cleanExplicit.all { it in 'A'..'Z' }) {
+      return cleanExplicit to codeToFlag(cleanExplicit)
+    }
+
+    // Check if the name contains a Unicode regional indicator flag pair
+    extractFlagCode(name)?.let { code ->
+      return code to codeToFlag(code)
+    }
+
+    val lower = name.lowercase()
+    for ((keyword, code) in keywordToCode) {
+      if (lower.contains(keyword)) {
+        return code to codeToFlag(code)
+      }
+    }
+
+    // Fallback: look for uppercase ISO-2 tag like [DE] or |US|
+    val match = isoBracketRegex.find(name)
+    if (match != null) {
+      val candidate = match.groupValues[1]
+      if (candidate in VALID_COMMON_CODES) {
+        return candidate to codeToFlag(candidate)
+      }
+    }
+
+    return "UN" to "🌐"
+  }
+
+  private fun extractFlagCode(text: String): String? {
+    var i = 0
+    while (i < text.length) {
+      val cp1 = text.codePointAt(i)
+      val len1 = Character.charCount(cp1)
+      if (cp1 in 0x1F1E6..0x1F1FF && i + len1 < text.length) {
+        val cp2 = text.codePointAt(i + len1)
+        if (cp2 in 0x1F1E6..0x1F1FF) {
+          val c1 = ('A'.code + (cp1 - 0x1F1E6)).toChar()
+          val c2 = ('A'.code + (cp2 - 0x1F1E6)).toChar()
+          return "$c1$c2"
+        }
+      }
+      i += len1
+    }
+    return null
+  }
+
+  fun codeToFlag(countryCode: String): String {
+    val upper = countryCode.trim().uppercase()
+    if (upper.length != 2 || !upper.all { it in 'A'..'Z' }) return "🌐"
+    val first = Character.codePointAt(upper, 0) - 0x41 + 0x1F1E6
+    val second = Character.codePointAt(upper, 1) - 0x41 + 0x1F1E6
+    return String(Character.toChars(first)) + String(Character.toChars(second))
+  }
+
+  fun isRussianServer(countryCode: String, name: String, host: String): Boolean {
+    if (countryCode.equals("RU", ignoreCase = true)) return true
+    val lowerHost = host.trim().lowercase()
+    if (lowerHost.endsWith(".ru") || lowerHost.endsWith(".su") || lowerHost.endsWith(".xn--p1ai")) {
+      return true
+    }
+    val lowerName = name.lowercase()
+    return ruNameKeywords.any { lowerName.contains(it) }
+  }
+
+  private val ruNameKeywords = listOf(
+    "russia", "moscow", "россия", "москва", "санкт-петербург", "питер",
+    "spb", "saint petersburg", "novosibirsk", "новосибирск", "ekaterinburg",
+    "екатеринбург", "kazan", "казань", "🇷🇺", "релей рф", "rf relay",
+  )
+
+  private val VALID_COMMON_CODES = setOf(
+    "US", "DE", "NL", "GB", "UK", "FR", "CH", "SE", "FI", "PL", "TR", "JP",
+    "SG", "CA", "RU", "KR", "HK", "IT", "ES", "AT", "NO", "IE", "RO", "CZ",
+    "LV", "LT", "EE", "KZ", "UA", "BR", "IN", "AU", "AE", "IL", "TW", "VN",
+    "TH", "ID", "IR", "BE", "DK", "HU", "BG", "RS", "PT", "LU", "MD", "GE", "AM",
+  )
+}

@@ -1,0 +1,539 @@
+package com.example.servers.data
+
+import com.example.servers.model.CountryFlagResolver
+import com.example.servers.model.VpnProtocol
+import com.example.servers.model.VpnServer
+import java.net.URLDecoder
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+
+object ConfigParser {
+  private val json = Json {
+    ignoreUnknownKeys = true
+    isLenient = true
+  }
+
+  private val supportedPrefixes = listOf(
+    "vless://",
+    "vmess://",
+    "trojan://",
+    "ss://",
+    "hy2://",
+    "hysteria2://",
+    "wireguard://",
+    "wg://",
+  )
+
+  private val ovpnRemoteRegex = Regex("""^remote\s+([^\s]+)\s+(\d+)""", RegexOption.MULTILINE)
+
+  /**
+   * Parses raw subscription text (plain URI lines or Base64-encoded subscription list)
+   * and returns deduplicated [VpnServer] entries keyed by host:port.
+   */
+  fun parseSubscription(rawContent: String, sourceLabel: String = ""): List<VpnServer> {
+    val trimmed = rawContent.trim()
+    if (trimmed.isEmpty()) return emptyList()
+
+    val decodedText = maybeDecodeBase64Subscription(trimmed)
+    val parsed = decodedText
+      .lineSequence()
+      .map { it.trim() }
+      .filter { it.isNotEmpty() && !it.startsWith("#") && !it.startsWith("//") }
+      .mapNotNull { line -> parseLine(line, sourceLabel) }
+      .toList()
+
+    return deduplicateServers(parsed)
+  }
+
+  /**
+   * Parses the official VPN Gate CSV API (`http://www.vpngate.net/api/iphone/`).
+   */
+  fun parseVpnGateCsv(csvContent: String, sourceLabel: String = "VPN Gate"): List<VpnServer> {
+    val results = mutableListOf<VpnServer>()
+    val lines = csvContent.lineSequence()
+
+    for (rawLine in lines) {
+      val line = rawLine.trim()
+      if (line.isEmpty() || line.startsWith("*") || line.startsWith("#")) continue
+
+      val cols = line.split(',')
+      if (cols.size < 15) continue
+
+      val hostName = cols[0].trim()
+      val ip = cols[1].trim()
+      val countryLong = cols[5].trim()
+      val countryShort = cols[6].trim().uppercase()
+      val ovpnBase64 = cols.last().trim()
+      if (ovpnBase64.length < 32) continue
+
+      val ovpnText = decodeBase64ToString(ovpnBase64) ?: continue
+      if (!ovpnText.contains("remote ") && !ovpnText.contains("<ca>")) continue
+
+      val remoteMatch = ovpnRemoteRegex.find(ovpnText)
+      val host = remoteMatch?.groupValues?.get(1)?.takeIf { it.isNotBlank() } ?: ip
+      val port = remoteMatch?.groupValues?.get(2)?.toIntOrNull() ?: 1194
+      if (host.isBlank() || port !in 1..65535) continue
+
+      val proto = if (ovpnText.contains("proto tcp", ignoreCase = true)) "TCP" else "UDP"
+      val (resolvedCode, flag) = CountryFlagResolver.resolve(countryLong, countryShort)
+      val displayName = buildString {
+        if (countryLong.isNotBlank()) append(countryLong) else append(resolvedCode)
+        if (hostName.isNotBlank()) append(" • ").append(hostName)
+      }
+
+      results += VpnServer(
+        id = "ovpn_${host.lowercase()}_$port",
+        name = displayName,
+        countryCode = resolvedCode,
+        countryFlag = flag,
+        protocol = VpnProtocol.OPENVPN,
+        transport = proto,
+        security = "TLS",
+        host = host,
+        port = port,
+        rawConfig = ovpnText,
+        params = mapOf(
+          "hostName" to hostName,
+          "countryLong" to countryLong,
+          "proto" to proto.lowercase(),
+        ),
+        isRuRelay = CountryFlagResolver.isRussianServer(resolvedCode, displayName, host),
+        sourceLabel = sourceLabel,
+      )
+    }
+
+    return deduplicateServers(results)
+  }
+
+  fun parseLine(rawLine: String, sourceLabel: String = ""): VpnServer? {
+    val line = rawLine.trim()
+    val lower = line.lowercase()
+    return when {
+      lower.startsWith("vless://") -> parseVless(line, sourceLabel)
+      lower.startsWith("vmess://") -> parseVmess(line, sourceLabel)
+      lower.startsWith("trojan://") -> parseTrojan(line, sourceLabel)
+      lower.startsWith("ss://") -> parseShadowsocks(line, sourceLabel)
+      lower.startsWith("hy2://") || lower.startsWith("hysteria2://") -> parseHysteria2(line, sourceLabel)
+      lower.startsWith("wireguard://") || lower.startsWith("wg://") -> parseWireGuard(line, sourceLabel)
+      else -> null
+    }
+  }
+
+  fun deduplicateServers(servers: List<VpnServer>): List<VpnServer> {
+    val byEndpoint = LinkedHashMap<String, VpnServer>(servers.size)
+    for (server in servers) {
+      val key = server.endpointKey
+      val existing = byEndpoint[key]
+      if (existing == null) {
+        byEndpoint[key] = server
+      } else if (existing.name == existing.host && server.name != server.host) {
+        // Prefer the entry with a more descriptive label
+        byEndpoint[key] = server
+      }
+    }
+    return byEndpoint.values.toList()
+  }
+
+  private fun parseVless(uri: String, sourceLabel: String): VpnServer? {
+    val parts = splitUriComponents(uri.removePrefix("vless://").removePrefix("VLESS://")) ?: return null
+    val uuid = parts.userInfo.trim()
+    if (uuid.isEmpty() || parts.host.isEmpty() || parts.port !in 1..65535) return null
+
+    val query = parts.query
+    val transport = (query["type"] ?: query["net"] ?: "tcp").lowercase()
+    val security = (query["security"] ?: "none").lowercase()
+    val displayName = parts.fragment.ifBlank { "${parts.host}:${parts.port}" }
+    val (countryCode, flag) = CountryFlagResolver.resolve(displayName)
+
+    val params = buildMap {
+      put("uuid", uuid)
+      query.forEach { (k, v) -> put(k, v) }
+    }
+
+    return VpnServer(
+      id = "vless_${parts.host.lowercase()}_${parts.port}",
+      name = displayName,
+      countryCode = countryCode,
+      countryFlag = flag,
+      protocol = VpnProtocol.VLESS,
+      transport = transport,
+      security = security,
+      host = parts.host,
+      port = parts.port,
+      rawConfig = uri,
+      params = params,
+      isRuRelay = CountryFlagResolver.isRussianServer(countryCode, displayName, parts.host),
+      sourceLabel = sourceLabel,
+    )
+  }
+
+  private fun parseVmess(uri: String, sourceLabel: String): VpnServer? {
+    val encoded = uri.substringAfter("://").substringBefore("#").trim()
+    val jsonText = decodeBase64ToString(encoded) ?: return null
+    val obj = runCatching { json.parseToJsonElement(jsonText).jsonObject }.getOrNull() ?: return null
+
+    val host = obj.stringValue("add")?.trim().orEmpty()
+    val port = obj.intValue("port") ?: return null
+    val uuid = obj.stringValue("id")?.trim().orEmpty()
+    if (host.isEmpty() || uuid.isEmpty() || port !in 1..65535) return null
+
+    val transport = (obj.stringValue("net") ?: "tcp").lowercase()
+    val tlsValue = obj.stringValue("tls")?.lowercase().orEmpty()
+    val security = if (tlsValue == "tls" || tlsValue == "true" || tlsValue == "1") "tls" else "none"
+    val rawName = obj.stringValue("ps")?.trim().orEmpty()
+    val displayName = rawName.ifBlank { "$host:$port" }
+    val (countryCode, flag) = CountryFlagResolver.resolve(displayName)
+
+    val params = buildMap {
+      put("uuid", uuid)
+      put("alterId", (obj.intValue("aid") ?: 0).toString())
+      put("cipher", obj.stringValue("scy")?.ifBlank { "auto" } ?: "auto")
+      put("net", transport)
+      obj.stringValue("type")?.takeIf { it.isNotBlank() }?.let { put("headerType", it) }
+      obj.stringValue("host")?.takeIf { it.isNotBlank() }?.let { put("host", it) }
+      obj.stringValue("path")?.takeIf { it.isNotBlank() }?.let { put("path", it) }
+      obj.stringValue("sni")?.takeIf { it.isNotBlank() }?.let { put("sni", it) }
+      obj.stringValue("fp")?.takeIf { it.isNotBlank() }?.let { put("fp", it) }
+      obj.stringValue("alpn")?.takeIf { it.isNotBlank() }?.let { put("alpn", it) }
+    }
+
+    return VpnServer(
+      id = "vmess_${host.lowercase()}_$port",
+      name = displayName,
+      countryCode = countryCode,
+      countryFlag = flag,
+      protocol = VpnProtocol.VMESS,
+      transport = transport,
+      security = security,
+      host = host,
+      port = port,
+      rawConfig = uri,
+      params = params,
+      isRuRelay = CountryFlagResolver.isRussianServer(countryCode, displayName, host),
+      sourceLabel = sourceLabel,
+    )
+  }
+
+  private fun parseTrojan(uri: String, sourceLabel: String): VpnServer? {
+    val parts = splitUriComponents(uri.substringAfter("://")) ?: return null
+    val password = parts.userInfo.trim()
+    if (password.isEmpty() || parts.host.isEmpty() || parts.port !in 1..65535) return null
+
+    val query = parts.query
+    val transport = (query["type"] ?: query["net"] ?: "tcp").lowercase()
+    val security = (query["security"] ?: "tls").lowercase()
+    val displayName = parts.fragment.ifBlank { "${parts.host}:${parts.port}" }
+    val (countryCode, flag) = CountryFlagResolver.resolve(displayName)
+
+    val params = buildMap {
+      put("password", password)
+      query.forEach { (k, v) -> put(k, v) }
+    }
+
+    return VpnServer(
+      id = "trojan_${parts.host.lowercase()}_${parts.port}",
+      name = displayName,
+      countryCode = countryCode,
+      countryFlag = flag,
+      protocol = VpnProtocol.TROJAN,
+      transport = transport,
+      security = security,
+      host = parts.host,
+      port = parts.port,
+      rawConfig = uri,
+      params = params,
+      isRuRelay = CountryFlagResolver.isRussianServer(countryCode, displayName, parts.host),
+      sourceLabel = sourceLabel,
+    )
+  }
+
+  private fun parseShadowsocks(uri: String, sourceLabel: String): VpnServer? {
+    val withoutScheme = uri.substringAfter("://")
+    val fragmentRaw = withoutScheme.substringAfter("#", "")
+    val fragment = urlDecode(fragmentRaw).trim()
+    val mainPart = withoutScheme.substringBefore("#").substringBefore("?").trim()
+    val queryRaw = withoutScheme.substringBefore("#").substringAfter("?", "")
+    val query = parseQueryParams(queryRaw)
+
+    val method: String
+    val password: String
+    val host: String
+    val port: Int
+
+    if (mainPart.contains("@")) {
+      // SIP002 format: base64(method:password)@host:port or plain method:password@host:port
+      val userPart = mainPart.substringBeforeLast("@")
+      val hostPortPart = mainPart.substringAfterLast("@")
+      val (h, p) = parseHostPort(hostPortPart) ?: return null
+      host = h
+      port = p
+
+      val decodedUser = decodeBase64ToString(userPart)
+        ?.takeIf { it.contains(":") }
+        ?: urlDecode(userPart)
+      if (!decodedUser.contains(":")) return null
+      method = decodedUser.substringBefore(":").trim()
+      password = decodedUser.substringAfter(":").trim()
+    } else {
+      // Legacy format: base64(method:password@host:port)
+      val decoded = decodeBase64ToString(mainPart) ?: return null
+      val userPart = decoded.substringBeforeLast("@", "")
+      val hostPortPart = decoded.substringAfterLast("@", "")
+      if (userPart.isEmpty() || hostPortPart.isEmpty() || !userPart.contains(":")) return null
+      val (h, p) = parseHostPort(hostPortPart) ?: return null
+      method = userPart.substringBefore(":").trim()
+      password = userPart.substringAfter(":").trim()
+      host = h
+      port = p
+    }
+
+    if (method.isEmpty() || password.isEmpty() || host.isEmpty() || port !in 1..65535) return null
+
+    val displayName = fragment.ifBlank { "$host:$port" }
+    val (countryCode, flag) = CountryFlagResolver.resolve(displayName)
+    val params = buildMap {
+      put("method", method)
+      put("password", password)
+      query.forEach { (k, v) -> put(k, v) }
+    }
+
+    return VpnServer(
+      id = "ss_${host.lowercase()}_$port",
+      name = displayName,
+      countryCode = countryCode,
+      countryFlag = flag,
+      protocol = VpnProtocol.SHADOWSOCKS,
+      transport = "tcp",
+      security = if (query["plugin"]?.contains("tls", ignoreCase = true) == true) "tls" else "aead",
+      host = host,
+      port = port,
+      rawConfig = uri,
+      params = params,
+      isRuRelay = CountryFlagResolver.isRussianServer(countryCode, displayName, host),
+      sourceLabel = sourceLabel,
+    )
+  }
+
+  private fun parseHysteria2(uri: String, sourceLabel: String): VpnServer? {
+    val parts = splitUriComponents(uri.substringAfter("://")) ?: return null
+    val auth = parts.userInfo.trim()
+    if (auth.isEmpty() || parts.host.isEmpty() || parts.port !in 1..65535) return null
+
+    val query = parts.query
+    val displayName = parts.fragment.ifBlank { "${parts.host}:${parts.port}" }
+    val (countryCode, flag) = CountryFlagResolver.resolve(displayName)
+
+    val params = buildMap {
+      put("password", auth)
+      query.forEach { (k, v) -> put(k, v) }
+    }
+
+    return VpnServer(
+      id = "hy2_${parts.host.lowercase()}_${parts.port}",
+      name = displayName,
+      countryCode = countryCode,
+      countryFlag = flag,
+      protocol = VpnProtocol.HYSTERIA2,
+      transport = "quic",
+      security = "tls",
+      host = parts.host,
+      port = parts.port,
+      rawConfig = uri,
+      params = params,
+      isRuRelay = CountryFlagResolver.isRussianServer(countryCode, displayName, parts.host),
+      sourceLabel = sourceLabel,
+    )
+  }
+
+  private fun parseWireGuard(uri: String, sourceLabel: String): VpnServer? {
+    val parts = splitUriComponents(uri.substringAfter("://")) ?: return null
+    val privateKey = parts.userInfo.trim()
+    if (privateKey.isEmpty() || parts.host.isEmpty() || parts.port !in 1..65535) return null
+
+    val query = parts.query
+    val displayName = parts.fragment.ifBlank { "${parts.host}:${parts.port}" }
+    val (countryCode, flag) = CountryFlagResolver.resolve(displayName)
+
+    val params = buildMap {
+      put("privatekey", privateKey)
+      query.forEach { (k, v) -> put(k, v) }
+    }
+
+    return VpnServer(
+      id = "wg_${parts.host.lowercase()}_${parts.port}",
+      name = displayName,
+      countryCode = countryCode,
+      countryFlag = flag,
+      protocol = VpnProtocol.WIREGUARD,
+      transport = "udp",
+      security = "noise",
+      host = parts.host,
+      port = parts.port,
+      rawConfig = uri,
+      params = params,
+      isRuRelay = CountryFlagResolver.isRussianServer(countryCode, displayName, parts.host),
+      sourceLabel = sourceLabel,
+    )
+  }
+
+  private fun maybeDecodeBase64Subscription(trimmed: String): String {
+    val looksLikePlainList = trimmed.lineSequence()
+      .map { it.trim() }
+      .any { line -> supportedPrefixes.any { prefix -> line.startsWith(prefix, ignoreCase = true) } }
+    if (looksLikePlainList) return trimmed
+
+    val decoded = decodeBase64ToString(trimmed) ?: return trimmed
+    val decodedHasLinks = decoded.lineSequence()
+      .map { it.trim() }
+      .any { line -> supportedPrefixes.any { prefix -> line.startsWith(prefix, ignoreCase = true) } }
+    return if (decodedHasLinks) decoded else trimmed
+  }
+
+  /**
+   * Pure Kotlin Base64 decoder supporting standard, URL-safe, unpadded, and multiline strings.
+   * Works across Android API 24+ and plain JVM unit tests.
+   */
+  fun decodeBase64ToString(input: String): String? {
+    val bytes = decodeBase64(input) ?: return null
+    return String(bytes, Charsets.UTF_8)
+  }
+
+  private fun decodeBase64(input: String): ByteArray? {
+    val cleaned = buildString(input.length) {
+      for (ch in input) {
+        when (ch) {
+          '-' -> append('+')
+          '_' -> append('/')
+          ' ', '\n', '\r', '\t' -> Unit
+          else -> append(ch)
+        }
+      }
+    }
+    if (cleaned.isEmpty()) return null
+
+    // Add missing padding if needed
+    val rem = cleaned.length % 4
+    val padded = when (rem) {
+      0 -> cleaned
+      2 -> "$cleaned=="
+      3 -> "$cleaned="
+      else -> return null
+    }
+
+    val out = ArrayList<Byte>((padded.length / 4) * 3)
+    var i = 0
+    while (i < padded.length) {
+      val c0 = base64Index(padded[i]) ?: return null
+      val c1 = base64Index(padded[i + 1]) ?: return null
+      val ch2 = padded[i + 2]
+      val ch3 = padded[i + 3]
+
+      out.add(((c0 shl 2) or (c1 ushr 4)).toByte())
+      if (ch2 != '=') {
+        val c2 = base64Index(ch2) ?: return null
+        out.add((((c1 and 0x0F) shl 4) or (c2 ushr 2)).toByte())
+        if (ch3 != '=') {
+          val c3 = base64Index(ch3) ?: return null
+          out.add((((c2 and 0x03) shl 6) or c3).toByte())
+        }
+      } else if (ch3 != '=') {
+        return null
+      }
+      i += 4
+    }
+    return out.toByteArray()
+  }
+
+  private fun base64Index(ch: Char): Int? = when (ch) {
+    in 'A'..'Z' -> ch - 'A'
+    in 'a'..'z' -> ch - 'a' + 26
+    in '0'..'9' -> ch - '0' + 52
+    '+' -> 62
+    '/' -> 63
+    else -> null
+  }
+
+  private data class ParsedUriParts(
+    val userInfo: String,
+    val host: String,
+    val port: Int,
+    val query: Map<String, String>,
+    val fragment: String,
+  )
+
+  private fun splitUriComponents(withoutScheme: String): ParsedUriParts? {
+    val fragmentRaw = withoutScheme.substringAfter("#", "")
+    val fragment = urlDecode(fragmentRaw).trim()
+    val beforeHash = withoutScheme.substringBefore("#")
+    val queryRaw = beforeHash.substringAfter("?", "")
+    val authorityAndPath = beforeHash.substringBefore("?")
+    val authority = authorityAndPath.substringBefore("/")
+
+    val atIdx = authority.lastIndexOf('@')
+    if (atIdx <= 0 || atIdx >= authority.length - 1) return null
+
+    val userInfo = urlDecode(authority.substring(0, atIdx))
+    val hostPortPart = authority.substring(atIdx + 1)
+    val (host, port) = parseHostPort(hostPortPart) ?: return null
+    val query = parseQueryParams(queryRaw)
+
+    return ParsedUriParts(
+      userInfo = userInfo,
+      host = host,
+      port = port,
+      query = query,
+      fragment = fragment,
+    )
+  }
+
+  private fun parseHostPort(rawHostPort: String): Pair<String, Int>? {
+    val trimmed = rawHostPort.trim()
+    if (trimmed.isEmpty()) return null
+    return if (trimmed.startsWith("[")) {
+      // IPv6 host: [::1]:443
+      val closeBracket = trimmed.indexOf(']')
+      if (closeBracket <= 1) return null
+      val host = trimmed.substring(1, closeBracket)
+      val after = trimmed.substring(closeBracket + 1)
+      if (!after.startsWith(":")) return null
+      val port = after.drop(1).toIntOrNull() ?: return null
+      host to port
+    } else {
+      val colonIdx = trimmed.lastIndexOf(':')
+      if (colonIdx <= 0 || colonIdx >= trimmed.length - 1) return null
+      val host = trimmed.substring(0, colonIdx).trim()
+      val port = trimmed.substring(colonIdx + 1).trim().toIntOrNull() ?: return null
+      host to port
+    }
+  }
+
+  private fun parseQueryParams(queryRaw: String): Map<String, String> {
+    if (queryRaw.isBlank()) return emptyMap()
+    val map = LinkedHashMap<String, String>()
+    for (pair in queryRaw.split('&')) {
+      if (pair.isBlank()) continue
+      val key = urlDecode(pair.substringBefore('=')).trim().lowercase()
+      val value = urlDecode(pair.substringAfter('=', "")).trim()
+      if (key.isNotEmpty()) {
+        map[key] = value
+      }
+    }
+    return map
+  }
+
+  private fun urlDecode(value: String): String {
+    if (value.isEmpty()) return ""
+    return runCatching { URLDecoder.decode(value, "UTF-8") }.getOrDefault(value)
+  }
+
+  private fun JsonObject.stringValue(key: String): String? =
+    (this[key] as? JsonPrimitive)?.contentOrNull
+
+  private fun JsonObject.intValue(key: String): Int? =
+    (this[key] as? JsonPrimitive)?.let { it.intOrNull ?: it.contentOrNull?.toIntOrNull() }
+}

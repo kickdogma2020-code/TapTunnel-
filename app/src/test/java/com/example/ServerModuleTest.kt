@@ -1,0 +1,402 @@
+package com.example
+
+import com.example.servers.data.ConfigParser
+import com.example.servers.data.ServerHealthChecker
+import com.example.servers.data.SpeedTestManager
+import com.example.servers.model.HealthCheckProgress
+import com.example.servers.model.ServerListUiState
+import com.example.servers.model.VpnProtocol
+import com.example.servers.vpn.SingBoxConfigBuilder
+import java.util.Base64
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ServerModuleTest {
+
+  private fun b64(text: String): String =
+    Base64.getEncoder().encodeToString(text.toByteArray(Charsets.UTF_8))
+
+  @Test
+  fun parseSubscription_parsesAllModernProtocolsAndDeduplicatesHostPort() {
+    val vmessJson = """
+      {"v":"2","ps":"🇩🇪 Frankfurt VMess","add":"de.example.net","port":"443","id":"11111111-1111-1111-1111-111111111111","aid":"0","net":"ws","type":"none","host":"cdn.example.net","path":"/ws","tls":"tls","sni":"de.example.net"}
+    """.trimIndent()
+    val ssUserInfo = b64("aes-256-gcm:secretpass")
+    val ssLegacy = b64("chacha20-ietf-poly1305:mypass@jp.example.net:8388")
+
+    val rawLines = listOf(
+      "vless://22222222-2222-2222-2222-222222222222@nl.example.net:443?encryption=none&security=reality&sni=www.microsoft.com&fp=chrome&pbk=pubKey123&sid=abcd&type=tcp&flow=xtls-rprx-vision#%F0%9F%87%B3%F0%9F%87%B1%20Amsterdam%20Reality",
+      // Duplicate host:port with different protocol -> should be deduplicated
+      "trojan://dupPass@nl.example.net:443?security=tls&sni=nl.example.net#Duplicate",
+      "vmess://${b64(vmessJson)}",
+      "trojan://trojanPass@fi.example.net:443?security=tls&sni=fi.example.net&type=grpc&serviceName=grpcSvc#Finland%20Trojan",
+      "ss://$ssUserInfo@sg.example.net:8388#Singapore%20SS",
+      "ss://$ssLegacy#Tokyo%20SS",
+      "hy2://hyPass@se.example.net:8443?sni=se.example.net&obfs=salamander&obfs-password=obfsPass#Sweden%20Hy2",
+      "wireguard://privKeyBase64@ch.example.net:51820?publickey=peerPubKey&address=10.0.0.2/32&mtu=1420#Switzerland%20WG",
+    ).joinToString("\n")
+
+    val parsed = ConfigParser.parseSubscription(rawLines, sourceLabel = "TestFeed")
+    assertEquals(7, parsed.size)
+
+    val vless = parsed.first { it.protocol == VpnProtocol.VLESS }
+    assertEquals("nl.example.net", vless.host)
+    assertEquals(443, vless.port)
+    assertTrue(vless.isReality)
+    assertEquals("NL", vless.countryCode)
+
+    val vmess = parsed.first { it.protocol == VpnProtocol.VMESS }
+    assertEquals("de.example.net", vmess.host)
+    assertEquals("ws", vmess.transport)
+    assertEquals("DE", vmess.countryCode)
+
+    val trojan = parsed.first { it.protocol == VpnProtocol.TROJAN }
+    assertEquals("fi.example.net", trojan.host)
+    assertEquals("grpc", trojan.transport)
+
+    val ssServers = parsed.filter { it.protocol == VpnProtocol.SHADOWSOCKS }
+    assertEquals(2, ssServers.size)
+    assertTrue(ssServers.any { it.host == "sg.example.net" && it.port == 8388 })
+    assertTrue(ssServers.any { it.host == "jp.example.net" && it.port == 8388 })
+
+    val hy2 = parsed.first { it.protocol == VpnProtocol.HYSTERIA2 }
+    assertEquals("se.example.net", hy2.host)
+    assertEquals(8443, hy2.port)
+
+    val wg = parsed.first { it.protocol == VpnProtocol.WIREGUARD }
+    assertEquals("ch.example.net", wg.host)
+    assertEquals("privKeyBase64", wg.params["privatekey"])
+    assertEquals("peerPubKey", wg.params["publickey"])
+  }
+
+  @Test
+  fun parseSubscription_decodesBase64SubscriptionPayload() {
+    val plain = listOf(
+      "vless://33333333-3333-3333-3333-333333333333@us.example.net:443?security=tls&sni=us.example.net#US%20Node",
+      "trojan://pass@uk.example.net:443?security=tls#UK%20Node",
+    ).joinToString("\n")
+
+    val encoded = b64(plain)
+    val parsed = ConfigParser.parseSubscription(encoded, sourceLabel = "Base64Feed")
+
+    assertEquals(2, parsed.size)
+    assertEquals(VpnProtocol.VLESS, parsed[0].protocol)
+    assertEquals(VpnProtocol.TROJAN, parsed[1].protocol)
+  }
+
+  @Test
+  fun parseVpnGateCsv_extractsOpenVpnProfile() {
+    val ovpn = """
+      client
+      dev tun
+      proto tcp
+      remote 203.0.113.10 443
+      <ca>
+      -----BEGIN CERTIFICATE-----
+      MIIB
+      -----END CERTIFICATE-----
+      </ca>
+    """.trimIndent()
+    val csv = """
+      *vpn_servers
+      #HostName,IP,Score,Ping,Speed,CountryLong,CountryShort,NumVpnSessions,Uptime,TotalUsers,TotalTraffic,LogType,Operator,Message,OpenVPN_ConfigData_Base64
+      public-vpn-101,203.0.113.10,100000,15,50000000,Japan,JP,10,1000,50,10000,2weeks,VPNGate,,${b64(ovpn)}
+    """.trimIndent()
+
+    val parsed = ConfigParser.parseVpnGateCsv(csv)
+    assertEquals(1, parsed.size)
+    val server = parsed.first()
+    assertEquals(VpnProtocol.OPENVPN, server.protocol)
+    assertEquals("203.0.113.10", server.host)
+    assertEquals(443, server.port)
+    assertEquals("TCP", server.transport)
+    assertEquals("JP", server.countryCode)
+    assertNotNull(SingBoxConfigBuilder.extractOpenVpnProfile(server))
+    assertNull(SingBoxConfigBuilder.buildConfigJson(server))
+  }
+
+  @Test
+  fun healthChecker_filtersUnreachableAndSortsAliveByPingAscending() = runTest {
+    val raw = listOf(
+      "trojan://p@slow.example.net:443#Slow",
+      "trojan://p@dead.example.net:443#Dead",
+      "trojan://p@fast.example.net:443#Fast",
+      "trojan://p@mid.example.net:443#Mid",
+    ).joinToString("\n")
+    val servers = ConfigParser.parseSubscription(raw)
+
+    val checker = ServerHealthChecker(
+      maxConcurrency = 4,
+      timeoutMs = 2000,
+      probe = { host, _, _ ->
+        when (host) {
+          "slow.example.net" -> 310L
+          "dead.example.net" -> null
+          "fast.example.net" -> 42L
+          "mid.example.net" -> 125L
+          else -> null
+        }
+      },
+    )
+
+    val progressEvents = mutableListOf<HealthCheckProgress>()
+    val alive = checker.checkServers(servers) { progress, _ ->
+      progressEvents.add(progress)
+    }
+
+    assertEquals(listOf("fast.example.net", "mid.example.net", "slow.example.net"), alive.map { it.host })
+    assertEquals(listOf(42L, 125L, 310L), alive.map { it.pingMs })
+    val lastProgress = progressEvents.last()
+    assertEquals(4, lastProgress.checked)
+    assertEquals(4, lastProgress.total)
+    assertEquals(3, lastProgress.alive)
+    assertEquals(false, lastProgress.isRunning)
+  }
+
+  @Test
+  fun singBoxConfigBuilder_generatesValidJsonForAllSupportedProtocols() {
+    val vmessJson = """
+      {"v":"2","ps":"VMess","add":"vm.example.net","port":"443","id":"11111111-1111-1111-1111-111111111111","net":"ws","host":"vm.example.net","path":"/v","tls":"tls"}
+    """.trimIndent()
+    val raw = listOf(
+      "vless://22222222-2222-2222-2222-222222222222@vl.example.net:443?security=reality&sni=www.microsoft.com&pbk=pubKey&sid=1234&flow=xtls-rprx-vision#VLESS",
+      "vmess://${b64(vmessJson)}",
+      "trojan://trPass@tr.example.net:443?security=tls&sni=tr.example.net#Trojan",
+      "ss://${b64("aes-128-gcm:ssPass")}@ss.example.net:8388#SS",
+      "hy2://hyPass@hy.example.net:8443?sni=hy.example.net&obfs=salamander&obfs-password=op#Hy2",
+      "wireguard://privKey@wg.example.net:51820?publickey=peerPub&address=10.8.0.2/32#WG",
+    ).joinToString("\n")
+
+    val servers = ConfigParser.parseSubscription(raw)
+    assertEquals(6, servers.size)
+
+    val expectedTypes = mapOf(
+      VpnProtocol.VLESS to "vless",
+      VpnProtocol.VMESS to "vmess",
+      VpnProtocol.TROJAN to "trojan",
+      VpnProtocol.SHADOWSOCKS to "shadowsocks",
+      VpnProtocol.HYSTERIA2 to "hysteria2",
+      VpnProtocol.WIREGUARD to "wireguard",
+    )
+
+    for (server in servers) {
+      val configText = SingBoxConfigBuilder.buildConfigJson(server)
+      assertNotNull("Expected sing-box config for ${server.protocol}", configText)
+      val root = Json.parseToJsonElement(configText!!).jsonObject
+      val dnsServers = root["dns"]!!.jsonObject["servers"]!!.jsonArray
+      assertEquals("https", dnsServers[0].jsonObject["type"]?.jsonPrimitive?.content)
+      assertEquals("udp", dnsServers[1].jsonObject["type"]?.jsonPrimitive?.content)
+      val tunInbound = root["inbounds"]!!.jsonArray[0].jsonObject
+      assertEquals("tun0", tunInbound["interface_name"]?.jsonPrimitive?.content)
+      assertEquals("1400", tunInbound["mtu"]?.jsonPrimitive?.content)
+      assertEquals("gvisor", tunInbound["stack"]?.jsonPrimitive?.content)
+      assertEquals("hijack", tunInbound["dns_mode"]?.jsonPrimitive?.content)
+      assertEquals("direct-dns", root["route"]!!.jsonObject["default_domain_resolver"]?.jsonPrimitive?.content)
+
+      if (server.protocol == VpnProtocol.WIREGUARD) {
+        val wgEndpoint = root["endpoints"]!!.jsonArray.first().jsonObject
+        assertEquals("wireguard", wgEndpoint["type"]?.jsonPrimitive?.content)
+        assertEquals("proxy", wgEndpoint["tag"]?.jsonPrimitive?.content)
+        assertEquals("privKey", wgEndpoint["private_key"]?.jsonPrimitive?.content)
+        val peer = wgEndpoint["peers"]!!.jsonArray.first().jsonObject
+        assertEquals(server.host, peer["address"]?.jsonPrimitive?.content)
+      } else {
+        val proxyOutbound = root["outbounds"]!!.jsonArray.first().jsonObject
+        assertEquals(expectedTypes[server.protocol], proxyOutbound["type"]?.jsonPrimitive?.content)
+        assertEquals("proxy", proxyOutbound["tag"]?.jsonPrimitive?.content)
+        assertEquals(server.host, proxyOutbound["server"]?.jsonPrimitive?.content)
+        if (server.protocol == VpnProtocol.VLESS) {
+          val reality = proxyOutbound["tls"]?.jsonObject?.get("reality")?.jsonObject
+          assertEquals("true", reality?.get("enabled")?.jsonPrimitive?.content)
+        }
+      }
+    }
+  }
+
+  @Test
+  fun speedTestManager_calculateMbps_computesThroughputCorrectly() {
+    assertEquals(40.0, SpeedTestManager.calculateMbps(5_000_000L, 1_000L), 0.0001)
+    assertEquals(20.0, SpeedTestManager.calculateMbps(10_000_000L, 4_000L), 0.0001)
+    assertEquals(0.0, SpeedTestManager.calculateMbps(0L, 1_000L), 0.0001)
+    assertEquals(0.0, SpeedTestManager.calculateMbps(5_000_000L, 0L), 0.0001)
+    assertEquals(0.0, SpeedTestManager.calculateMbps(-10L, 1_000L), 0.0001)
+  }
+
+  @Test
+  fun serverListUiState_visibleServers_sortsSpeedTestedDescendingThenByPing() {
+    val raw = listOf(
+      "trojan://p@pingfast.example.net:443#PingFast",
+      "trojan://p@slowmbps.example.net:443#SlowMbps",
+      "trojan://p@fastmbps.example.net:443#FastMbps",
+      "trojan://p@pingslow.example.net:443#PingSlow",
+    ).joinToString("\n")
+    val parsed = ConfigParser.parseSubscription(raw)
+    val servers = listOf(
+      parsed[0].copy(isAvailable = true, pingMs = 15L, downloadMbps = null),
+      parsed[1].copy(isAvailable = true, pingMs = 50L, downloadMbps = 12.4),
+      parsed[2].copy(isAvailable = true, pingMs = 95L, downloadMbps = 68.7),
+      parsed[3].copy(isAvailable = true, pingMs = 80L, downloadMbps = null),
+    )
+
+    val visible = ServerListUiState(allCheckedServers = servers).visibleServers
+    assertEquals(
+      listOf("fastmbps.example.net", "slowmbps.example.net", "pingfast.example.net", "pingslow.example.net"),
+      visible.map { it.host },
+    )
+  }
+
+  @Test
+  fun singBoxConfigBuilder_bypassRuTraffic_addsOrOmitsRuDirectRules() {
+    val server = ConfigParser.parseSubscription(
+      "trojan://trPass@tr.example.net:443?security=tls&sni=tr.example.net#Trojan",
+    ).first()
+
+    val withRuBypass = Json.parseToJsonElement(
+      SingBoxConfigBuilder.buildConfigJson(server, bypassRuTraffic = true)!!,
+    ).jsonObject
+    val dnsRulesEnabled = withRuBypass["dns"]!!.jsonObject["rules"]?.jsonArray
+    assertNotNull(dnsRulesEnabled)
+    val dnsRuSuffixes = dnsRulesEnabled!!.first().jsonObject["domain_suffix"]!!.jsonArray
+      .map { it.jsonPrimitive.content }
+    assertTrue(dnsRuSuffixes.contains(".ru"))
+    assertTrue(dnsRuSuffixes.contains(".su"))
+    assertTrue(dnsRuSuffixes.contains(".xn--p1ai"))
+    assertEquals("direct-dns", dnsRulesEnabled.first().jsonObject["server"]?.jsonPrimitive?.content)
+
+    val routeRulesEnabled = withRuBypass["route"]!!.jsonObject["rules"]!!.jsonArray
+    val ruRouteRule = routeRulesEnabled.firstOrNull { rule ->
+      rule.jsonObject["outbound"]?.jsonPrimitive?.content == "direct" &&
+        rule.jsonObject["domain_suffix"] != null
+    }
+    assertNotNull(ruRouteRule)
+    val routeRuSuffixes = ruRouteRule!!.jsonObject["domain_suffix"]!!.jsonArray
+      .map { it.jsonPrimitive.content }
+    assertTrue(routeRuSuffixes.contains(".ru"))
+    assertTrue(routeRuSuffixes.contains(".su"))
+    assertTrue(routeRuSuffixes.contains(".xn--p1ai"))
+
+    val withoutRuBypass = Json.parseToJsonElement(
+      SingBoxConfigBuilder.buildConfigJson(server, bypassRuTraffic = false)!!,
+    ).jsonObject
+    assertNull(withoutRuBypass["dns"]!!.jsonObject["rules"])
+    val routeRulesDisabled = withoutRuBypass["route"]!!.jsonObject["rules"]!!.jsonArray
+    assertTrue(routeRulesDisabled.none { it.jsonObject["domain_suffix"] != null })
+  }
+
+  @Test
+  fun singBoxConfigBuilder_buildSpeedTestConfigJson_usesOnlyMixedInboundAndSupportsWireGuard() {
+    val servers = ConfigParser.parseSubscription(
+      listOf(
+        "trojan://trPass@tr.example.net:443?security=tls&sni=tr.example.net#Trojan",
+        "wireguard://privKey@wg.example.net:51820?publickey=peerPub&address=10.8.0.2/32#WG",
+      ).joinToString("\n"),
+    )
+
+    for (server in servers) {
+      val configText = SingBoxConfigBuilder.buildSpeedTestConfigJson(server, localProxyPort = 18085)
+      assertNotNull(configText)
+      val root = Json.parseToJsonElement(configText!!).jsonObject
+      val inbounds = root["inbounds"]!!.jsonArray
+      assertEquals(1, inbounds.size)
+      val inbound = inbounds.first().jsonObject
+      assertEquals("mixed", inbound["type"]?.jsonPrimitive?.content)
+      assertEquals("18085", inbound["listen_port"]?.jsonPrimitive?.content)
+      assertTrue(inbounds.none { it.jsonObject["type"]?.jsonPrimitive?.content == "tun" })
+
+      if (server.protocol == VpnProtocol.WIREGUARD) {
+        val endpoints = root["endpoints"]!!.jsonArray
+        assertEquals("wireguard", endpoints.first().jsonObject["type"]?.jsonPrimitive?.content)
+      } else {
+        val outbounds = root["outbounds"]!!.jsonArray
+        assertEquals("trojan", outbounds.first().jsonObject["type"]?.jsonPrimitive?.content)
+      }
+    }
+  }
+
+  @Test
+  fun singBoxConfigBuilder_sanitizesRealityUtlsFlowAndWsEarlyData() {
+    val raw = listOf(
+      "vless://22222222-2222-2222-2222-222222222222@nl.example.net:443?security=reality&sni=www.microsoft.com&pbk=validPubKey&sid=INVALID_SID&fp=chrome_120&flow=xtls-rprx-vision-udp443#NL",
+      "vless://22222222-2222-2222-2222-222222222222@de.example.net:443?security=tls&sni=de.example.net&type=ws&path=%2Fws%3Fed%3D2048&host=cdn.example.net&flow=xtls-rprx-vision#DE",
+    ).joinToString("\n")
+    val parsed = ConfigParser.parseSubscription(raw)
+
+    val realityJson = Json.parseToJsonElement(SingBoxConfigBuilder.buildSpeedTestConfigJson(parsed[0], 18090)!!).jsonObject
+    val realityOut = realityJson["outbounds"]!!.jsonArray.first().jsonObject
+    assertEquals("xtls-rprx-vision", realityOut["flow"]?.jsonPrimitive?.content)
+    val realityTls = realityOut["tls"]!!.jsonObject
+    assertEquals("chrome", realityTls["utls"]!!.jsonObject["fingerprint"]?.jsonPrimitive?.content)
+    assertEquals("", realityTls["reality"]!!.jsonObject["short_id"]?.jsonPrimitive?.content)
+
+    val wsJson = Json.parseToJsonElement(SingBoxConfigBuilder.buildSpeedTestConfigJson(parsed[1], 18091)!!).jsonObject
+    val wsOut = wsJson["outbounds"]!!.jsonArray.first().jsonObject
+    assertNull(wsOut["flow"])
+    val wsTransport = wsOut["transport"]!!.jsonObject
+    assertEquals("/ws", wsTransport["path"]?.jsonPrimitive?.content)
+    assertEquals("2048", wsTransport["max_early_data"]?.jsonPrimitive?.content)
+    assertEquals("Sec-WebSocket-Protocol", wsTransport["early_data_header_name"]?.jsonPrimitive?.content)
+  }
+
+  @Test
+  fun singBoxConfigBuilder_isConfigSupported_rejectsBrokenRealityAndLegacySs() {
+    val raw = listOf(
+      "vless://22222222-2222-2222-2222-222222222222@1.2.3.4:443?security=reality&sni=1.2.3.4&pbk=#BadReality",
+      "ss://${b64("rc4-md5:pass")}@ss.example.net:8388#LegacySS",
+      "trojan://pass@ok.example.net:443?security=tls&sni=ok.example.net#ValidTrojan",
+    ).joinToString("\n")
+    val parsed = ConfigParser.parseSubscription(raw)
+    assertEquals(false, SingBoxConfigBuilder.isConfigSupported(parsed[0]))
+    assertEquals(false, SingBoxConfigBuilder.isConfigSupported(parsed[1]))
+    assertEquals(true, SingBoxConfigBuilder.isConfigSupported(parsed[2]))
+  }
+
+  @Test
+  fun singBoxConfigBuilder_buildBatchProbeConfigJson_routesEachInboundToMatchingOutbound() {
+    val parsed = ConfigParser.parseSubscription(
+      listOf(
+        "trojan://p1@nl.example.net:443?security=tls&sni=nl.example.net#NL",
+        "wireguard://privKey@ch.example.net:51820?publickey=peerPub&address=10.8.0.2/32#CH",
+      ).joinToString("\n"),
+    )
+    val batchText = SingBoxConfigBuilder.buildBatchProbeConfigJson(
+      listOf(parsed[0] to 18100, parsed[1] to 18101),
+    )
+    assertNotNull(batchText)
+    val root = Json.parseToJsonElement(batchText!!).jsonObject
+    val inbounds = root["inbounds"]!!.jsonArray
+    assertEquals(2, inbounds.size)
+    assertTrue(inbounds.none { it.jsonObject["type"]?.jsonPrimitive?.content == "tun" })
+    val rules = root["route"]!!.jsonObject["rules"]!!.jsonArray
+    assertEquals(2, rules.size)
+    assertEquals("in_0", rules[0].jsonObject["inbound"]!!.jsonArray.first().jsonPrimitive.content)
+    assertEquals("srv_0", rules[0].jsonObject["outbound"]?.jsonPrimitive?.content)
+    assertEquals("in_1", rules[1].jsonObject["inbound"]!!.jsonArray.first().jsonPrimitive.content)
+    assertEquals("srv_1", rules[1].jsonObject["outbound"]?.jsonPrimitive?.content)
+  }
+
+  @Test
+  fun configParser_tagsRuRelaysAndBestForeignServerNeverPicksRu() {
+    val parsed = ConfigParser.parseSubscription(
+      listOf(
+        "trojan://p1@msk.example.ru:443?security=tls&sni=msk.example.ru#%F0%9F%87%B7%F0%9F%87%BA%20Moscow%20Relay",
+        "trojan://p2@de.example.net:443?security=tls&sni=de.example.net#%F0%9F%87%A9%F0%9F%87%AA%20Frankfurt",
+      ).joinToString("\n"),
+    )
+    val ru = parsed.first { it.host == "msk.example.ru" }.copy(isAvailable = true, pingMs = 12L)
+    val de = parsed.first { it.host == "de.example.net" }.copy(isAvailable = true, pingMs = 85L)
+    assertTrue(ru.isRuRelay)
+    assertEquals(false, de.isRuRelay)
+
+    val state = ServerListUiState(allCheckedServers = listOf(ru, de))
+    assertEquals("de.example.net", state.visibleServers.first().host)
+    assertEquals("de.example.net", state.bestForeignServer?.host)
+  }
+}

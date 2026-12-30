@@ -1,0 +1,497 @@
+package com.example.servers.data
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import com.example.servers.model.VpnServer
+import com.example.servers.vpn.SingBoxConfigBuilder
+import com.example.vpn.LibboxRuntime
+import io.nekohasekai.libbox.BridgeOptions
+import io.nekohasekai.libbox.BridgeSession
+import io.nekohasekai.libbox.CommandServer
+import io.nekohasekai.libbox.CommandServerHandler
+import io.nekohasekai.libbox.ConnectionOwner
+import io.nekohasekai.libbox.InterfaceUpdateListener
+import io.nekohasekai.libbox.Libbox
+import io.nekohasekai.libbox.LocalDNSTransport
+import io.nekohasekai.libbox.NeighborUpdateListener
+import io.nekohasekai.libbox.NetworkInterface as LibboxNetworkInterface
+import io.nekohasekai.libbox.NetworkInterfaceIterator
+import io.nekohasekai.libbox.Notification
+import io.nekohasekai.libbox.OverrideOptions
+import io.nekohasekai.libbox.PlatformInterface
+import io.nekohasekai.libbox.PlatformUser
+import io.nekohasekai.libbox.ShellSession
+import io.nekohasekai.libbox.StringIterator
+import io.nekohasekai.libbox.SystemProxyStatus
+import io.nekohasekai.libbox.TunOptions
+import io.nekohasekai.libbox.WIFIState
+import java.net.InetSocketAddress
+import java.net.NetworkInterface as JavaNetworkInterface
+import java.net.Proxy
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.Collections
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+
+data class SpeedResult(
+  val serverId: String,
+  val pingMs: Long?,
+  val downloadMbps: Double?,
+  val bytesDownloaded: Long = 0L,
+  val elapsedMs: Long = 0L,
+  val error: String? = null,
+)
+
+/**
+ * Runs both:
+ * 1. Real batched HTTP `204` reachability checks (`https://www.gstatic.com/generate_204`)
+ *    through a single temporary headless `libbox` instance (eliminates fake 7ms ISP TCP stubs).
+ * 2. Real download throughput tests (Mbps) through a temporary headless `libbox` local HTTP
+ *    mixed proxy (avoids Android `SocksSocketImpl` failures and `SOCKS server general failure`).
+ */
+class SpeedTestManager(private val context: Context) {
+
+  companion object {
+    const val PRIMARY_TEST_URL = "https://speed.cloudflare.com/__down?bytes=5000000"
+    const val FALLBACK_TEST_URL = "http://cachefly.cachefly.net/10mb.test"
+    const val GENERATE_204_URL = "https://www.gstatic.com/generate_204"
+    const val HARD_TIMEOUT_MS = 4_000L
+    const val PROBE_TIMEOUT_MS = 3_000L
+    const val TOP_SERVERS_COUNT = 10
+
+    // Serialize headless CommandServer lifetimes so libbox instances never clash
+    private val commandServerMutex = Mutex()
+
+    fun calculateMbps(downloadedBytes: Long, elapsedMillis: Long): Double {
+      if (downloadedBytes <= 0L || elapsedMillis <= 0L) return 0.0
+      return (downloadedBytes * 8.0) / (elapsedMillis / 1000.0) / 1_000_000.0
+    }
+
+    private fun findFreeLocalPorts(count: Int): List<Int> {
+      val sockets = mutableListOf<ServerSocket>()
+      return try {
+        repeat(count) {
+          val s = ServerSocket(0)
+          s.reuseAddress = true
+          sockets += s
+        }
+        sockets.map { it.localPort }
+      } finally {
+        sockets.forEach { runCatching { it.close() } }
+      }
+    }
+  }
+
+  /**
+   * Checks a batch of servers concurrently using ONE headless `libbox` instance.
+   * Marks a server reachable ONLY when `HEAD https://www.gstatic.com/generate_204`
+   * genuinely returns HTTP `204` within [timeoutMs].
+   */
+  suspend fun probeHttp204Batch(
+    servers: List<VpnServer>,
+    timeoutMs: Int = PROBE_TIMEOUT_MS.toInt(),
+  ): Map<String, Long> = withContext(Dispatchers.IO) {
+    commandServerMutex.withLock {
+      val validServers = servers.filter { SingBoxConfigBuilder.isConfigSupported(it) }
+      if (validServers.isEmpty()) return@withLock emptyMap()
+
+      LibboxRuntime.ensureInitialized(context)
+
+      // Pre-validate each individual outbound config so a single malformed URI won't break the batch
+      val checkedTargets = mutableListOf<Pair<VpnServer, Int>>()
+      val dummyPorts = findFreeLocalPorts(validServers.size)
+      validServers.forEachIndexed { index, server ->
+        val probePort = dummyPorts[index]
+        val singleJson = SingBoxConfigBuilder.buildSpeedTestConfigJson(server, probePort) ?: return@forEachIndexed
+        val ok = runCatching { Libbox.checkConfig(singleJson) }.isSuccess
+        if (ok) {
+          checkedTargets += server to probePort
+        }
+      }
+      if (checkedTargets.isEmpty()) return@withLock emptyMap()
+
+      val batchJson = SingBoxConfigBuilder.buildBatchProbeConfigJson(checkedTargets)
+        ?: return@withLock emptyMap()
+
+      var commandServer: CommandServer? = null
+      try {
+        Libbox.checkConfig(batchJson)
+        val adapter = HeadlessSpeedTestPlatformAdapter(context.applicationContext)
+        val serverInstance = Libbox.newCommandServer(adapter, adapter)
+        commandServer = serverInstance
+        serverInstance.start()
+        serverInstance.startOrReloadService(batchJson, OverrideOptions())
+
+        // Wait for the first local port to start listening
+        val firstPort = checkedTargets.first().second
+        if (!waitForLocalPort(firstPort, maxWaitMs = 1_500L)) {
+          return@withLock emptyMap()
+        }
+
+        val safeTimeout = timeoutMs.toLong().coerceIn(1_500L, 6_000L)
+        coroutineScope {
+          val results = checkedTargets.map { (server, port) ->
+            async(Dispatchers.IO) {
+              val ping = executeHttp204Head(port, safeTimeout)
+              if (ping != null) server.id to ping else null
+            }
+          }.awaitAll()
+          results.filterNotNull().toMap()
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: Exception) {
+        emptyMap()
+      } finally {
+        commandServer?.let { srv ->
+          runCatching { srv.closeService() }
+          runCatching { srv.close() }
+        }
+      }
+    }
+  }
+
+  private fun executeHttp204Head(localProxyPort: Int, timeoutMs: Long): Long? {
+    val client = OkHttpClient.Builder()
+      .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", localProxyPort)))
+      .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+      .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+      .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+      .retryOnConnectionFailure(false)
+      .followRedirects(false)
+      .build()
+
+    val request = Request.Builder()
+      .url(GENERATE_204_URL)
+      .head()
+      .header("User-Agent", "TapTunnel-Probe/1.0")
+      .header("Cache-Control", "no-cache")
+      .build()
+
+    val startNanos = System.nanoTime()
+    return runCatching {
+      client.newCall(request).execute().use { response ->
+        if (response.code == 204) {
+          ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
+        } else {
+          null
+        }
+      }
+    }.getOrNull()
+  }
+
+  suspend fun measureRealSpeed(server: VpnServer): SpeedResult = withContext(Dispatchers.IO) {
+    if (!SingBoxConfigBuilder.isConfigSupported(server)) {
+      return@withContext SpeedResult(
+        serverId = server.id,
+        pingMs = server.pingMs,
+        downloadMbps = null,
+        error = "Некорректные или неподдерживаемые параметры ${server.protocol.displayName}",
+      )
+    }
+
+    commandServerMutex.withLock {
+      val localPort = runCatching { findFreeLocalPorts(1).first() }.getOrElse { e ->
+        return@withLock SpeedResult(server.id, server.pingMs, null, error = e.message)
+      }
+
+      val configJson = SingBoxConfigBuilder.buildSpeedTestConfigJson(
+        server = server,
+        localProxyPort = localPort,
+      ) ?: return@withLock SpeedResult(server.id, server.pingMs, null, error = "Не удалось собрать конфиг")
+
+      var commandServer: CommandServer? = null
+      val adapter = HeadlessSpeedTestPlatformAdapter(context.applicationContext)
+      try {
+        LibboxRuntime.ensureInitialized(context)
+        Libbox.checkConfig(configJson)
+
+        val serverInstance = Libbox.newCommandServer(adapter, adapter)
+        commandServer = serverInstance
+        serverInstance.start()
+        serverInstance.startOrReloadService(configJson, OverrideOptions())
+
+        if (!waitForLocalPort(localPort, maxWaitMs = 1_500L)) {
+          return@withLock SpeedResult(
+            serverId = server.id,
+            pingMs = server.pingMs,
+            downloadMbps = null,
+            error = "Локальный прокси libbox не запустился",
+          )
+        }
+
+        // Use HTTP proxy mode on sing-box's mixed inbound to avoid Android SOCKS5 socket bugs
+        val client = OkHttpClient.Builder()
+          .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", localPort)))
+          .connectTimeout(3_000L, TimeUnit.MILLISECONDS)
+          .readTimeout(HARD_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+          .callTimeout(HARD_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+          .retryOnConnectionFailure(false)
+          .build()
+
+        val urls = listOf(PRIMARY_TEST_URL, FALLBACK_TEST_URL)
+        var lastError: String? = null
+        for (url in urls) {
+          coroutineContext.ensureActive()
+          val result = runDownloadThroughProxy(server, client, url)
+          if (result.downloadMbps != null && result.downloadMbps > 0.0) {
+            return@withLock result
+          }
+          lastError = result.error
+        }
+
+        val detail = adapter.lastErrorMessage?.takeIf { it.isNotBlank() }
+        SpeedResult(
+          serverId = server.id,
+          pingMs = server.pingMs,
+          downloadMbps = 0.0,
+          error = lastError ?: detail ?: "Таймаут 4 сек",
+        )
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        SpeedResult(
+          serverId = server.id,
+          pingMs = server.pingMs,
+          downloadMbps = null,
+          error = e.message ?: adapter.lastErrorMessage ?: "Ошибка теста скорости",
+        )
+      } finally {
+        commandServer?.let { srv ->
+          runCatching { srv.closeService() }
+          runCatching { srv.close() }
+        }
+      }
+    }
+  }
+
+  private fun runDownloadThroughProxy(
+    server: VpnServer,
+    client: OkHttpClient,
+    url: String,
+  ): SpeedResult {
+    val request = Request.Builder()
+      .url(url)
+      .header("User-Agent", "TapTunnel-SpeedTest/1.0")
+      .header("Cache-Control", "no-cache")
+      .build()
+
+    val startNanos = System.nanoTime()
+    return try {
+      client.newCall(request).execute().use { response ->
+        if (!response.isSuccessful) {
+          return SpeedResult(
+            serverId = server.id,
+            pingMs = server.pingMs,
+            downloadMbps = null,
+            error = "HTTP ${response.code}",
+          )
+        }
+        val firstBytePingMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
+        val bodyStream = response.body?.byteStream() ?: return SpeedResult(
+          serverId = server.id,
+          pingMs = firstBytePingMs,
+          downloadMbps = null,
+          error = "Пустой ответ сервера",
+        )
+
+        val transferStartNanos = System.nanoTime()
+        val buffer = ByteArray(32 * 1024)
+        var totalBytes = 0L
+
+        while (true) {
+          val elapsedMs = (System.nanoTime() - transferStartNanos) / 1_000_000L
+          if (elapsedMs >= HARD_TIMEOUT_MS) break
+          val read = bodyStream.read(buffer)
+          if (read == -1) break
+          totalBytes += read
+        }
+
+        val totalTransferMs = ((System.nanoTime() - transferStartNanos) / 1_000_000L).coerceAtLeast(1L)
+        val mbps = calculateMbps(totalBytes, totalTransferMs)
+        SpeedResult(
+          serverId = server.id,
+          pingMs = firstBytePingMs,
+          downloadMbps = mbps,
+          bytesDownloaded = totalBytes,
+          elapsedMs = totalTransferMs,
+        )
+      }
+    } catch (e: Exception) {
+      SpeedResult(
+        serverId = server.id,
+        pingMs = server.pingMs,
+        downloadMbps = null,
+        error = e.message ?: "Сбой загрузки",
+      )
+    }
+  }
+
+  private suspend fun waitForLocalPort(port: Int, maxWaitMs: Long): Boolean {
+    val deadline = System.currentTimeMillis() + maxWaitMs
+    while (System.currentTimeMillis() < deadline) {
+      val open = runCatching {
+        Socket().use { socket ->
+          socket.connect(InetSocketAddress("127.0.0.1", port), 150)
+        }
+      }.isSuccess
+      if (open) return true
+      delay(60L)
+    }
+    return false
+  }
+
+  /**
+   * Minimal headless [PlatformInterface] & [CommandServerHandler] for temporary
+   * outbound speed tests and HTTP 204 health checks without creating a TUN interface.
+   */
+  private class HeadlessSpeedTestPlatformAdapter(
+    context: Context,
+  ) : PlatformInterface, CommandServerHandler {
+
+    @Volatile
+    var lastErrorMessage: String? = null
+      private set
+
+    private val connectivityManager = context.getSystemService(ConnectivityManager::class.java)
+
+    override fun usePlatformAutoDetectInterfaceControl(): Boolean = false
+    override fun autoDetectInterfaceControl(fd: Int) = Unit
+    override fun openTun(options: TunOptions): Int {
+      throw UnsupportedOperationException("TUN is not used during headless speed tests")
+    }
+
+    override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
+      val activeNetwork = connectivityManager.activeNetwork ?: return
+      val linkProps = connectivityManager.getLinkProperties(activeNetwork) ?: return
+      val ifName = linkProps.interfaceName ?: return
+      val ifIndex = runCatching { JavaNetworkInterface.getByName(ifName)?.index ?: -1 }.getOrDefault(-1)
+      val caps = connectivityManager.getNetworkCapabilities(activeNetwork)
+      val isExpensive = caps != null && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+      listener.updateDefaultInterface(ifName, ifIndex, isExpensive, false)
+    }
+
+    override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener) = Unit
+
+    override fun getInterfaces(): NetworkInterfaceIterator {
+      val result = mutableListOf<LibboxNetworkInterface>()
+      val all = runCatching {
+        Collections.list(JavaNetworkInterface.getNetworkInterfaces())
+      }.getOrDefault(emptyList())
+      for (nif in all) {
+        if (nif.isLoopback || !nif.isUp) continue
+        val addrs = nif.interfaceAddresses.mapNotNull { ia ->
+          val addr = ia.address?.hostAddress?.substringBefore('%') ?: return@mapNotNull null
+          "$addr/${ia.networkPrefixLength}"
+        }
+        if (addrs.isEmpty()) continue
+        result += LibboxNetworkInterface().apply {
+          index = nif.index
+          name = nif.name
+          mtu = runCatching { nif.mtu }.getOrDefault(1500)
+          addresses = SimpleStringIterator(addrs)
+          type = Libbox.InterfaceTypeOther
+        }
+      }
+      return SimpleNetworkInterfaceIterator(result)
+    }
+
+    override fun findConnectionOwner(
+      ipProtocol: Int,
+      sourceAddress: String,
+      sourcePort: Int,
+      destinationAddress: String,
+      destinationPort: Int,
+    ): ConnectionOwner = ConnectionOwner()
+
+    override fun clearDNSCache() = Unit
+    override fun includeAllNetworks(): Boolean = false
+    override fun localDNSTransport(): LocalDNSTransport? = null
+    override fun readWIFIState(): WIFIState? = null
+    override fun registerMyInterface(name: String) = Unit
+    override fun sendNotification(notification: Notification) = Unit
+    override fun cancelNotification(identifier: String, id: Int) = Unit
+    override fun startNeighborMonitor(listener: NeighborUpdateListener) = Unit
+    override fun closeNeighborMonitor(listener: NeighborUpdateListener) = Unit
+    override fun tailscaleHostname(): String = ""
+    override fun underAppStore(): Boolean = false
+    override fun underNetworkExtension(): Boolean = false
+    override fun usePlatformBridge(): Boolean = false
+    override fun createBridge(options: BridgeOptions): BridgeSession {
+      throw UnsupportedOperationException("Bridge disabled")
+    }
+    override fun usePlatformShell(): Boolean = false
+    override fun checkPlatformShell() {
+      throw UnsupportedOperationException("Shell disabled")
+    }
+    override fun lookupSFTPServer(): String {
+      throw UnsupportedOperationException("SFTP disabled")
+    }
+    override fun lookupUser(name: String): PlatformUser {
+      throw UnsupportedOperationException("User lookup disabled")
+    }
+    override fun openShellSession(
+      user: PlatformUser,
+      shell: String,
+      env: StringIterator,
+      workDir: String,
+      cols: Int,
+      rows: Int,
+    ): ShellSession {
+      throw UnsupportedOperationException("Shell disabled")
+    }
+    override fun readSystemSSHHostKey(): String {
+      throw UnsupportedOperationException("SSH disabled")
+    }
+
+    override fun serviceReload() = Unit
+    override fun serviceStop() = Unit
+    override fun getSystemProxyStatus(): SystemProxyStatus = SystemProxyStatus().apply {
+      available = false
+      enabled = false
+    }
+    override fun setSystemProxyEnabled(isEnabled: Boolean) = Unit
+    override fun writeDebugMessage(message: String?) {
+      if (!message.isNullOrBlank() &&
+        (message.contains("ERROR", ignoreCase = true) || message.contains("WARN", ignoreCase = true))
+      ) {
+        lastErrorMessage = message.take(180)
+      }
+    }
+    override fun connectSSHAgent(): Int {
+      throw UnsupportedOperationException("SSH agent disabled")
+    }
+    override fun triggerNativeCrash() {
+      throw UnsupportedOperationException("Disabled")
+    }
+  }
+
+  private class SimpleStringIterator(private val items: List<String>) : StringIterator {
+    private var idx = 0
+    override fun hasNext(): Boolean = idx < items.size
+    override fun len(): Int = items.size
+    override fun next(): String = items[idx++]
+  }
+
+  private class SimpleNetworkInterfaceIterator(
+    private val items: List<LibboxNetworkInterface>,
+  ) : NetworkInterfaceIterator {
+    private var idx = 0
+    override fun hasNext(): Boolean = idx < items.size
+    override fun next(): LibboxNetworkInterface = items[idx++]
+  }
+}

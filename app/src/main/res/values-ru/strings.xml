@@ -1,0 +1,54 @@
+<resources>
+    <string name="app_name">TapTunnel</string>
+    <string name="vpn_notification_channel_name">Статус VPN-туннеля</string>
+    <string name="vpn_notification_channel_desc">Отображает состояние шифрованного соединения и быстрое отключение</string>
+    <string name="action_disconnect">Отключить</string>
+
+    <string name="nav_home">Защита</string>
+    <string name="nav_regions">Серверы</string>
+    <string name="nav_logs">Журнал</string>
+    <string name="nav_config">Параметры</string>
+
+    <string name="status_disconnected">Отключено</string>
+    <string name="status_connecting">Подключение…</string>
+    <string name="status_connected">Защищено</string>
+    <string name="status_disconnecting">Отключение…</string>
+    <string name="status_error">Ошибка подключения</string>
+
+    <string name="tap_to_connect">Нажмите один раз для защиты</string>
+    <string name="tap_to_cancel">Нажмите для отмены</string>
+    <string name="tap_to_disconnect">Нажмите для отключения</string>
+    <string name="one_tap_hint">Мгновенное подключение в одно касание • sing-box Core</string>
+
+    <string name="label_region">Маршрут выхода</string>
+    <string name="label_change">Выбрать</string>
+    <string name="label_session_time">Время сессии</string>
+    <string name="label_download">Загрузка</string>
+    <string name="label_upload">Отдача</string>
+    <string name="label_ping">Пинг</string>
+    <string name="ping_measuring">Замер…</string>
+    <string name="ping_standby">— мс</string>
+    <string name="stats_live_header">Телеметрия канала</string>
+    <string name="stats_standby_hint">Скорость, длительность и пинг появятся сразу после включения VPN</string>
+    <string name="label_socks_port">SOCKS5</string>
+    <string name="label_http_port">HTTP</string>
+
+    <string name="regions_title">Локации серверов</string>
+    <string name="regions_subtitle">Выберите узел для шифрованной маршрутизации трафика</string>
+    <string name="regions_search_hint">Поиск страны или кода…</string>
+
+    <string name="logs_title">Журнал туннеля</string>
+    <string name="logs_subtitle">Диагностика sing-box (libbox) и интерфейса tun0</string>
+    <string name="logs_empty">Нажмите «Старт» на главном экране, чтобы запустить поток диагностики.</string>
+    <string name="logs_filter_all">Все события</string>
+    <string name="logs_filter_issues">Предупреждения</string>
+    <string name="logs_copy">Копировать</string>
+    <string name="logs_clear">Очистить</string>
+
+    <string name="config_title">Параметры sing-box</string>
+    <string name="config_subtitle">Настройки ядра libbox, подписок URL, DNS и MTU</string>
+    <string name="config_import_json">Импорт JSON-конфига sing-box</string>
+    <string name="config_save">Сохранить</string>
+    <string name="config_reset">Сбросить</string>
+    <string name="config_saved_toast">Параметры сохранены</string>
+</resources>

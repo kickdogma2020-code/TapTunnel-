@@ -1,0 +1,99 @@
+package com.example.model
+
+enum class VpnConnectionState {
+  DISCONNECTED,
+  CONNECTING,
+  CONNECTED,
+  DISCONNECTING,
+  ERROR,
+}
+
+enum class LogLevel {
+  INFO,
+  WARN,
+  ERROR,
+}
+
+data class DiagnosticLogEntry(
+  val id: Long,
+  val timestampMillis: Long,
+  val level: LogLevel,
+  val message: String,
+)
+
+data class RegionOption(
+  val code: String,
+  val label: String,
+  val subtitle: String,
+  val flagEmoji: String,
+)
+
+data class TunnelSettings(
+  val selectedRegionCode: String = "",
+  val customConfigJson: String = "",
+  val splitTunnelBypassSelf: Boolean = true,
+  val mtu: Int = DEFAULT_MTU,
+  val dnsServer: String = DEFAULT_DNS_SERVER,
+  val tunStack: String = DEFAULT_TUN_STACK,
+) {
+  companion object {
+    const val DEFAULT_MTU = 1400
+    const val MIN_MTU = 1280
+    const val MAX_MTU = 1500
+    const val DEFAULT_DNS_SERVER = "1.1.1.1"
+    const val DEFAULT_TUN_STACK = "gvisor"
+  }
+}
+
+data class TunnelUiState(
+  val connectionState: VpnConnectionState = VpnConnectionState.DISCONNECTED,
+  val connectedSinceMillis: Long? = null,
+  val elapsedSeconds: Long = 0L,
+  val activeRegionCode: String = "",
+  val socksProxyPort: Int = 0,
+  val httpProxyPort: Int = 0,
+  val bytesSent: Long = 0L,
+  val bytesReceived: Long = 0L,
+  val uploadSpeedBytesPerSec: Long = 0L,
+  val downloadSpeedBytesPerSec: Long = 0L,
+  val pingMs: Long? = null,
+  val availableRegionCodes: List<String> = emptyList(),
+  val errorMessage: String? = null,
+  val statusMessage: String = "Готов к подключению одним касанием",
+)
+
+object KnownRegions {
+  val defaults: List<RegionOption> = listOf(
+    RegionOption("", "Оптимальный узел", "Автоматический выбор зарубежного сервера", "⚡"),
+    RegionOption("DE", "Германия", "Франкфурт", "🇩🇪"),
+    RegionOption("NL", "Нидерланды", "Амстердам", "🇳🇱"),
+    RegionOption("FI", "Финляндия", "Хельсинки", "🇫🇮"),
+    RegionOption("SE", "Швеция", "Стокгольм", "🇸🇪"),
+    RegionOption("CH", "Швейцария", "Цюрих", "🇨🇭"),
+    RegionOption("GB", "Великобритания", "Лондон / Манчестер", "🇬🇧"),
+    RegionOption("FR", "Франция", "Париж", "🇫🇷"),
+    RegionOption("US", "США", "Северная Америка", "🇺🇸"),
+    RegionOption("CA", "Канада", "Торонто", "🇨🇦"),
+    RegionOption("JP", "Япония", "Токио", "🇯🇵"),
+    RegionOption("SG", "Сингапур", "Азиатско-Тихоокеанский регион", "🇸🇬"),
+  )
+
+  fun findByCode(code: String): RegionOption {
+    val normalized = code.trim().uppercase()
+    if (normalized.isEmpty()) return defaults.first()
+    return defaults.firstOrNull { it.code == normalized }
+      ?: RegionOption(
+        code = normalized,
+        label = normalized,
+        subtitle = "Узел sing-box",
+        flagEmoji = countryCodeToFlag(normalized),
+      )
+  }
+
+  private fun countryCodeToFlag(countryCode: String): String {
+    if (countryCode.length != 2 || !countryCode.all { it in 'A'..'Z' }) return "🌐"
+    val first = Character.codePointAt(countryCode, 0) - 0x41 + 0x1F1E6
+    val second = Character.codePointAt(countryCode, 1) - 0x41 + 0x1F1E6
+    return String(Character.toChars(first)) + String(Character.toChars(second))
+  }
+}
