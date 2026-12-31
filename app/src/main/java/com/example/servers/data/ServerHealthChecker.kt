@@ -40,9 +40,9 @@ class ServerHealthChecker(
     const val DEFAULT_TCP_TIMEOUT_MS = 1200
     const val MAX_TCP_CANDIDATES = 500
     const val DEFAULT_PARALLEL_BATCH_SIZE = 10
-    const val DEFAULT_BATCH_TIMEOUT_MS = 5_000L
-    const val MAX_PARALLEL_CANDIDATES = 20
-    const val DEFAULT_TARGET_WORKING = 3
+    const val DEFAULT_BATCH_TIMEOUT_MS = 4_000L
+    const val MAX_PARALLEL_CANDIDATES = 40
+    const val DEFAULT_TARGET_WORKING = 5
 
     fun defaultTcpPing(host: String, port: Int, timeoutMs: Int): Long? {
       if (host.isBlank() || port !in 1..65535) return null
@@ -116,7 +116,7 @@ class ServerHealthChecker(
     onFirstWorking: ((VpnServer) -> Unit)? = null,
   ): List<VpnServer> = coroutineScope {
     val normalizedCountry = countryCode?.trim()?.uppercase()?.takeIf { it.isNotBlank() && it != "UN" }
-    val candidates = servers
+    val filteredSorted = servers
       .asSequence()
       .filter { !it.isRuRelay && !it.countryCode.equals("RU", ignoreCase = true) }
       .filter { SingBoxConfigBuilder.isConfigSupported(it) }
@@ -126,18 +126,47 @@ class ServerHealthChecker(
           .thenBy { protocolPriority(it) }
           .thenBy { it.pingMs ?: Long.MAX_VALUE },
       )
-      .take(maxCandidates.coerceAtLeast(1))
       .toList()
+
+    val safeMaxCandidates = maxCandidates.coerceAtLeast(1)
+    val candidates = if (normalizedCountry == null) {
+      interleaveByCountry(filteredSorted, safeMaxCandidates)
+    } else {
+      filteredSorted.take(safeMaxCandidates)
+    }
 
     if (candidates.isEmpty()) return@coroutineScope emptyList()
 
     val safeBatchSize = batchSize.coerceIn(1, 20)
     val safeTarget = targetWorkingCount.coerceAtLeast(1)
+    val candidateDistinctCountries = candidates
+      .asSequence()
+      .map { it.countryCode.trim().uppercase() }
+      .filter { it.isNotBlank() && it != "UN" }
+      .distinct()
+      .count()
+    val requireDistinctCountries = normalizedCountry == null && candidateDistinctCountries >= safeTarget
+
     val stateMutex = Mutex()
     val verified = mutableListOf<VpnServer>()
     val verifiedIds = mutableSetOf<String>()
+    val verifiedCountries = mutableSetOf<String>()
     var checkedSoFar = 0
     var notifiedFirst = false
+
+    fun hasReachedTargetLocked(): Boolean =
+      if (requireDistinctCountries) {
+        verifiedCountries.size >= safeTarget
+      } else {
+        verified.size >= safeTarget
+      }
+
+    fun remainingTargetLocked(): Int =
+      if (requireDistinctCountries) {
+        (safeTarget - verifiedCountries.size).coerceAtLeast(1)
+      } else {
+        (safeTarget - verified.size).coerceAtLeast(1)
+      }
 
     suspend fun recordVerified(server: VpnServer, latencyMs: Long) {
       var verifiedServer: VpnServer? = null
@@ -150,6 +179,10 @@ class ServerHealthChecker(
             isAvailable = true,
           )
           verified += copy
+          val normalizedSrvCountry = server.countryCode.trim().uppercase()
+          if (normalizedSrvCountry.isNotBlank() && normalizedSrvCountry != "UN") {
+            verifiedCountries += normalizedSrvCountry
+          }
           verifiedServer = copy
           if (!notifiedFirst) {
             notifiedFirst = true
@@ -166,11 +199,13 @@ class ServerHealthChecker(
 
     for (batch in candidates.chunked(safeBatchSize)) {
       coroutineContext.ensureActive()
-      val currentFound = stateMutex.withLock { verified.size }
-      if (currentFound >= safeTarget) break
+      val (done, remainingTarget, currentProgressCount) = stateMutex.withLock {
+        val progressCount = if (requireDistinctCountries) verifiedCountries.size else verified.size
+        Triple(hasReachedTargetLocked(), remainingTargetLocked(), progressCount)
+      }
+      if (done) break
 
-      val remainingTarget = safeTarget - currentFound
-      onBatchStart(checkedSoFar, batch, candidates.size, currentFound)
+      onBatchStart(checkedSoFar, batch, candidates.size, currentProgressCount)
 
       val batchResults = batchProbe(batch, remainingTarget, batchTimeoutMs) { server, latencyMs ->
         recordVerified(server, latencyMs)
@@ -189,13 +224,36 @@ class ServerHealthChecker(
         }
       }
 
-      val totalFound = stateMutex.withLock { verified.size }
-      if (totalFound >= safeTarget) break
+      val finished = stateMutex.withLock { hasReachedTargetLocked() }
+      if (finished) break
     }
 
     stateMutex.withLock {
       verified.sortedBy { it.verifiedPingMs ?: Long.MAX_VALUE }
     }
+  }
+
+  internal fun interleaveByCountry(sorted: List<VpnServer>, limit: Int): List<VpnServer> {
+    if (sorted.size <= 1) return sorted.take(limit)
+    val buckets = LinkedHashMap<String, ArrayDeque<VpnServer>>()
+    for (srv in sorted) {
+      val code = srv.countryCode.trim().uppercase().ifBlank { "UN" }
+      buckets.getOrPut(code) { ArrayDeque() }.addLast(srv)
+    }
+    val result = ArrayList<VpnServer>(minOf(sorted.size, limit))
+    while (result.size < limit && buckets.isNotEmpty()) {
+      val iterator = buckets.entries.iterator()
+      while (iterator.hasNext() && result.size < limit) {
+        val queue = iterator.next().value
+        if (queue.isNotEmpty()) {
+          result.add(queue.removeFirst())
+        }
+        if (queue.isEmpty()) {
+          iterator.remove()
+        }
+      }
+    }
+    return result
   }
 
   private suspend fun runFastTcpPrefilter(

@@ -10,6 +10,7 @@ import com.example.model.VpnConnectionState
 import com.example.servers.data.GeoIpResolver
 import com.example.servers.model.ServerVerifyState
 import com.example.servers.model.VpnServer
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -44,6 +45,7 @@ object TunnelStateHolder {
 
   private val candidatePoolRef = AtomicReference<List<VpnServer>>(emptyList())
   private val strictCountryRef = AtomicReference<String?>(null)
+  private val isAutoFastestRef = AtomicBoolean(true)
   @Volatile private var activeFlagValue: String = "⚡"
   @Volatile private var activeCountryNameRuValue: String = "Самый быстрый"
 
@@ -66,6 +68,7 @@ object TunnelStateHolder {
     isAutoFastest: Boolean,
   ) {
     candidatePoolRef.set(servers)
+    isAutoFastestRef.set(isAutoFastest)
     val normalizedStrict = strictCountryCode
       ?.trim()
       ?.uppercase()
@@ -76,6 +79,8 @@ object TunnelStateHolder {
   fun getCandidatePool(): List<VpnServer> = candidatePoolRef.get()
 
   fun getStrictCountryCode(): String? = strictCountryRef.get()
+
+  fun isAutoFastestMode(): Boolean = isAutoFastestRef.get()
 
   fun markPoolServerTimeout(serverId: String) {
     if (serverId.isBlank()) return

@@ -157,7 +157,11 @@ class SubscriptionPreferencesRepository(private val context: Context) {
     )
     context.subscriptionDataStore.edit { prefs ->
       prefs[Keys.LAST_WORKING_SERVER] = json.encodeToString(promoted)
-      prefs[Keys.SELECTED_SERVER] = json.encodeToString(promoted)
+      val currentIsAuto = prefs[Keys.IS_AUTO_FASTEST] ?: true
+      val currentCountry = prefs[Keys.SELECTED_COUNTRY_CODE].orEmpty().trim().uppercase()
+      if (currentIsAuto || currentCountry.isBlank() || currentCountry.equals(promoted.countryCode, ignoreCase = true)) {
+        prefs[Keys.SELECTED_SERVER] = json.encodeToString(promoted)
+      }
 
       val existingVerified = prefs[Keys.VERIFIED_SERVERS]
         ?.let { runCatching { json.decodeFromString<List<VpnServer>>(it) }.getOrNull() }

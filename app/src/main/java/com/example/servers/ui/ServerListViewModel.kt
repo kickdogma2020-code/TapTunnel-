@@ -98,6 +98,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
               manualLinks = prefs.manualLinks,
               openVpnEnabled = prefs.openVpnEnabled,
               isAutoFastestSelected = prefs.isAutoFastestSelected,
+              selectedCountryCode = if (prefs.isAutoFastestSelected) null else preferredCountry,
               allCheckedServers = if (current.allCheckedServers.isEmpty()) hydratedList else mergeManualServers(current.allCheckedServers, manualParsed),
               selectedServer = current.selectedServer ?: restoredSelected,
               fetchStatusMessage = if (current.allCheckedServers.isEmpty()) statusHint else current.fetchStatusMessage,
@@ -311,8 +312,8 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
 
   /**
    * Stage 2: fast parallel batch HTTP `204` verification (10 nodes simultaneously per batch,
-   * 3.5 s hard timeout per batch, up to 100 TCP-alive candidates). Stops immediately once
-   * [stopAtVerifiedCount] (default `3`) working servers return HTTP `204`.
+   * 4 s hard timeout per batch, up to 40 TCP-alive candidates). Stops immediately once
+   * [stopAtVerifiedCount] (default `5` distinct countries in global mode) working servers return HTTP `204`.
    *
    * When [countryCode] is non-null, verifies **only nodes from that country** first so selecting
    * Germany searches German servers immediately.
@@ -663,14 +664,22 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   }
 
   fun selectServer(server: VpnServer) {
-    _uiState.update { it.copy(selectedServer = server, isAutoFastestSelected = false) }
+    val lockedCountry = AutoHopSelector.normalizeCountryCode(server.countryCode)
+      ?: server.countryCode.trim().uppercase().takeIf { it.isNotBlank() }
+    _uiState.update {
+      it.copy(
+        selectedServer = server,
+        isAutoFastestSelected = false,
+        selectedCountryCode = lockedCountry,
+      )
+    }
     val snapshot = _uiState.value
     syncTunnelCandidatePool(snapshot)
     syncWidgetWithCurrentSelection(snapshot)
     viewModelScope.launch {
       prefsRepository.saveRegionSelection(
         isAutoFastest = false,
-        countryCode = server.countryCode,
+        countryCode = lockedCountry.orEmpty(),
         selectedServer = server,
       )
     }
@@ -692,7 +701,13 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
     val best = _uiState.value.visibleServers
       .firstOrNull { it.verifyState != ServerVerifyState.TIMEOUT && SingBoxConfigBuilder.isConfigSupported(it) }
       ?: _uiState.value.bestForeignServer
-    _uiState.update { it.copy(selectedServer = best, isAutoFastestSelected = true) }
+    _uiState.update {
+      it.copy(
+        selectedServer = best,
+        isAutoFastestSelected = true,
+        selectedCountryCode = null,
+      )
+    }
     val snapshot = _uiState.value
     syncTunnelCandidatePool(snapshot)
     syncWidgetWithCurrentSelection(snapshot)
@@ -713,40 +728,40 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   }
 
   /**
-   * Picks the next node strictly inside the selected country (or next fastest node overall
-   * when in «Самый быстрый регион» mode), excluding `TIMEOUT` nodes when alternatives exist.
+   * Picks the next node strictly inside the selected country (cycling up to 15 nodes within that country;
+   * cross-country switching is allowed ONLY in «Самый быстрый регион» mode).
    */
   fun selectNextServer(): VpnServer? {
     val state = _uiState.value
-    val visible = state.visibleServers.filter {
-      SingBoxConfigBuilder.isConfigSupported(it) &&
-        !it.isRuRelay &&
-        !it.countryCode.equals("RU", ignoreCase = true)
-    }
-    if (visible.isEmpty()) return null
+    val nextServer = AutoHopSelector.pickNextServerInSelectedRegion(
+      visibleServers = state.visibleServers,
+      currentServer = state.selectedServer,
+      selectedCountryCode = state.selectedCountryCode,
+      isAutoFastest = state.isAutoFastestSelected,
+      maxCountryNodes = MAX_AUTO_HOP_ATTEMPTS,
+    ) ?: return null
 
-    val current = state.selectedServer
-    val pool: List<VpnServer> = if (!state.isAutoFastestSelected && current != null) {
-      val country = current.countryCode.trim().uppercase()
-      val sameCountry = visible.filter { it.countryCode.equals(country, ignoreCase = true) }
-      val nonTimeoutCountry = sameCountry.filter { it.verifyState != ServerVerifyState.TIMEOUT }
-      if (nonTimeoutCountry.isNotEmpty()) nonTimeoutCountry else sameCountry
+    val preservedCountry = if (state.isAutoFastestSelected) {
+      null
     } else {
-      visible.filter { it.verifyState != ServerVerifyState.TIMEOUT }.ifEmpty { visible }
+      AutoHopSelector.normalizeCountryCode(state.selectedCountryCode)
+        ?: AutoHopSelector.normalizeCountryCode(nextServer.countryCode)
+        ?: nextServer.countryCode.trim().uppercase().takeIf { it.isNotBlank() }
     }
-    if (pool.isEmpty()) return null
 
-    val currentIdx = pool.indexOfFirst { it.id == current?.id }
-    val nextServer = if (currentIdx >= 0) pool[(currentIdx + 1) % pool.size] else pool.first()
-
-    _uiState.update { it.copy(selectedServer = nextServer) }
+    _uiState.update {
+      it.copy(
+        selectedServer = nextServer,
+        selectedCountryCode = preservedCountry,
+      )
+    }
     val snapshot = _uiState.value
     syncTunnelCandidatePool(snapshot)
     syncWidgetWithCurrentSelection(snapshot)
     viewModelScope.launch {
       prefsRepository.saveRegionSelection(
         isAutoFastest = snapshot.isAutoFastestSelected,
-        countryCode = if (snapshot.isAutoFastestSelected) "" else nextServer.countryCode,
+        countryCode = preservedCountry.orEmpty(),
         selectedServer = nextServer,
       )
     }
@@ -792,8 +807,18 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
           s
         }
       }
+      val lockedCountry = if (state.isAutoFastestSelected) null else {
+        AutoHopSelector.normalizeCountryCode(state.selectedCountryCode)
+          ?: AutoHopSelector.normalizeCountryCode(state.selectedServer?.countryCode)
+      }
+      val canPromoteSelection = promoted != null && (
+        state.isAutoFastestSelected ||
+          lockedCountry == null ||
+          promoted.countryCode.equals(lockedCountry, ignoreCase = true) ||
+          state.selectedServer?.id == promoted.id
+        )
       val updatedSelected = when {
-        promoted != null -> promoted
+        canPromoteSelection -> promoted
         state.selectedServer?.id == serverId -> state.selectedServer.copy(
           isAvailable = true,
           verifyState = ServerVerifyState.VERIFIED,
@@ -869,11 +894,18 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
           s
         }
       }
-      val strictCountry = if (state.isAutoFastestSelected) null else activeHopCountryCode
-      val picked = pickNextAutoHopCandidate(
+      val strictCountry = if (state.isAutoFastestSelected) {
+        null
+      } else {
+        activeHopCountryCode
+          ?: AutoHopSelector.normalizeCountryCode(state.selectedCountryCode)
+          ?: AutoHopSelector.normalizeCountryCode(state.selectedServer?.countryCode)
+      }
+      val picked = AutoHopSelector.pickNextCandidate(
         servers = markedList,
-        preferredCountryCode = strictCountry,
+        strictCountryCode = strictCountry,
         excludedIds = triedHopServerIds,
+        isAutoFastest = state.isAutoFastestSelected,
       )
       nextCandidate = picked
       // Never overwrite the user's chosen country with another country if no nodes work
@@ -911,7 +943,9 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
     val strictCountry = if (state.isAutoFastestSelected) {
       null
     } else {
-      preferredCountryOverride ?: AutoHopSelector.normalizeCountryCode(state.selectedServer?.countryCode)
+      preferredCountryOverride
+        ?: AutoHopSelector.normalizeCountryCode(state.selectedCountryCode)
+        ?: AutoHopSelector.normalizeCountryCode(state.selectedServer?.countryCode)
     }
     TunnelStateHolder.setCandidatePool(
       servers = state.allCheckedServers,
@@ -975,16 +1009,18 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   companion object {
     const val TARGET_VERIFIED_COUNT = SpeedTestManager.TARGET_WORKING_SERVERS
     const val MANUAL_SOURCE_LABEL = "Вручную"
-    const val MAX_AUTO_HOP_ATTEMPTS = 8
+    const val MAX_AUTO_HOP_ATTEMPTS = 15
 
     fun pickNextAutoHopCandidate(
       servers: List<VpnServer>,
       preferredCountryCode: String?,
       excludedIds: Set<String>,
+      isAutoFastest: Boolean = AutoHopSelector.normalizeCountryCode(preferredCountryCode) == null,
     ): VpnServer? = AutoHopSelector.pickNextCandidate(
       servers = servers,
       strictCountryCode = preferredCountryCode,
       excludedIds = excludedIds,
+      isAutoFastest = isAutoFastest,
     )
   }
 

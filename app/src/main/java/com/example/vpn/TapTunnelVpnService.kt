@@ -74,12 +74,13 @@ class TapTunnelVpnService : VpnService() {
     const val EXTRA_HOP_MAX = "extra_hop_max"
     const val EXTRA_HOP_GENERATION = "extra_hop_generation"
     const val EXTRA_STRICT_COUNTRY = "extra_strict_country"
+    const val EXTRA_IS_AUTO_FASTEST = "extra_is_auto_fastest"
     const val EXTRA_ERROR_MESSAGE = "extra_error_message"
 
     const val AUTO_HOP_PROBE_TIMEOUT_MS = 5_000L
     const val WATCHDOG_INTERVAL_MS = 60_000L
     const val WATCHDOG_FAILURE_THRESHOLD = 2
-    const val DEFAULT_MAX_AUTO_HOP_ATTEMPTS = 8
+    const val DEFAULT_MAX_AUTO_HOP_ATTEMPTS = 15
 
     private const val NOTIFICATION_CHANNEL_ID = "taptunnel_vpn_channel"
     private const val NOTIFICATION_ID = 1042
@@ -100,6 +101,7 @@ class TapTunnelVpnService : VpnService() {
       hopMaxAttempts: Int = DEFAULT_MAX_AUTO_HOP_ATTEMPTS,
       hopGeneration: Long = 0L,
       strictCountryCode: String? = null,
+      isAutoFastest: Boolean = strictCountryCode.isNullOrBlank(),
     ): Intent =
       Intent(context, TapTunnelVpnService::class.java).apply {
         action = ACTION_CONNECT_SINGBOX
@@ -110,6 +112,7 @@ class TapTunnelVpnService : VpnService() {
         putExtra(EXTRA_HOP_ATTEMPT, hopAttempt)
         putExtra(EXTRA_HOP_MAX, hopMaxAttempts)
         putExtra(EXTRA_HOP_GENERATION, hopGeneration)
+        putExtra(EXTRA_IS_AUTO_FASTEST, isAutoFastest)
         if (!strictCountryCode.isNullOrBlank()) {
           putExtra(EXTRA_STRICT_COUNTRY, strictCountryCode)
         }
@@ -149,6 +152,7 @@ class TapTunnelVpnService : VpnService() {
   @Volatile private var lastMixedPort: Int = SingBoxConfigBuilder.DEFAULT_MIXED_PROXY_PORT
   @Volatile private var lastServerId: String = ""
   @Volatile private var currentStrictCountryCode: String? = null
+  @Volatile private var currentIsAutoFastest: Boolean = true
   private val triedHopServerIds: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
   private val isStopping = AtomicBoolean(false)
 
@@ -206,9 +210,18 @@ class TapTunnelVpnService : VpnService() {
         val hopMax = intent.getIntExtra(EXTRA_HOP_MAX, DEFAULT_MAX_AUTO_HOP_ATTEMPTS).coerceAtLeast(1)
         val rawGen = intent.getLongExtra(EXTRA_HOP_GENERATION, 0L)
         val generation = if (rawGen > 0L) rawGen else TunnelStateHolder.nextGeneration()
-        val strictCountry = AutoHopSelector.normalizeCountryCode(intent.getStringExtra(EXTRA_STRICT_COUNTRY))
-          ?: TunnelStateHolder.getStrictCountryCode()
+        val explicitStrict = AutoHopSelector.normalizeCountryCode(intent.getStringExtra(EXTRA_STRICT_COUNTRY))
+        val isAutoFastest = intent.getBooleanExtra(
+          EXTRA_IS_AUTO_FASTEST,
+          explicitStrict == null && TunnelStateHolder.isAutoFastestMode(),
+        )
+        val strictCountry = if (isAutoFastest) {
+          null
+        } else {
+          explicitStrict ?: TunnelStateHolder.getStrictCountryCode()
+        }
 
+        currentIsAutoFastest = isAutoFastest
         currentStrictCountryCode = strictCountry
         if (hopAttempt == 1) {
           triedHopServerIds.clear()
@@ -246,7 +259,9 @@ class TapTunnelVpnService : VpnService() {
         probeJob?.cancel()
         connectJob = serviceScope.launch {
           settingsRepository.updateRegion(regionCode)
-          currentStrictCountryCode = AutoHopSelector.normalizeCountryCode(regionCode)
+          val normalizedRegion = AutoHopSelector.normalizeCountryCode(regionCode)
+          currentStrictCountryCode = normalizedRegion
+          currentIsAutoFastest = (normalizedRegion == null)
           val cfg = lastSingBoxConfig
           if (!cfg.isNullOrBlank()) {
             startForegroundWithNotification("Переключение туннеля…")
@@ -278,6 +293,7 @@ class TapTunnelVpnService : VpnService() {
           val fallbackConfig = lastSingBoxConfig.orEmpty().trim()
           when {
             customConfig.startsWith("{") -> {
+              currentIsAutoFastest = true
               currentStrictCountryCode = null
               startSingBoxTunnelInternal(
                 configJson = customConfig,
@@ -290,6 +306,15 @@ class TapTunnelVpnService : VpnService() {
               )
             }
             fallbackConfig.isNotEmpty() -> {
+              val prefs = subscriptionPrefsRepository.getCurrentPrefs()
+              currentIsAutoFastest = prefs.isAutoFastestSelected
+              currentStrictCountryCode = if (prefs.isAutoFastestSelected) {
+                null
+              } else {
+                AutoHopSelector.normalizeCountryCode(prefs.selectedCountryCode)
+                  ?: AutoHopSelector.normalizeCountryCode(prefs.selectedServer?.countryCode)
+                  ?: TunnelStateHolder.getStrictCountryCode()
+              }
               startSingBoxTunnelInternal(
                 configJson = fallbackConfig,
                 serverLabel = lastSingBoxLabel,
@@ -322,6 +347,7 @@ class TapTunnelVpnService : VpnService() {
         ?: AutoHopSelector.normalizeCountryCode(prefs.selectedServer?.countryCode)
     }
 
+    currentIsAutoFastest = prefs.isAutoFastestSelected
     currentStrictCountryCode = strictCountry
     TunnelStateHolder.setCandidatePool(
       servers = mergedPool,
@@ -428,7 +454,10 @@ class TapTunnelVpnService : VpnService() {
         combined.putIfAbsent(srv.id, srv)
       }
     }
-    return combined.values.toList()
+    val all = combined.values.toList()
+    if (currentIsAutoFastest) return all
+    val locked = currentStrictCountryCode ?: return emptyList()
+    return all.filter { it.countryCode.equals(locked, ignoreCase = true) }
   }
 
   private fun notifyMissingServerAndStop() {
@@ -707,6 +736,7 @@ class TapTunnelVpnService : VpnService() {
     }
 
     val strictCountry = currentStrictCountryCode
+    val isAutoFastest = currentIsAutoFastest
     val pool = buildMergedCandidatePool()
 
     var currentAttempt = attempt
@@ -716,6 +746,7 @@ class TapTunnelVpnService : VpnService() {
         servers = pool,
         strictCountryCode = strictCountry,
         excludedIds = triedHopServerIds,
+        isAutoFastest = isAutoFastest,
       )
       if (candidate == null) {
         val noNodesMsg = if (strictCountry != null) {

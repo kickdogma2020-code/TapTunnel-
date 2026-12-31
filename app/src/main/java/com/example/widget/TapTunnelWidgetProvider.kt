@@ -87,27 +87,32 @@ class TapTunnelWidgetProvider : AppWidgetProvider() {
         else -> R.drawable.widget_dot_gray
       }
       views.setImageViewResource(R.id.widget_status_dot, dotRes)
-      views.setTextViewText(R.id.widget_flag, snapshot.flag)
-      views.setTextViewText(R.id.widget_country, snapshot.countryLabel)
-      views.setTextViewText(R.id.widget_subtitle, snapshot.statusSubtitle)
+      views.setTextViewText(R.id.widget_status_line, snapshot.topStatusText)
       views.setTextColor(
-        R.id.widget_subtitle,
-        if (snapshot.isConnected) Color.parseColor("#FF10E896") else Color.parseColor("#FF8FA2B8"),
+        R.id.widget_status_line,
+        when {
+          snapshot.isConnected -> Color.parseColor("#FFE8FBF3")
+          snapshot.isConnecting -> Color.parseColor("#FFFFD166")
+          else -> Color.parseColor("#FFF4F7FB")
+        },
       )
+      views.setTextViewText(R.id.widget_country_line, snapshot.regionDisplayText)
 
       val isActive = snapshot.isConnected || snapshot.isConnecting
-      views.setTextViewText(
-        R.id.widget_toggle_button,
-        context.getString(if (isActive) R.string.widget_stop else R.string.widget_start),
-      )
+      views.setImageViewResource(R.id.widget_toggle_button, R.drawable.ic_widget_power)
       views.setInt(
         R.id.widget_toggle_button,
         "setBackgroundResource",
         if (isActive) R.drawable.widget_btn_stop else R.drawable.widget_btn_start,
       )
-      views.setTextColor(
+      views.setInt(
         R.id.widget_toggle_button,
-        if (isActive) Color.parseColor("#FFFF5C6C") else Color.parseColor("#FF06090F"),
+        "setColorFilter",
+        if (isActive) Color.parseColor("#FFFF5C6C") else Color.parseColor("#FF38BDF8"),
+      )
+      views.setContentDescription(
+        R.id.widget_toggle_button,
+        context.getString(if (isActive) R.string.widget_stop else R.string.widget_start),
       )
 
       val openAppIntent = PendingIntent.getActivity(

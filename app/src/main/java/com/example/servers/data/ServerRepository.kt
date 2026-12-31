@@ -51,19 +51,19 @@ class ServerRepository(
         ),
       ),
       SubscriptionFeed(
-        id = "avencores_1",
-        label = "AvenCores Reality #1",
+        id = "ebrasha_vless",
+        label = "Ebrasha VLESS Pool",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/AvenCores/goida-vpn-configs@main/githubmirror/1.txt",
-          "https://raw.githubusercontent.com/AvenCores/goida-vpn-configs/main/githubmirror/1.txt",
+          "https://cdn.jsdelivr.net/gh/ebrasha/free-v2ray-public-list@main/vless_configs.txt",
+          "https://raw.githubusercontent.com/ebrasha/free-v2ray-public-list/main/vless_configs.txt",
         ),
       ),
       SubscriptionFeed(
-        id = "avencores_2",
-        label = "AvenCores Reality #2",
+        id = "mahdibland_vless",
+        label = "Mahdibland VLESS Aggregator",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/AvenCores/goida-vpn-configs@main/githubmirror/2.txt",
-          "https://raw.githubusercontent.com/AvenCores/goida-vpn-configs/main/githubmirror/2.txt",
+          "https://cdn.jsdelivr.net/gh/mahdibland/V2RayAggregator@master/sub/splitted/vless.txt",
+          "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/sub/splitted/vless.txt",
         ),
       ),
       SubscriptionFeed(
@@ -72,14 +72,6 @@ class ServerRepository(
         urls = listOf(
           "https://cdn.jsdelivr.net/gh/zieng2/wl@main/vless.txt",
           "https://raw.githubusercontent.com/zieng2/wl/main/vless.txt",
-        ),
-      ),
-      SubscriptionFeed(
-        id = "barryfar_vless",
-        label = "Barry-Far VLESS Pool",
-        urls = listOf(
-          "https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/vless.txt",
-          "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/vless.txt",
         ),
       ),
       SubscriptionFeed(

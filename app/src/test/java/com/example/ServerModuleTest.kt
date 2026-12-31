@@ -532,7 +532,7 @@ class ServerModuleTest {
   }
 
   @Test
-  fun serverRepository_includesVerifiedIgareckAvenCoresZieng2BarryFarAndTiagorrgFeeds() {
+  fun serverRepository_includesVerifiedIgareckEbrashaMahdiblandZieng2AndTiagorrgFeeds() {
     assertEquals(15L, ServerRepository.TIMEOUT_SECONDS)
     assertEquals(500, ServerRepository.MAX_CHECK_CANDIDATES)
     assertEquals(500, ServerHealthChecker.MAX_TCP_CANDIDATES)
@@ -540,28 +540,37 @@ class ServerModuleTest {
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/BLACK_VLESS_RUS_mobile.txt"))
     assertTrue(allUrls.contains("https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/BLACK_VLESS_RUS_mobile.txt"))
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/BLACK_VLESS_RUS.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/AvenCores/goida-vpn-configs@main/githubmirror/1.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/AvenCores/goida-vpn-configs@main/githubmirror/2.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/ebrasha/free-v2ray-public-list@main/vless_configs.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/mahdibland/V2RayAggregator@master/sub/splitted/vless.txt"))
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/zieng2/wl@main/vless.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/vless.txt"))
+    assertTrue(allUrls.none { it.contains("AvenCores", ignoreCase = true) })
     assertTrue(allUrls.none { it.contains("kort0881", ignoreCase = true) })
     assertTrue(allUrls.contains("https://tiagorrg.github.io/vless-checker/docs/keys.json"))
     assertEquals(5_000L, TapTunnelVpnService.AUTO_HOP_PROBE_TIMEOUT_MS)
     assertEquals(60_000L, TapTunnelVpnService.WATCHDOG_INTERVAL_MS)
     assertEquals(2, TapTunnelVpnService.WATCHDOG_FAILURE_THRESHOLD)
-    assertEquals(8, TapTunnelVpnService.DEFAULT_MAX_AUTO_HOP_ATTEMPTS)
-    assertEquals(8, ServerListViewModel.MAX_AUTO_HOP_ATTEMPTS)
+    assertEquals(15, TapTunnelVpnService.DEFAULT_MAX_AUTO_HOP_ATTEMPTS)
+    assertEquals(15, ServerListViewModel.MAX_AUTO_HOP_ATTEMPTS)
+    assertEquals(15, AutoHopSelector.MAX_COUNTRY_HOP_NODES)
     assertEquals("КАНАЛ ПРОВЕРЕН • ИНТЕРНЕТ РАБОТАЕТ", TunnelStateHolder.VERIFIED_STATUS_MESSAGE)
   }
 
   @Test
-  fun healthChecker_findWorkingServersInBatches_limitsToTop20LowestPingAndStopsAt3() = runTest {
-    val lines = (1..30).map { idx ->
-      val flag = if (idx <= 15) "%F0%9F%87%A9%F0%9F%87%AA" else "%F0%9F%87%B3%F0%9F%87%B1"
+  fun healthChecker_findWorkingServersInBatches_scans40In4BatchesAndStopsAt5Countries() = runTest {
+    val flags = listOf(
+      "%F0%9F%87%A9%F0%9F%87%AA", // DE
+      "%F0%9F%87%B3%F0%9F%87%B1", // NL
+      "%F0%9F%87%BA%F0%9F%87%B8", // US
+      "%F0%9F%87%AB%F0%9F%87%AE", // FI
+      "%F0%9F%87%AF%F0%9F%87%B5", // JP
+      "%F0%9F%87%B8%F0%9F%87%AC", // SG
+    )
+    val lines = (1..50).map { idx ->
+      val flag = flags[(idx - 1) % flags.size]
       "trojan://p$idx@node$idx.example.net:443?security=tls&sni=node$idx.example.net#$flag%20Node$idx"
     }
     val servers = ConfigParser.parseSubscription(lines.joinToString("\n")).mapIndexed { idx, s ->
-      s.copy(isAvailable = true, pingMs = (30 - idx) * 10L)
+      s.copy(isAvailable = true, pingMs = (50 - idx) * 10L)
     }
 
     val checker = ServerHealthChecker()
@@ -570,38 +579,45 @@ class ServerModuleTest {
 
     val foundAllBatches = checker.findWorkingServersInBatches(
       servers = servers,
-      batchSize = 10,
+      batchSize = ServerHealthChecker.DEFAULT_PARALLEL_BATCH_SIZE,
       maxCandidates = ServerHealthChecker.MAX_PARALLEL_CANDIDATES,
-      targetWorkingCount = 3,
-      batchTimeoutMs = 5_000L,
-      batchProbe = { batch, remaining, timeoutMs, onFound ->
-        assertEquals(5_000L, timeoutMs)
-        assertTrue(remaining in 1..3)
+      targetWorkingCount = ServerHealthChecker.DEFAULT_TARGET_WORKING,
+      batchTimeoutMs = ServerHealthChecker.DEFAULT_BATCH_TIMEOUT_MS,
+      batchProbe = { batch, remaining, timeoutMs, _ ->
+        assertEquals(4_000L, timeoutMs)
+        assertTrue(remaining in 1..5)
         batchSizesSeen += batch.size
         checkedHosts += batch.map { it.host }
         emptyMap()
       },
     )
     assertEquals(0, foundAllBatches.size)
-    assertEquals(listOf(10, 10), batchSizesSeen)
-    assertEquals(20, checkedHosts.size)
-    assertEquals("node30.example.net", checkedHosts.first())
+    assertEquals(listOf(10, 10, 10, 10), batchSizesSeen)
+    assertEquals(40, checkedHosts.size)
 
+    // Batch 1 yields 3 working nodes in only 2 countries (DE, NL) -> must continue to batch 2 until 5 distinct countries are reached
+    var round = 0
     val fastBatches = mutableListOf<Int>()
     val foundEarly = checker.findWorkingServersInBatches(
       servers = servers,
-      batchProbe = { batch, remaining, _, onFound ->
+      batchProbe = { batch, _, _, onFound ->
+        round++
         fastBatches += batch.size
         val hits = mutableMapOf<String, Long>()
-        for (srv in batch.take(remaining.coerceAtMost(3))) {
+        val picks = if (round == 1) {
+          batch.filter { it.countryCode == "DE" || it.countryCode == "NL" }.take(3)
+        } else {
+          batch.filter { it.countryCode in setOf("US", "FI", "JP") }
+        }
+        for (srv in picks) {
           hits[srv.id] = 35L
           onFound(srv, 35L)
         }
         hits
       },
     )
-    assertEquals(listOf(10), fastBatches)
-    assertEquals(3, foundEarly.size)
+    assertEquals(listOf(10, 10), fastBatches)
+    assertEquals(5, foundEarly.map { it.countryCode }.distinct().size)
 
     val deHostsSeen = mutableListOf<String>()
     val foundDe = checker.findWorkingServersInBatches(
@@ -622,9 +638,12 @@ class ServerModuleTest {
     assertEquals("в Нидерландах", GeoIpResolver.countryInPhraseRu("NL"))
     assertEquals("во Франции", GeoIpResolver.countryInPhraseRu("FR"))
     assertEquals(10, SpeedTestManager.PARALLEL_BATCH_SIZE)
-    assertEquals(5_000L, SpeedTestManager.BATCH_PROBE_TIMEOUT_MS)
-    assertEquals(5_000L, ServerHealthChecker.DEFAULT_BATCH_TIMEOUT_MS)
-    assertEquals(3, SpeedTestManager.TARGET_WORKING_SERVERS)
+    assertEquals(40, SpeedTestManager.MAX_PARALLEL_CANDIDATES)
+    assertEquals(40, ServerHealthChecker.MAX_PARALLEL_CANDIDATES)
+    assertEquals(4_000L, SpeedTestManager.BATCH_PROBE_TIMEOUT_MS)
+    assertEquals(4_000L, ServerHealthChecker.DEFAULT_BATCH_TIMEOUT_MS)
+    assertEquals(5, SpeedTestManager.TARGET_WORKING_SERVERS)
+    assertEquals(5, ServerHealthChecker.DEFAULT_TARGET_WORKING)
   }
 
   @Test
@@ -691,15 +710,17 @@ class ServerModuleTest {
         "vless://22222222-2222-2222-2222-222222222222@us-dead.example.net:443?security=reality&sni=www.microsoft.com&pbk=pubKey&type=tcp#%F0%9F%87%BA%F0%9F%87%B8%20US1",
         "vless://22222222-2222-2222-2222-222222222222@us-next.example.net:443?security=reality&sni=www.microsoft.com&pbk=pubKey&type=tcp#%F0%9F%87%BA%F0%9F%87%B8%20US2",
         "trojan://p3@de-fast.example.net:443?security=tls&sni=de-fast.example.net#%F0%9F%87%A9%F0%9F%87%AA%20DE1",
+        "trojan://p4@fr-verified.example.net:443?security=tls&sni=fr-verified.example.net#%F0%9F%87%AB%F0%9F%87%B7%20FR1",
       ).joinToString("\n"),
     )
     val servers = listOf(
       parsed[0].copy(isAvailable = true, pingMs = 20L, verifyState = ServerVerifyState.TIMEOUT),
       parsed[1].copy(isAvailable = true, pingMs = 95L, verifyState = ServerVerifyState.UNCHECKED),
       parsed[2].copy(isAvailable = true, pingMs = 25L, verifyState = ServerVerifyState.UNCHECKED),
+      parsed[3].copy(isAvailable = true, pingMs = 15L, verifyState = ServerVerifyState.VERIFIED, verifiedPingMs = 30L),
     )
 
-    // With strict country US, skips us-dead (TIMEOUT) and picks us-next even though de-fast has lower ping
+    // With strict country US, skips us-dead (TIMEOUT) and picks us-next even though de-fast/fr-verified have lower ping
     val nextSameCountry = ServerListViewModel.pickNextAutoHopCandidate(
       servers = servers,
       preferredCountryCode = "US",
@@ -707,28 +728,63 @@ class ServerModuleTest {
     )
     assertEquals("us-next.example.net", nextSameCountry?.host)
 
-    // Once all US nodes are excluded/timed out, NEVER falls back to Germany
+    // Once all US nodes are excluded/timed out, NEVER falls back to Germany or cached France
     val exhaustedStrict = ServerListViewModel.pickNextAutoHopCandidate(
       servers = servers,
       preferredCountryCode = "US",
       excludedIds = setOf(servers[0].id, servers[1].id),
     )
-    assertEquals(null, exhaustedStrict)
+    assertNull(exhaustedStrict)
     assertEquals(
       "В стране США сейчас нет рабочих узлов, выберите другую",
       AutoHopSelector.noWorkingNodesInCountryMessage("US"),
     )
 
-    // Only when preferredCountryCode is null (Самый быстрый регион), cross-country fallback is allowed
+    // Explicit isAutoFastest = false prevents jumping to other countries even if strictCountryCode is null
+    val blockedWithoutAutoFastest = AutoHopSelector.pickNextCandidate(
+      servers = servers,
+      strictCountryCode = null,
+      isAutoFastest = false,
+      excludedIds = setOf(servers[0].id, servers[1].id),
+    )
+    assertNull(blockedWithoutAutoFastest)
+
+    // Only when isAutoFastest = true & strictCountryCode == null (Самый быстрый регион), cross-country fallback is allowed
     val autoFastest = ServerListViewModel.pickNextAutoHopCandidate(
       servers = servers,
       preferredCountryCode = null,
       excludedIds = setOf(servers[0].id, servers[1].id),
     )
-    assertEquals("de-fast.example.net", autoFastest?.host)
+    assertEquals("fr-verified.example.net", autoFastest?.host)
+
+    // "Следующий ↻" strictly cycles up to 15 nodes within DE and never jumps to FR or US
+    val dePool = (1..18).map { i ->
+      ConfigParser.parseSubscription(
+        "trojan://p$i@de-$i.example.net:443?security=tls&sni=de-$i.example.net#%F0%9F%87%A9%F0%9F%87%AA%20DE$i",
+      ).first().copy(isAvailable = true, pingMs = i * 10L)
+    } + listOf(servers[3], servers[1])
+    val dePicked = AutoHopSelector.pickNextServerInSelectedRegion(
+      visibleServers = dePool,
+      currentServer = dePool.first(),
+      selectedCountryCode = "DE",
+      isAutoFastest = false,
+      maxCountryNodes = 15,
+    )
+    assertEquals("DE", dePicked?.countryCode)
+    assertEquals("de-2.example.net", dePicked?.host)
+
+    // 15th DE node wraps around to 1st DE node, never picking de-16..de-18 or FR/US
+    val deWrapPicked = AutoHopSelector.pickNextServerInSelectedRegion(
+      visibleServers = dePool,
+      currentServer = dePool[14],
+      selectedCountryCode = "DE",
+      isAutoFastest = false,
+      maxCountryNodes = 15,
+    )
+    assertEquals("de-1.example.net", deWrapPicked?.host)
 
     // Selected server numbering inside country returns clean 1-based index
-    val uiState = ServerListUiState(allCheckedServers = servers)
+    val uiState = ServerListUiState(allCheckedServers = servers, selectedCountryCode = "US")
     assertEquals(1, uiState.selectedServerNumberInCountry(servers[1]))
   }
 
@@ -743,7 +799,7 @@ class ServerModuleTest {
       connectionState = VpnConnectionState.CONNECTED,
       isVerified = true,
       autoHopAttempt = 1,
-      autoHopMaxAttempts = 8,
+      autoHopMaxAttempts = 15,
       flag = "🇩🇪",
       countryLabel = "Германия",
       exitIp = "185.220.101.4",
@@ -752,18 +808,22 @@ class ServerModuleTest {
     assertEquals("🇩🇪", connectedSnap.flag)
     assertEquals("Германия", connectedSnap.countryLabel)
     assertEquals("185.220.101.4", connectedSnap.statusSubtitle)
+    assertEquals("VPN 185.220.101.4", connectedSnap.topStatusText)
+    assertEquals("🇩🇪 Германия", connectedSnap.regionDisplayText)
 
     val disconnectedSnap = WidgetStateStore.fromTunnelState(
       connectionState = VpnConnectionState.DISCONNECTED,
       isVerified = false,
       autoHopAttempt = 0,
-      autoHopMaxAttempts = 8,
+      autoHopMaxAttempts = 15,
       flag = "⚡",
       countryLabel = "Самый быстрый",
       exitIp = null,
     )
     assertEquals(false, disconnectedSnap.isConnected)
     assertEquals("Отключено", disconnectedSnap.statusSubtitle)
+    assertEquals("Выкл", disconnectedSnap.topStatusText)
+    assertEquals("⚡ Самый быстрый", disconnectedSnap.regionDisplayText)
   }
 
   @Test

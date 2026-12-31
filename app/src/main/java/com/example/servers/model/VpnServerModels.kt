@@ -126,6 +126,7 @@ data class ServerListUiState(
   val allCheckedServers: List<VpnServer> = emptyList(),
   val selectedServer: VpnServer? = null,
   val isAutoFastestSelected: Boolean = true,
+  val selectedCountryCode: String? = null,
   val selectedFilter: ProtocolFilter = ProtocolFilter.ALL,
   val searchQuery: String = "",
   val isFetching: Boolean = false,
