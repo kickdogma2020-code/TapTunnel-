@@ -91,6 +91,7 @@ import com.example.model.KnownRegions
 import com.example.model.TunnelSettings
 import com.example.model.TunnelUiState
 import com.example.model.VpnConnectionState
+import com.example.servers.data.GeoIpResolver
 import com.example.servers.model.ServerVerifyState
 import com.example.servers.model.VpnServer
 import com.example.ui.components.Formatters
@@ -108,6 +109,8 @@ fun HomeScreen(
   onOpenConfig: () -> Unit,
   modifier: Modifier = Modifier,
   selectedServer: VpnServer? = null,
+  selectedServerNumber: Int = 1,
+  isAutoFastestSelected: Boolean = true,
   onNextServer: (() -> Unit)? = null,
   hasServersToSwitch: Boolean = false,
   onOpenSplitTunneling: (() -> Unit)? = null,
@@ -115,17 +118,23 @@ fun HomeScreen(
 ) {
   val selectedRegion = KnownRegions.findByCode(settings.selectedRegionCode)
   val isSelectedVerified = selectedServer?.verifyState == ServerVerifyState.VERIFIED
-  val displayFlag = selectedServer?.countryFlag ?: selectedRegion.flagEmoji
-  val displayLabel = selectedServer?.name ?: selectedRegion.label
+  val displayFlag = selectedServer?.countryFlag
+    ?: if (isAutoFastestSelected) "⚡" else selectedRegion.flagEmoji
+  val displayLabel = when {
+    selectedServer != null -> "${GeoIpResolver.countryNameRu(selectedServer.countryCode)} #$selectedServerNumber"
+    isAutoFastestSelected -> "Самый быстрый"
+    else -> selectedRegion.label
+  }
   val displaySubtitle = if (selectedServer != null) {
-    val tail = when {
+    val pingPart = when {
       selectedServer.verifyState == ServerVerifyState.VERIFIED && selectedServer.verifiedPingMs != null ->
-        "✓ Проверен (${selectedServer.verifiedPingMs} мс)"
+        "✓ ${selectedServer.verifiedPingMs} мс"
       selectedServer.verifyState == ServerVerifyState.TIMEOUT -> "Таймаут"
-      selectedServer.pingMs != null -> "TCP: ${selectedServer.pingMs} мс"
-      else -> "${selectedServer.host}:${selectedServer.port}"
+      selectedServer.pingMs != null -> "${selectedServer.pingMs} мс"
+      else -> "Готов"
     }
-    "${selectedServer.protocolBadge} • $tail"
+    val ipPart = tunnelState.exitIp?.takeIf { it.isNotBlank() }?.let { " • IP: $it" }.orEmpty()
+    "${selectedServer.protocolBadge} • $pingPart$ipPart"
   } else {
     selectedRegion.subtitle
   }
@@ -208,7 +217,7 @@ fun HomeScreen(
               onClick = onOpenRegions,
             )
             LiveTelemetrySection(tunnelState = tunnelState, mtu = settings.mtu)
-            ProxyPortsBar(tunnelState = tunnelState, onOpenConfig = onOpenConfig)
+            ProxyPortsBar(onOpenConfig = onOpenConfig)
             if (onOpenSplitTunneling != null) {
               SplitTunnelShortcutBar(
                 badge = splitTunnelBadge.orEmpty(),
@@ -255,7 +264,7 @@ fun HomeScreen(
           Spacer(modifier = Modifier.height(14.dp))
           LiveTelemetrySection(tunnelState = tunnelState, mtu = settings.mtu)
           Spacer(modifier = Modifier.height(14.dp))
-          ProxyPortsBar(tunnelState = tunnelState, onOpenConfig = onOpenConfig)
+          ProxyPortsBar(onOpenConfig = onOpenConfig)
           if (onOpenSplitTunneling != null) {
             Spacer(modifier = Modifier.height(10.dp))
             SplitTunnelShortcutBar(
@@ -842,7 +851,7 @@ private fun LiveTelemetrySection(
             )
           }
           Text(
-            text = if (tunnelState.socksProxyPort > 0) "127.0.0.1:${tunnelState.socksProxyPort}" else "sing-box",
+            text = "sing-box Core",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.primary,
           )
@@ -906,7 +915,7 @@ private fun LiveTelemetrySection(
             label = stringResource(R.string.label_ping),
             value = pingValue,
             valueColor = if (tunnelState.pingMs != null) pingColor else MaterialTheme.colorScheme.onSurface,
-            subValue = if (tunnelState.httpProxyPort > 0) "HTTP :${tunnelState.httpProxyPort}" else "sing-box RTT",
+            subValue = "sing-box RTT",
             modifier = Modifier
               .weight(1f)
               .testTag("stat_ping_tile"),
@@ -1012,7 +1021,6 @@ private fun TelemetryTile(
 
 @Composable
 private fun ProxyPortsBar(
-  tunnelState: TunnelUiState,
   onOpenConfig: () -> Unit,
 ) {
   Surface(
@@ -1048,7 +1056,7 @@ private fun ProxyPortsBar(
             color = MaterialTheme.colorScheme.onSurface,
           )
           Text(
-            text = "SOCKS5: ${if (tunnelState.socksProxyPort > 0) tunnelState.socksProxyPort else "авто"} • HTTP: ${if (tunnelState.httpProxyPort > 0) tunnelState.httpProxyPort else "авто"}",
+            text = "Ядро sing-box, DNS, MTU и подписки",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )

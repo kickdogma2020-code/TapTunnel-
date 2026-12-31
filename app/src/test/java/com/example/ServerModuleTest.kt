@@ -1,5 +1,7 @@
 package com.example
 
+import com.example.model.VpnConnectionState
+import com.example.servers.data.AutoHopSelector
 import com.example.servers.data.ConfigParser
 import com.example.servers.data.GeoIpResolver
 import com.example.servers.data.ServerHealthChecker
@@ -14,6 +16,7 @@ import com.example.servers.ui.ServerListViewModel
 import com.example.servers.vpn.SingBoxConfigBuilder
 import com.example.vpn.TapTunnelVpnService
 import com.example.vpn.TunnelStateHolder
+import com.example.widget.WidgetStateStore
 import java.util.Base64
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
@@ -540,7 +543,9 @@ class ServerModuleTest {
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/kort0881/vpn-vless-configs-russia@main/githubmirror/clean/vless.txt"))
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/kort0881/vpn-vless-configs-russia@main/githubmirror/clean/trojan.txt"))
     assertTrue(allUrls.contains("https://tiagorrg.github.io/vless-checker/docs/keys.json"))
-    assertEquals(3_000L, TapTunnelVpnService.AUTO_HOP_PROBE_TIMEOUT_MS)
+    assertEquals(5_000L, TapTunnelVpnService.AUTO_HOP_PROBE_TIMEOUT_MS)
+    assertEquals(60_000L, TapTunnelVpnService.WATCHDOG_INTERVAL_MS)
+    assertEquals(2, TapTunnelVpnService.WATCHDOG_FAILURE_THRESHOLD)
     assertEquals(8, TapTunnelVpnService.DEFAULT_MAX_AUTO_HOP_ATTEMPTS)
     assertEquals(8, ServerListViewModel.MAX_AUTO_HOP_ATTEMPTS)
     assertEquals("КАНАЛ ПРОВЕРЕН • ИНТЕРНЕТ РАБОТАЕТ", TunnelStateHolder.VERIFIED_STATUS_MESSAGE)
@@ -565,9 +570,9 @@ class ServerModuleTest {
       batchSize = 10,
       maxCandidates = ServerHealthChecker.MAX_PARALLEL_CANDIDATES,
       targetWorkingCount = 3,
-      batchTimeoutMs = 3_500L,
+      batchTimeoutMs = 5_000L,
       batchProbe = { batch, remaining, timeoutMs, onFound ->
-        assertEquals(3_500L, timeoutMs)
+        assertEquals(5_000L, timeoutMs)
         assertTrue(remaining in 1..3)
         batchSizesSeen += batch.size
         checkedHosts += batch.map { it.host }
@@ -614,7 +619,8 @@ class ServerModuleTest {
     assertEquals("в Нидерландах", GeoIpResolver.countryInPhraseRu("NL"))
     assertEquals("во Франции", GeoIpResolver.countryInPhraseRu("FR"))
     assertEquals(10, SpeedTestManager.PARALLEL_BATCH_SIZE)
-    assertEquals(3_500L, SpeedTestManager.BATCH_PROBE_TIMEOUT_MS)
+    assertEquals(5_000L, SpeedTestManager.BATCH_PROBE_TIMEOUT_MS)
+    assertEquals(5_000L, ServerHealthChecker.DEFAULT_BATCH_TIMEOUT_MS)
     assertEquals(3, SpeedTestManager.TARGET_WORKING_SERVERS)
   }
 
@@ -676,12 +682,12 @@ class ServerModuleTest {
   }
 
   @Test
-  fun autoHopCandidatePicker_skipsTimeoutAndTriedNodesAndPrefersSameCountry() {
+  fun autoHopCandidatePicker_enforcesStrictCountryIsolationAndCrossCountryOnlyInAutoMode() {
     val parsed = ConfigParser.parseSubscription(
       listOf(
-        "vless://22222222-2222-2222-2222-222222222222@de-dead.example.net:443?security=reality&sni=www.microsoft.com&pbk=pubKey&type=tcp#%F0%9F%87%A9%F0%9F%87%AA%20DE1",
-        "vless://22222222-2222-2222-2222-222222222222@de-next.example.net:443?security=reality&sni=www.microsoft.com&pbk=pubKey&type=tcp#%F0%9F%87%A9%F0%9F%87%AA%20DE2",
-        "trojan://p3@nl-fast.example.net:443?security=tls&sni=nl-fast.example.net#%F0%9F%87%B3%F0%9F%87%B1%20NL1",
+        "vless://22222222-2222-2222-2222-222222222222@us-dead.example.net:443?security=reality&sni=www.microsoft.com&pbk=pubKey&type=tcp#%F0%9F%87%BA%F0%9F%87%B8%20US1",
+        "vless://22222222-2222-2222-2222-222222222222@us-next.example.net:443?security=reality&sni=www.microsoft.com&pbk=pubKey&type=tcp#%F0%9F%87%BA%F0%9F%87%B8%20US2",
+        "trojan://p3@de-fast.example.net:443?security=tls&sni=de-fast.example.net#%F0%9F%87%A9%F0%9F%87%AA%20DE1",
       ).joinToString("\n"),
     )
     val servers = listOf(
@@ -690,20 +696,70 @@ class ServerModuleTest {
       parsed[2].copy(isAvailable = true, pingMs = 25L, verifyState = ServerVerifyState.UNCHECKED),
     )
 
-    // With preferred DE, skips de-dead (TIMEOUT) and picks de-next even though nl-fast has lower ping
+    // With strict country US, skips us-dead (TIMEOUT) and picks us-next even though de-fast has lower ping
     val nextSameCountry = ServerListViewModel.pickNextAutoHopCandidate(
       servers = servers,
-      preferredCountryCode = "DE",
+      preferredCountryCode = "US",
       excludedIds = setOf(servers[0].id),
     )
-    assertEquals("de-next.example.net", nextSameCountry?.host)
+    assertEquals("us-next.example.net", nextSameCountry?.host)
 
-    // Once all DE nodes are excluded/timed out, falls back to NL node
-    val fallbackForeign = ServerListViewModel.pickNextAutoHopCandidate(
+    // Once all US nodes are excluded/timed out, NEVER falls back to Germany
+    val exhaustedStrict = ServerListViewModel.pickNextAutoHopCandidate(
       servers = servers,
-      preferredCountryCode = "DE",
+      preferredCountryCode = "US",
       excludedIds = setOf(servers[0].id, servers[1].id),
     )
-    assertEquals("nl-fast.example.net", fallbackForeign?.host)
+    assertEquals(null, exhaustedStrict)
+    assertEquals(
+      "В стране США сейчас нет рабочих узлов, выберите другую",
+      AutoHopSelector.noWorkingNodesInCountryMessage("US"),
+    )
+
+    // Only when preferredCountryCode is null (Самый быстрый регион), cross-country fallback is allowed
+    val autoFastest = ServerListViewModel.pickNextAutoHopCandidate(
+      servers = servers,
+      preferredCountryCode = null,
+      excludedIds = setOf(servers[0].id, servers[1].id),
+    )
+    assertEquals("de-fast.example.net", autoFastest?.host)
+
+    // Selected server numbering inside country returns clean 1-based index
+    val uiState = ServerListUiState(allCheckedServers = servers)
+    assertEquals(1, uiState.selectedServerNumberInCountry(servers[1]))
+  }
+
+  @Test
+  fun watchdogAndWidgetSnapshot_triggerAfterTwoFailuresAndFormatCleanly() {
+    assertEquals(false, TapTunnelVpnService.shouldWatchdogTriggerAutoHop(0))
+    assertEquals(false, TapTunnelVpnService.shouldWatchdogTriggerAutoHop(1))
+    assertEquals(true, TapTunnelVpnService.shouldWatchdogTriggerAutoHop(2))
+    assertEquals(true, TapTunnelVpnService.shouldWatchdogTriggerAutoHop(3))
+
+    val connectedSnap = WidgetStateStore.fromTunnelState(
+      connectionState = VpnConnectionState.CONNECTED,
+      isVerified = true,
+      autoHopAttempt = 1,
+      autoHopMaxAttempts = 8,
+      flag = "🇩🇪",
+      countryLabel = "Германия",
+      exitIp = "185.220.101.4",
+    )
+    assertTrue(connectedSnap.isConnected)
+    assertEquals("🇩🇪", connectedSnap.flag)
+    assertEquals("Германия", connectedSnap.countryLabel)
+    assertEquals("185.220.101.4", connectedSnap.statusSubtitle)
+
+    val disconnectedSnap = WidgetStateStore.fromTunnelState(
+      connectionState = VpnConnectionState.DISCONNECTED,
+      isVerified = false,
+      autoHopAttempt = 0,
+      autoHopMaxAttempts = 8,
+      flag = "⚡",
+      countryLabel = "Самый быстрый",
+      exitIp = null,
+    )
+    assertEquals(false, disconnectedSnap.isConnected)
+    assertEquals("Отключено", disconnectedSnap.statusSubtitle)
   }
 }

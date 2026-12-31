@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.model.LogLevel
+import com.example.servers.data.AutoHopSelector
 import com.example.servers.data.ConfigParser
 import com.example.servers.data.GeoIpResolver
 import com.example.servers.data.ServerHealthChecker
@@ -19,6 +20,9 @@ import com.example.servers.model.VpnProtocol
 import com.example.servers.model.VpnServer
 import com.example.servers.vpn.SingBoxConfigBuilder
 import com.example.vpn.TunnelStateHolder
+import com.example.widget.TapTunnelTileService
+import com.example.widget.TapTunnelWidgetProvider
+import com.example.widget.WidgetStateStore
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -42,6 +46,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   private var verifyJob: Job? = null
   private var speedTestJob: Job? = null
 
+  private var hasHydratedFromPrefs = false
   private var activeHopGeneration: Long = 0L
   private var activeHopCountryCode: String? = null
   private val triedHopServerIds = mutableSetOf<String>()
@@ -50,15 +55,69 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
     viewModelScope.launch {
       prefsRepository.prefsFlow.collect { prefs ->
         val manualParsed = parseManualLinks(prefs.manualLinks)
-        _uiState.update { current ->
-          val mergedServers = mergeManualServers(current.allCheckedServers, manualParsed)
-          current.copy(
-            customSubscriptionUrls = prefs.customUrls,
-            manualLinks = prefs.manualLinks,
-            openVpnEnabled = prefs.openVpnEnabled,
-            allCheckedServers = mergedServers,
-            selectedServer = current.selectedServer ?: prefs.selectedServer ?: manualParsed.firstOrNull(),
+        if (!hasHydratedFromPrefs) {
+          hasHydratedFromPrefs = true
+          val hydratedList = buildHydratedCache(
+            verifiedServers = prefs.verifiedServers,
+            cachedServers = prefs.cachedServers,
+            lastWorkingServer = prefs.lastWorkingServer,
+            selectedServer = prefs.selectedServer,
+            manualParsed = manualParsed,
           )
+          val preferredCountry = AutoHopSelector.normalizeCountryCode(prefs.selectedCountryCode)
+            ?: AutoHopSelector.normalizeCountryCode(prefs.selectedServer?.countryCode)
+          val restoredSelected = when {
+            prefs.isAutoFastestSelected -> {
+              prefs.lastWorkingServer?.takeIf { !it.isRuRelay }
+                ?: prefs.verifiedServers.firstOrNull { !it.isRuRelay }
+                ?: prefs.selectedServer
+                ?: hydratedList.firstOrNull()
+            }
+            preferredCountry != null -> {
+              listOfNotNull(prefs.lastWorkingServer, prefs.selectedServer)
+                .firstOrNull { it.countryCode.equals(preferredCountry, ignoreCase = true) && !it.isRuRelay }
+                ?: hydratedList.firstOrNull { it.countryCode.equals(preferredCountry, ignoreCase = true) }
+                ?: prefs.selectedServer
+            }
+            else -> prefs.selectedServer ?: prefs.lastWorkingServer ?: hydratedList.firstOrNull()
+          }
+          val statusHint = if (hydratedList.isNotEmpty()) {
+            val verifiedCount = hydratedList.count { it.verifyState == ServerVerifyState.VERIFIED }
+            if (verifiedCount > 0) {
+              "Восстановлено $verifiedCount проверенных и ${hydratedList.size} кэшированных узлов."
+            } else {
+              "Восстановлено ${hydratedList.size} кэшированных узлов. Готово к подключению."
+            }
+          } else {
+            _uiState.value.fetchStatusMessage
+          }
+
+          _uiState.update { current ->
+            current.copy(
+              customSubscriptionUrls = prefs.customUrls,
+              manualLinks = prefs.manualLinks,
+              openVpnEnabled = prefs.openVpnEnabled,
+              isAutoFastestSelected = prefs.isAutoFastestSelected,
+              allCheckedServers = if (current.allCheckedServers.isEmpty()) hydratedList else mergeManualServers(current.allCheckedServers, manualParsed),
+              selectedServer = current.selectedServer ?: restoredSelected,
+              fetchStatusMessage = if (current.allCheckedServers.isEmpty()) statusHint else current.fetchStatusMessage,
+            )
+          }
+          val currentState = _uiState.value
+          syncTunnelCandidatePool(currentState)
+          syncWidgetWithCurrentSelection(currentState)
+        } else {
+          _uiState.update { current ->
+            val mergedServers = mergeManualServers(current.allCheckedServers, manualParsed)
+            current.copy(
+              customSubscriptionUrls = prefs.customUrls,
+              manualLinks = prefs.manualLinks,
+              openVpnEnabled = prefs.openVpnEnabled,
+              allCheckedServers = mergedServers,
+              selectedServer = current.selectedServer ?: prefs.selectedServer ?: manualParsed.firstOrNull(),
+            )
+          }
+          syncTunnelCandidatePool(_uiState.value)
         }
       }
     }
@@ -153,12 +212,40 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
 
         val resolvedForeign = GeoIpResolver.resolveUnknownCountries(tcpAliveServers)
         val manualParsed = parseManualLinks(_uiState.value.manualLinks)
-        val liveServers = mergeManualServers(resolvedForeign, manualParsed)
+        val previousVerifiedById = _uiState.value.allCheckedServers
+          .filter { it.verifyState == ServerVerifyState.VERIFIED }
+          .associateBy { it.id }
+        val mergedWithVerified = mergeManualServers(resolvedForeign, manualParsed).map { srv ->
+          val prevVerified = previousVerifiedById[srv.id]
+          if (prevVerified != null) {
+            srv.copy(
+              verifyState = ServerVerifyState.VERIFIED,
+              verifiedPingMs = prevVerified.verifiedPingMs,
+              downloadMbps = prevVerified.downloadMbps ?: srv.downloadMbps,
+            )
+          } else {
+            srv
+          }
+        }
+        val extraPersistedVerified = previousVerifiedById.values.filter { pv ->
+          mergedWithVerified.none { it.id == pv.id }
+        }
+        val liveServers = extraPersistedVerified + mergedWithVerified
         val regionCount = liveServers.map { it.countryCode.uppercase() }.distinct().size
 
         _uiState.update { state ->
           val currentSelectedId = state.selectedServer?.id
+          val chosenCountry = AutoHopSelector.normalizeCountryCode(state.selectedServer?.countryCode)
           val matchingSelected = liveServers.firstOrNull { it.id == currentSelectedId }
+          val sameCountryFallback = if (!state.isAutoFastestSelected && chosenCountry != null) {
+            liveServers.firstOrNull {
+              it.countryCode.equals(chosenCountry, ignoreCase = true) &&
+                !it.isRuRelay &&
+                SingBoxConfigBuilder.isConfigSupported(it)
+            }
+          } else {
+            null
+          }
           val fallbackForeign = liveServers.firstOrNull {
             !it.isRuRelay && !it.countryCode.equals("RU", ignoreCase = true) &&
               SingBoxConfigBuilder.isConfigSupported(it)
@@ -166,6 +253,8 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
           val updatedSelected = when {
             state.isAutoFastestSelected -> fallbackForeign ?: matchingSelected ?: state.selectedServer
             matchingSelected != null && !matchingSelected.isRuRelay -> matchingSelected
+            sameCountryFallback != null -> sameCountryFallback
+            chosenCountry != null -> state.selectedServer
             else -> fallbackForeign ?: state.selectedServer
           }
           state.copy(
@@ -182,6 +271,11 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
             } else null,
           )
         }
+
+        val currentSnapshot = _uiState.value
+        syncTunnelCandidatePool(currentSnapshot)
+        syncWidgetWithCurrentSelection(currentSnapshot)
+        persistServerCache(currentSnapshot.allCheckedServers)
 
         TunnelStateHolder.addLog(
           "Быстрый TCP-фильтр + GeoIP завершены: ${liveServers.size} серверов в $regionCount странах",
@@ -412,6 +506,9 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
             verifyStatusMessage = summary,
           )
         }
+        val latest = _uiState.value
+        syncTunnelCandidatePool(latest)
+        persistServerCache(latest.allCheckedServers)
         TunnelStateHolder.addLog(summary, if (finalFound > 0) LogLevel.INFO else LogLevel.WARN)
         if (finalFound == 0) {
           onNotFound?.invoke(summary)
@@ -567,8 +664,15 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
 
   fun selectServer(server: VpnServer) {
     _uiState.update { it.copy(selectedServer = server, isAutoFastestSelected = false) }
+    val snapshot = _uiState.value
+    syncTunnelCandidatePool(snapshot)
+    syncWidgetWithCurrentSelection(snapshot)
     viewModelScope.launch {
-      prefsRepository.saveSelectedServer(server)
+      prefsRepository.saveRegionSelection(
+        isAutoFastest = false,
+        countryCode = server.countryCode,
+        selectedServer = server,
+      )
     }
     TunnelStateHolder.addLog(
       "Выбран сервер: ${server.countryFlag} ${GeoIpResolver.countryNameRu(server.countryCode)} — ${server.name} (${server.protocolBadge})",
@@ -589,8 +693,15 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
       .firstOrNull { it.verifyState != ServerVerifyState.TIMEOUT && SingBoxConfigBuilder.isConfigSupported(it) }
       ?: _uiState.value.bestForeignServer
     _uiState.update { it.copy(selectedServer = best, isAutoFastestSelected = true) }
+    val snapshot = _uiState.value
+    syncTunnelCandidatePool(snapshot)
+    syncWidgetWithCurrentSelection(snapshot)
     viewModelScope.launch {
-      prefsRepository.saveSelectedServer(best)
+      prefsRepository.saveRegionSelection(
+        isAutoFastest = true,
+        countryCode = "",
+        selectedServer = best,
+      )
     }
     if (best != null) {
       TunnelStateHolder.addLog(
@@ -602,8 +713,8 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   }
 
   /**
-   * Picks the next node in the current country (or next fastest node overall in
-   * «Самый быстрый регион» mode), excluding `TIMEOUT` nodes when alternatives exist.
+   * Picks the next node strictly inside the selected country (or next fastest node overall
+   * when in «Самый быстрый регион» mode), excluding `TIMEOUT` nodes when alternatives exist.
    */
   fun selectNextServer(): VpnServer? {
     val state = _uiState.value
@@ -619,22 +730,25 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
       val country = current.countryCode.trim().uppercase()
       val sameCountry = visible.filter { it.countryCode.equals(country, ignoreCase = true) }
       val nonTimeoutCountry = sameCountry.filter { it.verifyState != ServerVerifyState.TIMEOUT }
-      val candidatePool = if (nonTimeoutCountry.size > 1) nonTimeoutCountry else sameCountry
-      if (candidatePool.size > 1) {
-        candidatePool
-      } else {
-        visible.filter { it.verifyState != ServerVerifyState.TIMEOUT }.ifEmpty { visible }
-      }
+      if (nonTimeoutCountry.isNotEmpty()) nonTimeoutCountry else sameCountry
     } else {
       visible.filter { it.verifyState != ServerVerifyState.TIMEOUT }.ifEmpty { visible }
     }
+    if (pool.isEmpty()) return null
 
     val currentIdx = pool.indexOfFirst { it.id == current?.id }
     val nextServer = if (currentIdx >= 0) pool[(currentIdx + 1) % pool.size] else pool.first()
 
     _uiState.update { it.copy(selectedServer = nextServer) }
+    val snapshot = _uiState.value
+    syncTunnelCandidatePool(snapshot)
+    syncWidgetWithCurrentSelection(snapshot)
     viewModelScope.launch {
-      prefsRepository.saveSelectedServer(nextServer)
+      prefsRepository.saveRegionSelection(
+        isAutoFastest = snapshot.isAutoFastestSelected,
+        countryCode = if (snapshot.isAutoFastestSelected) "" else nextServer.countryCode,
+        selectedServer = nextServer,
+      )
     }
     TunnelStateHolder.addLog(
       "Быстрая смена узла → ${nextServer.countryFlag} ${GeoIpResolver.countryNameRu(nextServer.countryCode)}: ${nextServer.name} (${nextServer.verifiedPingMs ?: nextServer.pingMs ?: "—"} мс)",
@@ -646,12 +760,12 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   fun beginAutoHopSession(server: VpnServer, preferredCountryCode: String? = null): Long {
     val gen = TunnelStateHolder.nextGeneration()
     activeHopGeneration = gen
-    activeHopCountryCode = preferredCountryCode
-      ?.trim()
-      ?.uppercase()
-      ?.takeIf { it.isNotBlank() && it != "UN" }
+    activeHopCountryCode = AutoHopSelector.normalizeCountryCode(preferredCountryCode)
     triedHopServerIds.clear()
     triedHopServerIds.add(server.id)
+    val state = _uiState.value
+    syncTunnelCandidatePool(state, preferredCountryOverride = activeHopCountryCode)
+    TunnelStateHolder.setActiveServerDisplay(server)
     return gen
   }
 
@@ -692,11 +806,54 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
         selectedServer = updatedSelected,
       )
     }
+    val snapshot = _uiState.value
+    syncTunnelCandidatePool(snapshot)
+    syncWidgetWithCurrentSelection(snapshot)
     promoted?.let { srv ->
       viewModelScope.launch {
-        prefsRepository.saveSelectedServer(srv)
+        prefsRepository.saveLastWorkingServer(srv)
+        persistServerCache(snapshot.allCheckedServers)
       }
     }
+  }
+
+  fun markServerTimeout(serverId: String) {
+    if (serverId.isBlank()) return
+    _uiState.update { state ->
+      val markedList = state.allCheckedServers.map { s ->
+        if (s.id == serverId && s.verifyState != ServerVerifyState.VERIFIED) {
+          s.copy(verifyState = ServerVerifyState.TIMEOUT)
+        } else {
+          s
+        }
+      }
+      val updatedSelected = if (state.selectedServer?.id == serverId &&
+        state.selectedServer.verifyState != ServerVerifyState.VERIFIED
+      ) {
+        state.selectedServer.copy(verifyState = ServerVerifyState.TIMEOUT)
+      } else {
+        state.selectedServer
+      }
+      state.copy(
+        allCheckedServers = markedList,
+        selectedServer = updatedSelected,
+      )
+    }
+    syncTunnelCandidatePool(_uiState.value)
+  }
+
+  fun handleAutoHopSwitched(server: VpnServer) {
+    _uiState.update { state ->
+      val existing = state.allCheckedServers.any { it.id == server.id }
+      val nextList = if (existing) state.allCheckedServers else listOf(server) + state.allCheckedServers
+      state.copy(
+        allCheckedServers = nextList,
+        selectedServer = server,
+      )
+    }
+    val snapshot = _uiState.value
+    syncTunnelCandidatePool(snapshot)
+    syncWidgetWithCurrentSelection(snapshot)
   }
 
   fun handleAutoHopTimeout(failedServerId: String, generation: Long): VpnServer? {
@@ -712,12 +869,14 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
           s
         }
       }
+      val strictCountry = if (state.isAutoFastestSelected) null else activeHopCountryCode
       val picked = pickNextAutoHopCandidate(
         servers = markedList,
-        preferredCountryCode = activeHopCountryCode,
+        preferredCountryCode = strictCountry,
         excludedIds = triedHopServerIds,
       )
       nextCandidate = picked
+      // Never overwrite the user's chosen country with another country if no nodes work
       val updatedSelected = when {
         picked != null -> picked
         state.selectedServer?.id == failedServerId ->
@@ -731,6 +890,9 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     val chosen = nextCandidate
+    val snapshot = _uiState.value
+    syncTunnelCandidatePool(snapshot)
+    syncWidgetWithCurrentSelection(snapshot)
     if (chosen != null) {
       triedHopServerIds.add(chosen.id)
       viewModelScope.launch {
@@ -742,6 +904,74 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
     return chosen
   }
 
+  private fun syncTunnelCandidatePool(
+    state: ServerListUiState,
+    preferredCountryOverride: String? = null,
+  ) {
+    val strictCountry = if (state.isAutoFastestSelected) {
+      null
+    } else {
+      preferredCountryOverride ?: AutoHopSelector.normalizeCountryCode(state.selectedServer?.countryCode)
+    }
+    TunnelStateHolder.setCandidatePool(
+      servers = state.allCheckedServers,
+      strictCountryCode = strictCountry,
+      isAutoFastest = state.isAutoFastestSelected,
+    )
+  }
+
+  private fun syncWidgetWithCurrentSelection(state: ServerListUiState) {
+    val sel = state.selectedServer
+    val flag = when {
+      sel != null -> sel.countryFlag
+      state.isAutoFastestSelected -> "⚡"
+      else -> "🌐"
+    }
+    val label = when {
+      sel != null -> GeoIpResolver.countryNameRu(sel.countryCode)
+      state.isAutoFastestSelected -> "Самый быстрый"
+      else -> "TapTunnel"
+    }
+    TunnelStateHolder.setActiveRegionDisplay(flag, label)
+    val tunnel = TunnelStateHolder.state.value
+    val snapshot = WidgetStateStore.fromTunnelState(
+      connectionState = tunnel.connectionState,
+      isVerified = tunnel.isChannelVerified,
+      autoHopAttempt = tunnel.autoHopAttempt,
+      autoHopMaxAttempts = tunnel.autoHopMaxAttempts,
+      flag = flag,
+      countryLabel = label,
+      exitIp = tunnel.exitIp,
+    )
+    val app = getApplication<Application>()
+    WidgetStateStore.save(app, snapshot)
+    TapTunnelWidgetProvider.updateAllWidgets(app)
+    TapTunnelTileService.requestTileRefresh(app)
+  }
+
+  private fun persistServerCache(servers: List<VpnServer>) {
+    val verified = servers.filter { it.verifyState == ServerVerifyState.VERIFIED }
+    viewModelScope.launch {
+      prefsRepository.saveServerCache(verifiedServers = verified, cachedServers = servers)
+    }
+  }
+
+  private fun buildHydratedCache(
+    verifiedServers: List<VpnServer>,
+    cachedServers: List<VpnServer>,
+    lastWorkingServer: VpnServer?,
+    selectedServer: VpnServer?,
+    manualParsed: List<VpnServer>,
+  ): List<VpnServer> {
+    val combined = LinkedHashMap<String, VpnServer>()
+    manualParsed.forEach { combined[it.id] = it }
+    lastWorkingServer?.let { combined.putIfAbsent(it.id, it) }
+    verifiedServers.forEach { combined.putIfAbsent(it.id, it) }
+    selectedServer?.let { combined.putIfAbsent(it.id, it) }
+    cachedServers.forEach { combined.putIfAbsent(it.id, it) }
+    return combined.values.toList()
+  }
+
   companion object {
     const val TARGET_VERIFIED_COUNT = SpeedTestManager.TARGET_WORKING_SERVERS
     const val MANUAL_SOURCE_LABEL = "Вручную"
@@ -751,31 +981,11 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
       servers: List<VpnServer>,
       preferredCountryCode: String?,
       excludedIds: Set<String>,
-    ): VpnServer? {
-      val cleanPool = servers.filter { server ->
-        server.id !in excludedIds &&
-          !server.isRuRelay &&
-          !server.countryCode.equals("RU", ignoreCase = true) &&
-          server.verifyState != ServerVerifyState.TIMEOUT &&
-          SingBoxConfigBuilder.isConfigSupported(server)
-      }
-      if (cleanPool.isEmpty()) return null
-
-      val comparator = compareByDescending<VpnServer> { it.verifyState == ServerVerifyState.VERIFIED }
-        .thenByDescending { it.isReality }
-        .thenBy { it.verifiedPingMs ?: it.pingMs ?: Long.MAX_VALUE }
-
-      val country = preferredCountryCode?.trim()?.uppercase()?.takeIf { it.isNotBlank() && it != "UN" }
-      if (country != null) {
-        val sameCountry = cleanPool
-          .filter { it.countryCode.equals(country, ignoreCase = true) }
-          .sortedWith(comparator)
-          .firstOrNull()
-        if (sameCountry != null) return sameCountry
-      }
-
-      return cleanPool.sortedWith(comparator).firstOrNull()
-    }
+    ): VpnServer? = AutoHopSelector.pickNextCandidate(
+      servers = servers,
+      strictCountryCode = preferredCountryCode,
+      excludedIds = excludedIds,
+    )
   }
 
   fun addCustomSubscriptionUrl(rawUrl: String): String? {

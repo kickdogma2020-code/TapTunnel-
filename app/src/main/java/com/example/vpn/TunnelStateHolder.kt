@@ -1,12 +1,17 @@
 package com.example.vpn
 
+import com.example.model.AutoHopSwitchedEvent
 import com.example.model.AutoHopTimeoutEvent
 import com.example.model.ChannelVerifiedEvent
 import com.example.model.DiagnosticLogEntry
 import com.example.model.LogLevel
 import com.example.model.TunnelUiState
 import com.example.model.VpnConnectionState
+import com.example.servers.data.GeoIpResolver
+import com.example.servers.model.ServerVerifyState
+import com.example.servers.model.VpnServer
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -31,15 +36,91 @@ object TunnelStateHolder {
   private val _autoHopTimeoutEvents = MutableSharedFlow<AutoHopTimeoutEvent>(extraBufferCapacity = 16)
   val autoHopTimeoutEvents: SharedFlow<AutoHopTimeoutEvent> = _autoHopTimeoutEvents.asSharedFlow()
 
+  private val _autoHopSwitchedEvents = MutableSharedFlow<AutoHopSwitchedEvent>(extraBufferCapacity = 16)
+  val autoHopSwitchedEvents: SharedFlow<AutoHopSwitchedEvent> = _autoHopSwitchedEvents.asSharedFlow()
+
   private val _channelVerifiedEvents = MutableSharedFlow<ChannelVerifiedEvent>(extraBufferCapacity = 16)
   val channelVerifiedEvents: SharedFlow<ChannelVerifiedEvent> = _channelVerifiedEvents.asSharedFlow()
+
+  private val candidatePoolRef = AtomicReference<List<VpnServer>>(emptyList())
+  private val strictCountryRef = AtomicReference<String?>(null)
+  @Volatile private var activeFlagValue: String = "⚡"
+  @Volatile private var activeCountryNameRuValue: String = "Самый быстрый"
 
   val currentGeneration: Long
     get() = generationCounter.get()
 
+  val activeFlag: String
+    get() = activeFlagValue
+
+  val activeCountryNameRu: String
+    get() = activeCountryNameRuValue
+
   fun nextGeneration(): Long = generationCounter.incrementAndGet()
 
   fun isActiveGeneration(generation: Long): Boolean = generationCounter.get() == generation
+
+  fun setCandidatePool(
+    servers: List<VpnServer>,
+    strictCountryCode: String?,
+    isAutoFastest: Boolean,
+  ) {
+    candidatePoolRef.set(servers)
+    val normalizedStrict = strictCountryCode
+      ?.trim()
+      ?.uppercase()
+      ?.takeIf { it.isNotBlank() && it != "UN" && !isAutoFastest }
+    strictCountryRef.set(normalizedStrict)
+  }
+
+  fun getCandidatePool(): List<VpnServer> = candidatePoolRef.get()
+
+  fun getStrictCountryCode(): String? = strictCountryRef.get()
+
+  fun markPoolServerTimeout(serverId: String) {
+    if (serverId.isBlank()) return
+    candidatePoolRef.updateAndGet { pool ->
+      pool.map { srv ->
+        if (srv.id == serverId && srv.verifyState != ServerVerifyState.VERIFIED) {
+          srv.copy(verifyState = ServerVerifyState.TIMEOUT)
+        } else {
+          srv
+        }
+      }
+    }
+  }
+
+  fun markPoolServerVerified(serverId: String, pingMs: Long) {
+    if (serverId.isBlank()) return
+    candidatePoolRef.updateAndGet { pool ->
+      pool.map { srv ->
+        if (srv.id == serverId) {
+          srv.copy(
+            isAvailable = true,
+            verifyState = ServerVerifyState.VERIFIED,
+            verifiedPingMs = pingMs,
+          )
+        } else {
+          srv
+        }
+      }
+    }
+  }
+
+  fun setActiveRegionDisplay(flag: String, countryNameRu: String) {
+    activeFlagValue = flag.ifBlank { "⚡" }
+    activeCountryNameRuValue = countryNameRu.ifBlank { "Самый быстрый" }
+  }
+
+  fun setActiveServerDisplay(server: VpnServer?) {
+    if (server == null) {
+      activeFlagValue = "⚡"
+      activeCountryNameRuValue = "Самый быстрый"
+    } else {
+      activeFlagValue = server.countryFlag.ifBlank { "🌐" }
+      activeCountryNameRuValue = GeoIpResolver.countryNameRu(server.countryCode)
+    }
+  }
 
   fun setConnecting(
     regionCode: String,
@@ -106,6 +187,7 @@ object TunnelStateHolder {
     generation: Long,
   ) {
     if (!isActiveGeneration(generation)) return
+    markPoolServerVerified(serverId, pingMs)
     _state.update {
       it.copy(
         connectionState = VpnConnectionState.CONNECTED,
@@ -138,14 +220,37 @@ object TunnelStateHolder {
     attempt: Int,
     maxAttempts: Int,
     generation: Long,
+    strictCountryCode: String? = null,
   ) {
     if (!isActiveGeneration(generation)) return
+    markPoolServerTimeout(serverId)
     _autoHopTimeoutEvents.tryEmit(
       AutoHopTimeoutEvent(
         serverId = serverId,
         attempt = attempt,
         maxAttempts = maxAttempts,
         generation = generation,
+        strictCountryCode = strictCountryCode,
+      ),
+    )
+  }
+
+  fun emitAutoHopSwitched(
+    server: VpnServer,
+    attempt: Int,
+    maxAttempts: Int,
+    generation: Long,
+    fromWatchdog: Boolean = false,
+  ) {
+    if (!isActiveGeneration(generation)) return
+    setActiveServerDisplay(server)
+    _autoHopSwitchedEvents.tryEmit(
+      AutoHopSwitchedEvent(
+        server = server,
+        attempt = attempt,
+        maxAttempts = maxAttempts,
+        generation = generation,
+        fromWatchdog = fromWatchdog,
       ),
     )
   }

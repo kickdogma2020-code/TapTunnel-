@@ -7,8 +7,11 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.servers.model.ServerVerifyState
 import com.example.servers.model.VpnServer
+import com.example.servers.vpn.SingBoxConfigBuilder
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -22,6 +25,11 @@ data class SubscriptionPrefs(
   val manualLinks: List<String> = emptyList(),
   val openVpnEnabled: Boolean = false,
   val selectedServer: VpnServer? = null,
+  val verifiedServers: List<VpnServer> = emptyList(),
+  val cachedServers: List<VpnServer> = emptyList(),
+  val lastWorkingServer: VpnServer? = null,
+  val isAutoFastestSelected: Boolean = true,
+  val selectedCountryCode: String = "",
 )
 
 class SubscriptionPreferencesRepository(private val context: Context) {
@@ -33,6 +41,11 @@ class SubscriptionPreferencesRepository(private val context: Context) {
     val MANUAL_LINKS = stringPreferencesKey("manual_server_links_json")
     val OPENVPN_ENABLED = booleanPreferencesKey("openvpn_vpngate_enabled")
     val SELECTED_SERVER = stringPreferencesKey("selected_vpn_server_json")
+    val VERIFIED_SERVERS = stringPreferencesKey("verified_vpn_servers_json")
+    val CACHED_SERVERS = stringPreferencesKey("cached_vpn_servers_json")
+    val LAST_WORKING_SERVER = stringPreferencesKey("last_working_vpn_server_json")
+    val IS_AUTO_FASTEST = booleanPreferencesKey("is_auto_fastest_selected")
+    val SELECTED_COUNTRY_CODE = stringPreferencesKey("selected_country_code")
   }
 
   val prefsFlow: Flow<SubscriptionPrefs> = context.subscriptionDataStore.data.map { prefs ->
@@ -44,13 +57,28 @@ class SubscriptionPreferencesRepository(private val context: Context) {
       .orEmpty()
     val selected = prefs[Keys.SELECTED_SERVER]
       ?.let { raw -> runCatching { json.decodeFromString<VpnServer>(raw) }.getOrNull() }
+    val verified = prefs[Keys.VERIFIED_SERVERS]
+      ?.let { raw -> runCatching { json.decodeFromString<List<VpnServer>>(raw) }.getOrNull() }
+      .orEmpty()
+    val cached = prefs[Keys.CACHED_SERVERS]
+      ?.let { raw -> runCatching { json.decodeFromString<List<VpnServer>>(raw) }.getOrNull() }
+      .orEmpty()
+    val lastWorking = prefs[Keys.LAST_WORKING_SERVER]
+      ?.let { raw -> runCatching { json.decodeFromString<VpnServer>(raw) }.getOrNull() }
     SubscriptionPrefs(
       customUrls = urls,
       manualLinks = manualLinks,
       openVpnEnabled = prefs[Keys.OPENVPN_ENABLED] ?: false,
       selectedServer = selected,
+      verifiedServers = verified,
+      cachedServers = cached,
+      lastWorkingServer = lastWorking,
+      isAutoFastestSelected = prefs[Keys.IS_AUTO_FASTEST] ?: true,
+      selectedCountryCode = prefs[Keys.SELECTED_COUNTRY_CODE] ?: "",
     )
   }
+
+  suspend fun getCurrentPrefs(): SubscriptionPrefs = prefsFlow.first()
 
   suspend fun saveCustomUrls(urls: List<String>) {
     val cleaned = urls.map { it.trim() }.filter { it.startsWith("http://") || it.startsWith("https://") }.distinct()
@@ -80,5 +108,100 @@ class SubscriptionPreferencesRepository(private val context: Context) {
         prefs[Keys.SELECTED_SERVER] = json.encodeToString(server)
       }
     }
+  }
+
+  suspend fun saveRegionSelection(
+    isAutoFastest: Boolean,
+    countryCode: String,
+    selectedServer: VpnServer?,
+  ) {
+    context.subscriptionDataStore.edit { prefs ->
+      prefs[Keys.IS_AUTO_FASTEST] = isAutoFastest
+      prefs[Keys.SELECTED_COUNTRY_CODE] = countryCode.trim().uppercase()
+      if (selectedServer == null) {
+        prefs.remove(Keys.SELECTED_SERVER)
+      } else {
+        prefs[Keys.SELECTED_SERVER] = json.encodeToString(selectedServer)
+      }
+    }
+  }
+
+  suspend fun saveServerCache(
+    verifiedServers: List<VpnServer>,
+    cachedServers: List<VpnServer>,
+  ) {
+    val cleanVerified = verifiedServers
+      .filter { it.verifyState == ServerVerifyState.VERIFIED && SingBoxConfigBuilder.isConfigSupported(it) }
+      .distinctBy { it.id }
+      .take(MAX_PERSISTED_VERIFIED)
+    val cleanCached = cachedServers
+      .filter { !it.isRuRelay && !it.countryCode.equals("RU", ignoreCase = true) && SingBoxConfigBuilder.isConfigSupported(it) }
+      .sortedWith(
+        compareByDescending<VpnServer> { it.verifyState == ServerVerifyState.VERIFIED }
+          .thenBy { it.verifyState == ServerVerifyState.TIMEOUT }
+          .thenBy { it.verifiedPingMs ?: it.pingMs ?: Long.MAX_VALUE },
+      )
+      .distinctBy { it.id }
+      .take(MAX_PERSISTED_CACHED)
+
+    context.subscriptionDataStore.edit { prefs ->
+      prefs[Keys.VERIFIED_SERVERS] = json.encodeToString(cleanVerified)
+      prefs[Keys.CACHED_SERVERS] = json.encodeToString(cleanCached)
+    }
+  }
+
+  suspend fun saveLastWorkingServer(server: VpnServer) {
+    val promoted = server.copy(
+      isAvailable = true,
+      verifyState = ServerVerifyState.VERIFIED,
+    )
+    context.subscriptionDataStore.edit { prefs ->
+      prefs[Keys.LAST_WORKING_SERVER] = json.encodeToString(promoted)
+      prefs[Keys.SELECTED_SERVER] = json.encodeToString(promoted)
+
+      val existingVerified = prefs[Keys.VERIFIED_SERVERS]
+        ?.let { runCatching { json.decodeFromString<List<VpnServer>>(it) }.getOrNull() }
+        .orEmpty()
+        .filterNot { it.id == promoted.id }
+      val nextVerified = (listOf(promoted) + existingVerified).take(MAX_PERSISTED_VERIFIED)
+      prefs[Keys.VERIFIED_SERVERS] = json.encodeToString(nextVerified)
+
+      val existingCached = prefs[Keys.CACHED_SERVERS]
+        ?.let { runCatching { json.decodeFromString<List<VpnServer>>(it) }.getOrNull() }
+        .orEmpty()
+        .filterNot { it.id == promoted.id }
+      val nextCached = (listOf(promoted) + existingCached).take(MAX_PERSISTED_CACHED)
+      prefs[Keys.CACHED_SERVERS] = json.encodeToString(nextCached)
+    }
+  }
+
+  suspend fun markCachedServerTimeout(serverId: String) {
+    if (serverId.isBlank()) return
+    context.subscriptionDataStore.edit { prefs ->
+      val existingVerified = prefs[Keys.VERIFIED_SERVERS]
+        ?.let { runCatching { json.decodeFromString<List<VpnServer>>(it) }.getOrNull() }
+        .orEmpty()
+        .filterNot { it.id == serverId }
+      prefs[Keys.VERIFIED_SERVERS] = json.encodeToString(existingVerified)
+
+      val existingCached = prefs[Keys.CACHED_SERVERS]
+        ?.let { runCatching { json.decodeFromString<List<VpnServer>>(it) }.getOrNull() }
+        .orEmpty()
+        .map { srv ->
+          if (srv.id == serverId) srv.copy(verifyState = ServerVerifyState.TIMEOUT) else srv
+        }
+      prefs[Keys.CACHED_SERVERS] = json.encodeToString(existingCached)
+
+      val lastWorking = prefs[Keys.LAST_WORKING_SERVER]
+        ?.let { runCatching { json.decodeFromString<VpnServer>(it) }.getOrNull() }
+      if (lastWorking?.id == serverId) {
+        prefs.remove(Keys.LAST_WORKING_SERVER)
+      }
+    }
+  }
+
+  companion object {
+    const val MAX_PERSISTED_VERIFIED = 60
+    const val MAX_PERSISTED_CACHED = 120
   }
 }

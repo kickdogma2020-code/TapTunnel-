@@ -51,4 +51,9 @@
     <string name="config_save">Сохранить</string>
     <string name="config_reset">Сбросить</string>
     <string name="config_saved_toast">Параметры сохранены</string>
+
+    <string name="widget_description">Быстрое включение и статус VPN TapTunnel</string>
+    <string name="widget_start">СТАРТ</string>
+    <string name="widget_stop">СТОП</string>
+    <string name="tile_label">TapTunnel VPN</string>
 </resources>

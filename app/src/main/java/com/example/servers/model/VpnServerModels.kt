@@ -255,6 +255,14 @@ data class ServerListUiState(
       )
       .firstOrNull()
 
+  fun selectedServerNumberInCountry(server: VpnServer?): Int {
+    if (server == null) return 1
+    val group = regionGroups.firstOrNull { it.countryCode.equals(server.countryCode, ignoreCase = true) }
+      ?: return 1
+    val idx = group.servers.indexOfFirst { it.id == server.id }
+    return if (idx >= 0) idx + 1 else 1
+  }
+
   private fun protocolRank(server: VpnServer): Int = when {
     server.isReality -> 0
     server.protocol == VpnProtocol.HYSTERIA2 -> 1

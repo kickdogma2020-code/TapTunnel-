@@ -82,13 +82,31 @@ import com.example.vpn.TunnelStateHolder
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+  companion object {
+    const val EXTRA_AUTO_START_VPN = "extra_auto_start_vpn"
+  }
+
+  private var autoStartSignal by mutableStateOf(false)
+
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    autoStartSignal = intent?.getBooleanExtra(EXTRA_AUTO_START_VPN, false) == true
     enableEdgeToEdge()
     setContent {
       TapTunnelTheme {
-        TapTunnelApp()
+        TapTunnelApp(
+          autoStartRequested = autoStartSignal,
+          onAutoStartHandled = { autoStartSignal = false },
+        )
       }
+    }
+  }
+
+  override fun onNewIntent(intent: android.content.Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    if (intent.getBooleanExtra(EXTRA_AUTO_START_VPN, false)) {
+      autoStartSignal = true
     }
   }
 }
@@ -103,6 +121,8 @@ private data class NavTab(
 
 @Composable
 fun TapTunnelApp(
+  autoStartRequested: Boolean = false,
+  onAutoStartHandled: () -> Unit = {},
   viewModel: MainViewModel = viewModel(),
   serverListViewModel: ServerListViewModel = viewModel(),
   splitTunnelViewModel: SplitTunnelingViewModel = viewModel(),
@@ -122,6 +142,7 @@ fun TapTunnelApp(
   val scope = rememberCoroutineScope()
   var pendingSingBoxServer by remember { mutableStateOf<VpnServer?>(null) }
   var pendingHopGeneration by remember { mutableLongStateOf(0L) }
+  var pendingStrictCountryCode by remember { mutableStateOf<String?>(null) }
   val latestBypassRu by rememberUpdatedState(splitTunnelState.settings.bypassRuTraffic)
 
   LaunchedEffect(Unit) {
@@ -132,26 +153,20 @@ fun TapTunnelApp(
     }
     launch {
       TunnelStateHolder.autoHopTimeoutEvents.collect { event ->
-        val nextServer = serverListViewModel.handleAutoHopTimeout(event.serverId, event.generation)
-        if (nextServer != null && event.attempt < event.maxAttempts) {
-          val nextAttempt = event.attempt + 1
-          TunnelStateHolder.addLog(
-            "Автоперебор ($nextAttempt/${event.maxAttempts}): переключение на ${nextServer.countryFlag} ${nextServer.name}",
-            LogLevel.INFO,
-          )
-          viewModel.startSingBoxService(
-            server = nextServer,
-            bypassRuTraffic = latestBypassRu,
-            hopAttempt = nextAttempt,
-            hopMaxAttempts = event.maxAttempts,
-            hopGeneration = event.generation,
-          )
-        } else {
-          val reason = "Не удалось подобрать живой канал (${event.attempt}/${event.maxAttempts}) — обновите список серверов"
-          TunnelStateHolder.addLog(reason, LogLevel.ERROR)
-          viewModel.stopVpnServiceWithError(reason)
-        }
+        serverListViewModel.markServerTimeout(event.serverId)
       }
+    }
+    launch {
+      TunnelStateHolder.autoHopSwitchedEvents.collect { event ->
+        serverListViewModel.handleAutoHopSwitched(event.server)
+      }
+    }
+  }
+
+  LaunchedEffect(tunnelState.errorMessage) {
+    val err = tunnelState.errorMessage
+    if (!err.isNullOrBlank()) {
+      snackbarHostState.showSnackbar(err)
     }
   }
 
@@ -160,8 +175,10 @@ fun TapTunnelApp(
   ) { result ->
     val targetServer = pendingSingBoxServer
     val targetGeneration = pendingHopGeneration
+    val targetStrictCountry = pendingStrictCountryCode
     pendingSingBoxServer = null
     pendingHopGeneration = 0L
+    pendingStrictCountryCode = null
     if (result.resultCode == Activity.RESULT_OK) {
       if (targetServer != null) {
         viewModel.startSingBoxService(
@@ -170,6 +187,7 @@ fun TapTunnelApp(
           hopAttempt = 1,
           hopMaxAttempts = TapTunnelVpnService.DEFAULT_MAX_AUTO_HOP_ATTEMPTS,
           hopGeneration = targetGeneration,
+          strictCountryCode = targetStrictCountry,
         )
       } else {
         viewModel.startVpnService()
@@ -182,7 +200,7 @@ fun TapTunnelApp(
     }
   }
 
-  val launchSingBoxConnect: (VpnServer, Long) -> Unit = { server, generation ->
+  val launchSingBoxConnect: (VpnServer, Long, String?) -> Unit = { server, generation, strictCountry ->
     if (!SingBoxConfigBuilder.supportsSingBox(server.protocol)) {
       serverListViewModel.cancelAutoHop()
       scope.launch {
@@ -197,10 +215,12 @@ fun TapTunnelApp(
         hopAttempt = 1,
         hopMaxAttempts = TapTunnelVpnService.DEFAULT_MAX_AUTO_HOP_ATTEMPTS,
         hopGeneration = generation,
+        strictCountryCode = strictCountry,
       )
       if (consentIntent != null) {
         pendingSingBoxServer = server
         pendingHopGeneration = generation
+        pendingStrictCountryCode = strictCountry
         vpnConsentLauncher.launch(consentIntent)
       }
     }
@@ -211,10 +231,12 @@ fun TapTunnelApp(
   ) { _ ->
     val targetServer = pendingSingBoxServer
     val targetGen = pendingHopGeneration
+    val targetStrictCountry = pendingStrictCountryCode
     if (targetServer != null) {
       pendingSingBoxServer = null
       pendingHopGeneration = 0L
-      launchSingBoxConnect(targetServer, targetGen)
+      pendingStrictCountryCode = null
+      launchSingBoxConnect(targetServer, targetGen, targetStrictCountry)
     }
   }
 
@@ -230,9 +252,10 @@ fun TapTunnelApp(
     if (needsNotificationPerm) {
       pendingSingBoxServer = server
       pendingHopGeneration = generation
+      pendingStrictCountryCode = preferredCountryCode
       notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
     } else {
-      launchSingBoxConnect(server, generation)
+      launchSingBoxConnect(server, generation, preferredCountryCode)
     }
   }
 
@@ -281,6 +304,16 @@ fun TapTunnelApp(
 
   val handleSingleTapToggle: () -> Unit = {
     executeConnectOrDisconnect()
+  }
+
+  LaunchedEffect(autoStartRequested, serverListState.selectedServer, serverListState.bestForeignServer) {
+    if (autoStartRequested &&
+      tunnelState.connectionState != VpnConnectionState.CONNECTED &&
+      tunnelState.connectionState != VpnConnectionState.CONNECTING
+    ) {
+      onAutoStartHandled()
+      executeConnectOrDisconnect()
+    }
   }
 
   val tabs = remember {
@@ -390,6 +423,8 @@ fun TapTunnelApp(
               onOpenRegions = { navigateToTab(RegionsRoute) },
               onOpenConfig = { navigateToTab(ConfigRoute) },
               selectedServer = serverListState.selectedServer,
+              selectedServerNumber = serverListState.selectedServerNumberInCountry(serverListState.selectedServer),
+              isAutoFastestSelected = serverListState.isAutoFastestSelected,
               hasServersToSwitch = serverListState.visibleServers.size > 1,
               onNextServer = {
                 val next = serverListViewModel.selectNextServer()
@@ -398,7 +433,7 @@ fun TapTunnelApp(
                   connectImmediately(next, preferredCountry)
                 } else {
                   scope.launch {
-                    snackbarHostState.showSnackbar("Нет других узлов — обновите списки во вкладке «Серверы»")
+                    snackbarHostState.showSnackbar("В выбранном регионе больше нет доступных узлов")
                   }
                 }
               },
@@ -495,6 +530,7 @@ fun TapTunnelApp(
               onShowMessage = { msg ->
                 scope.launch { snackbarHostState.showSnackbar(msg) }
               },
+              tunnelState = tunnelState,
               splitTunnelSummary = splitSummary,
               onOpenSplitTunneling = { navController.navigate(SplitTunnelingRoute) },
               customSubscriptionUrls = serverListState.customSubscriptionUrls,

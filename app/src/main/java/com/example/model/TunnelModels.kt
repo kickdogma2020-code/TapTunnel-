@@ -71,6 +71,15 @@ data class AutoHopTimeoutEvent(
   val attempt: Int,
   val maxAttempts: Int,
   val generation: Long,
+  val strictCountryCode: String? = null,
+)
+
+data class AutoHopSwitchedEvent(
+  val server: com.example.servers.model.VpnServer,
+  val attempt: Int,
+  val maxAttempts: Int,
+  val generation: Long,
+  val fromWatchdog: Boolean = false,
 )
 
 data class ChannelVerifiedEvent(

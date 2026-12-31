@@ -25,7 +25,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Info
@@ -100,7 +99,6 @@ fun ServerListScreen(
   onRunSpeedTest: () -> Unit = {},
 ) {
   var showSourcesDialog by remember { mutableStateOf(false) }
-  var previewServer by remember { mutableStateOf<VpnServer?>(null) }
   var expandedCountries by remember { mutableStateOf(setOf<String>()) }
 
   val regionGroups = uiState.regionGroups
@@ -116,15 +114,6 @@ fun ServerListScreen(
       onRemoveUrl = onRemoveSubscriptionUrl,
       onToggleOpenVpn = onToggleOpenVpn,
       onDismiss = { showSourcesDialog = false },
-    )
-  }
-
-  previewServer?.let { server ->
-    ConfigPreviewDialog(
-      server = server,
-      configText = onBuildConfigPreview(server),
-      onCopied = onShowMessage,
-      onDismiss = { previewServer = null },
     )
   }
 
@@ -452,7 +441,6 @@ fun ServerListScreen(
                 }
               },
               onSelectSubServer = onConnectServer,
-              onPreviewConfig = { previewServer = it },
             )
           }
         }
@@ -568,7 +556,6 @@ private fun RegionGroupCard(
   onSelectGroup: () -> Unit,
   onToggleExpand: () -> Unit,
   onSelectSubServer: (VpnServer) -> Unit,
-  onPreviewConfig: (VpnServer) -> Unit,
 ) {
   val bestLatency = group.bestLatencyMs
 
@@ -691,7 +678,6 @@ private fun RegionGroupCard(
               server = server,
               isSelected = isSubSelected,
               onSelect = { onSelectSubServer(server) },
-              onPreviewConfig = { onPreviewConfig(server) },
             )
             if (index < group.servers.lastIndex) {
               HorizontalDivider(
@@ -712,7 +698,6 @@ private fun SubServerRow(
   server: VpnServer,
   isSelected: Boolean,
   onSelect: () -> Unit,
-  onPreviewConfig: () -> Unit,
 ) {
   val latencyText = when {
     server.verifiedPingMs != null -> "${server.verifiedPingMs} мс"
@@ -747,7 +732,7 @@ private fun SubServerRow(
       )
       .clickable(onClick = onSelect)
       .testTag("server_card_${server.id}")
-      .padding(start = 20.dp, top = 6.dp, bottom = 6.dp, end = 4.dp),
+      .padding(start = 20.dp, top = 8.dp, bottom = 8.dp, end = 14.dp),
     verticalAlignment = Alignment.CenterVertically,
   ) {
     Column(modifier = Modifier.weight(1f)) {
@@ -769,6 +754,8 @@ private fun SubServerRow(
       )
     }
 
+    Spacer(modifier = Modifier.width(8.dp))
+
     Surface(
       shape = RoundedCornerShape(6.dp),
       color = statusColor.copy(alpha = 0.12f),
@@ -782,23 +769,11 @@ private fun SubServerRow(
     }
 
     if (isSelected) {
-      Spacer(modifier = Modifier.width(6.dp))
+      Spacer(modifier = Modifier.width(8.dp))
       Icon(
         imageVector = Icons.Rounded.CheckCircle,
         contentDescription = "Выбран узел",
         tint = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.size(18.dp),
-      )
-    }
-
-    IconButton(
-      onClick = onPreviewConfig,
-      modifier = Modifier.testTag("server_config_button_${server.id}"),
-    ) {
-      Icon(
-        imageVector = Icons.Rounded.Code,
-        contentDescription = "Показать конфиг",
-        tint = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.size(18.dp),
       )
     }

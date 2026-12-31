@@ -40,7 +40,7 @@ class ServerHealthChecker(
     const val DEFAULT_TCP_TIMEOUT_MS = 1200
     const val MAX_TCP_CANDIDATES = 500
     const val DEFAULT_PARALLEL_BATCH_SIZE = 10
-    const val DEFAULT_BATCH_TIMEOUT_MS = 3_500L
+    const val DEFAULT_BATCH_TIMEOUT_MS = 5_000L
     const val MAX_PARALLEL_CANDIDATES = 20
     const val DEFAULT_TARGET_WORKING = 3
 

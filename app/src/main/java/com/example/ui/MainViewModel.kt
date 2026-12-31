@@ -108,6 +108,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     hopAttempt: Int = 1,
     hopMaxAttempts: Int = TapTunnelVpnService.DEFAULT_MAX_AUTO_HOP_ATTEMPTS,
     hopGeneration: Long = 0L,
+    strictCountryCode: String? = null,
   ): Intent? {
     val currentSettings = settings.value
     val mixedPort = SingBoxConfigBuilder.DEFAULT_MIXED_PROXY_PORT
@@ -136,6 +137,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       hopAttempt = hopAttempt,
       hopMaxAttempts = hopMaxAttempts,
       hopGeneration = hopGeneration,
+      strictCountryCode = strictCountryCode,
     )
     return null
   }
@@ -147,6 +149,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     hopAttempt: Int = 1,
     hopMaxAttempts: Int = TapTunnelVpnService.DEFAULT_MAX_AUTO_HOP_ATTEMPTS,
     hopGeneration: Long = 0L,
+    strictCountryCode: String? = null,
   ) {
     val currentSettings = settings.value
     val mixedPort = SingBoxConfigBuilder.DEFAULT_MIXED_PROXY_PORT
@@ -170,6 +173,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       hopAttempt = hopAttempt,
       hopMaxAttempts = hopMaxAttempts,
       hopGeneration = hopGeneration,
+      strictCountryCode = strictCountryCode,
     )
     ContextCompat.startForegroundService(context, intent)
   }

@@ -54,6 +54,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.TunnelSettings
+import com.example.model.TunnelUiState
 import io.nekohasekai.libbox.Libbox
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -65,6 +66,7 @@ fun ConfigScreen(
   onResetSettings: () -> Unit,
   onShowMessage: (String) -> Unit,
   modifier: Modifier = Modifier,
+  tunnelState: TunnelUiState = TunnelUiState(),
   splitTunnelSummary: String = "Приложения + обход .ru/.рф напрямую",
   onOpenSplitTunneling: () -> Unit = {},
   customSubscriptionUrls: List<String> = emptyList(),
@@ -268,6 +270,14 @@ fun ConfigScreen(
             subtitle = "Защищает исходящие сокеты ядра sing-box от петли через tun0",
             checked = splitBypassSelf,
             onCheckedChange = { splitBypassSelf = it },
+          )
+
+          val socksLabel = if (tunnelState.socksProxyPort > 0) tunnelState.socksProxyPort.toString() else "2080 (авто)"
+          val httpLabel = if (tunnelState.httpProxyPort > 0) tunnelState.httpProxyPort.toString() else "2080 (авто)"
+          Text(
+            text = "Локальный прокси: 127.0.0.1 • SOCKS5: $socksLabel • HTTP: $httpLabel",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
         }
       }

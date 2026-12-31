@@ -80,7 +80,7 @@ class SpeedTestManager(private val context: Context) {
     const val API_IPIFY_URL = "https://api.ipify.org"
     const val HARD_TIMEOUT_MS = 4_000L
     const val PROBE_TIMEOUT_MS = 5_000L
-    const val BATCH_PROBE_TIMEOUT_MS = 3_500L
+    const val BATCH_PROBE_TIMEOUT_MS = 5_000L
     const val PARALLEL_BATCH_SIZE = 10
     const val MAX_PARALLEL_CANDIDATES = 20
     const val TARGET_WORKING_SERVERS = 3
