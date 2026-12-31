@@ -11,6 +11,8 @@ import com.example.servers.data.SubscriptionPreferencesRepository
 import com.example.servers.model.HealthCheckProgress
 import com.example.servers.model.ProtocolFilter
 import com.example.servers.model.ServerListUiState
+import com.example.servers.model.ServerVerifyState
+import com.example.servers.model.VpnProtocol
 import com.example.servers.model.VpnServer
 import com.example.servers.vpn.SingBoxConfigBuilder
 import com.example.vpn.TunnelStateHolder
@@ -27,17 +29,14 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
 
   private val repository = ServerRepository()
   private val speedTestManager = SpeedTestManager(application)
-  private val healthChecker = ServerHealthChecker(
-    singleProbe = { server, timeout, logErrors ->
-      speedTestManager.probeHttp204Single(server, timeout, logErrors)
-    },
-  )
+  private val healthChecker = ServerHealthChecker()
   private val prefsRepository = SubscriptionPreferencesRepository(application)
 
   private val _uiState = MutableStateFlow(ServerListUiState())
   val uiState: StateFlow<ServerListUiState> = _uiState.asStateFlow()
 
   private var refreshJob: Job? = null
+  private var verifyJob: Job? = null
   private var speedTestJob: Job? = null
 
   init {
@@ -60,6 +59,9 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
       return
     }
 
+    cancelVerifyTop15()
+    cancelSpeedTest()
+
     val customUrls = _uiState.value.customSubscriptionUrls
     val includeOpenVpn = _uiState.value.openVpnEnabled
 
@@ -68,6 +70,8 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
         it.copy(
           isFetching = true,
           errorMessage = null,
+          verifyStatusMessage = "",
+          speedTestStatusMessage = "",
           fetchStatusMessage = "Загрузка подписок и зеркал jsDelivr…",
           healthProgress = HealthCheckProgress(0, 0, 0, isRunning = false),
         )
@@ -107,7 +111,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
             totalParsedCount = result.totalParsedBeforeFilter,
             succeededSources = result.succeededSources,
             totalSources = result.totalSources,
-            fetchStatusMessage = "Этап 1/2: TCP-префильтр ${result.servers.size} узлов$ruNote • источники ${result.succeededSources}/${result.totalSources}",
+            fetchStatusMessage = "TCP-фильтр: проверка ${result.servers.size} узлов$ruNote • источники ${result.succeededSources}/${result.totalSources}",
             healthProgress = HealthCheckProgress(0, result.servers.size, 0, isRunning = true),
           )
         }
@@ -128,7 +132,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
               allCheckedServers = snapshot,
               healthProgress = progress,
               fetchStatusMessage = if (!progress.isRunning) {
-                "Готово: проверено ${progress.checked}/${progress.total} живых, рабочих (HTTP 204): ${progress.alive}"
+                "Готово: живых по TCP ${progress.alive} из ${progress.total}. Нажмите «Топ-15» для проверки канала."
               } else {
                 state.fetchStatusMessage
               },
@@ -153,14 +157,14 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
             selectedServer = updatedSelected,
             lastUpdatedMillis = System.currentTimeMillis(),
             errorMessage = if (liveServers.isEmpty()) {
-              "Ни один живой по TCP сервер не вернул HTTP 204 за 6 сек. Подробности — в «Журнале»."
+              "Ни один сервер не ответил по TCP за 1.2 сек. Проверьте сеть или источники."
             } else null,
           )
         }
 
         val foreignCount = liveServers.count { !it.isRuRelay && !it.countryCode.equals("RU", true) }
         TunnelStateHolder.addLog(
-          "Двухэтапная проверка завершена: рабочих ${liveServers.size} (зарубежных: $foreignCount)",
+          "Быстрый TCP-фильтр завершён: показано ${liveServers.size} узлов (зарубежных: $foreignCount)",
           if (liveServers.isNotEmpty()) LogLevel.INFO else LogLevel.WARN,
         )
       } catch (_: CancellationException) {
@@ -191,21 +195,166 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
     refreshJob = null
   }
 
-  fun runTop10SpeedTest() {
+  /**
+   * Stage 2 (on-demand): strictly sequential HTTP 204 / Cloudflare check for the Top-15
+   * foreign sing-box nodes (1 server at a time, 300 ms cooldown after closing each `libbox`
+   * instance). Never removes timed-out servers from the visible list.
+   */
+  fun verifyTop15Servers() {
+    if (verifyJob?.isActive == true) {
+      cancelVerifyTop15()
+      return
+    }
     if (speedTestJob?.isActive == true) {
       cancelSpeedTest()
-      return
     }
 
     val candidates = _uiState.value.visibleServers
       .filter { SingBoxConfigBuilder.isConfigSupported(it) }
       .filter { !it.isRuRelay && !it.countryCode.equals("RU", ignoreCase = true) }
-      .sortedBy { it.pingMs ?: Long.MAX_VALUE }
+      .sortedWith(
+        compareBy<VpnServer> {
+          when {
+            it.isReality -> 0
+            it.protocol == VpnProtocol.HYSTERIA2 -> 1
+            it.protocol == VpnProtocol.TROJAN -> 2
+            else -> 3
+          }
+        }.thenBy { it.pingMs ?: Long.MAX_VALUE },
+      )
+      .take(SpeedTestManager.TOP_VERIFY_COUNT)
+
+    if (candidates.isEmpty()) {
+      _uiState.update {
+        it.copy(verifyStatusMessage = "Сначала обновите список, чтобы найти живые по TCP серверы")
+      }
+      return
+    }
+
+    verifyJob = viewModelScope.launch {
+      speedTestManager.resetErrorLogBudget()
+      _uiState.update {
+        it.copy(
+          isVerifyingTop15 = true,
+          verifyChecked = 0,
+          verifyTotal = candidates.size,
+          verifyStatusMessage = "Последовательная проверка канала: 0/${candidates.size}…",
+        )
+      }
+
+      TunnelStateHolder.addLog(
+        "Последовательная проверка Топ-${candidates.size} (HTTP 204 / Cloudflare, пауза 300 мс)",
+        LogLevel.INFO,
+      )
+
+      var checkedCount = 0
+      var verifiedCount = 0
+      try {
+        for ((index, candidate) in candidates.withIndex()) {
+          _uiState.update { state ->
+            state.copy(
+              verifyStatusMessage = "Проверка ${index + 1}/${candidates.size}: ${candidate.countryFlag} ${candidate.name}…",
+              allCheckedServers = state.allCheckedServers.map { s ->
+                if (s.id == candidate.id) s.copy(verifyState = ServerVerifyState.CHECKING) else s
+              },
+            )
+          }
+
+          val latency = speedTestManager.probeSequentialHttp204(
+            server = candidate,
+            logErrors = index == 0,
+          )
+          checkedCount++
+          val passed = latency != null
+          if (passed) verifiedCount++
+
+          _uiState.update { state ->
+            val updatedList = state.allCheckedServers.map { s ->
+              if (s.id == candidate.id) {
+                s.copy(
+                  verifyState = if (passed) ServerVerifyState.VERIFIED else ServerVerifyState.TIMEOUT,
+                  verifiedPingMs = latency,
+                )
+              } else {
+                s
+              }
+            }
+            val currentSel = state.selectedServer
+            val matchedSel = currentSel?.let { sel -> updatedList.firstOrNull { it.id == sel.id } ?: sel }
+            val promotedSel = if (passed && (matchedSel == null || matchedSel.verifyState != ServerVerifyState.VERIFIED || matchedSel.isRuRelay)) {
+              updatedList.firstOrNull { it.id == candidate.id } ?: matchedSel
+            } else {
+              matchedSel
+            }
+            state.copy(
+              allCheckedServers = updatedList,
+              selectedServer = promotedSel,
+              verifyChecked = checkedCount,
+              verifyStatusMessage = "Проверено $checkedCount/${candidates.size}, рабочих: $verifiedCount",
+            )
+          }
+
+          TunnelStateHolder.addLog(
+            "Канал [${checkedCount}/${candidates.size}] ${candidate.name}: " +
+              if (passed) "✓ Проверен ($latency мс)" else "Таймаут (оставлен в списке)",
+            if (passed) LogLevel.INFO else LogLevel.WARN,
+          )
+        }
+
+        _uiState.update { state ->
+          state.copy(
+            isVerifyingTop15 = false,
+            verifyStatusMessage = if (verifiedCount > 0) {
+              "Готово: подтверждено $verifiedCount из $checkedCount (подняты наверх списка)"
+            } else {
+              "Проверено $checkedCount узлов — канал не подтверждён (все серверы оставлены в списке)"
+            },
+          )
+        }
+      } catch (_: CancellationException) {
+        _uiState.update { state ->
+          state.copy(
+            isVerifyingTop15 = false,
+            allCheckedServers = state.allCheckedServers.map { s ->
+              if (s.verifyState == ServerVerifyState.CHECKING) {
+                s.copy(verifyState = ServerVerifyState.UNCHECKED)
+              } else {
+                s
+              }
+            },
+            verifyStatusMessage = "Проверка Топ-15 остановлена (рабочих: $verifiedCount)",
+          )
+        }
+      }
+    }
+  }
+
+  fun cancelVerifyTop15() {
+    verifyJob?.cancel()
+    verifyJob = null
+  }
+
+  fun runTop10SpeedTest() {
+    if (speedTestJob?.isActive == true) {
+      cancelSpeedTest()
+      return
+    }
+    if (verifyJob?.isActive == true) {
+      cancelVerifyTop15()
+    }
+
+    val candidates = _uiState.value.visibleServers
+      .filter { SingBoxConfigBuilder.isConfigSupported(it) }
+      .filter { !it.isRuRelay && !it.countryCode.equals("RU", ignoreCase = true) }
+      .sortedWith(
+        compareByDescending<VpnServer> { it.verifyState == ServerVerifyState.VERIFIED }
+          .thenBy { it.verifiedPingMs ?: it.pingMs ?: Long.MAX_VALUE },
+      )
       .take(SpeedTestManager.TOP_SERVERS_COUNT)
 
     if (candidates.isEmpty()) {
       _uiState.update {
-        it.copy(speedTestStatusMessage = "Сначала обновите список (нужны рабочие зарубежные узлы sing-box)")
+        it.copy(speedTestStatusMessage = "Сначала обновите список (нужны зарубежные узлы sing-box)")
       }
       return
     }
@@ -362,6 +511,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
 
   override fun onCleared() {
     refreshJob?.cancel()
+    verifyJob?.cancel()
     speedTestJob?.cancel()
     super.onCleared()
   }

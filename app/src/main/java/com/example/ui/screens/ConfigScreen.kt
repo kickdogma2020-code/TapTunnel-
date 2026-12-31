@@ -68,7 +68,7 @@ fun ConfigScreen(
   splitTunnelSummary: String = "Приложения + обход .ru/.рф напрямую",
   onOpenSplitTunneling: () -> Unit = {},
   customSubscriptionUrls: List<String> = emptyList(),
-  openVpnEnabled: Boolean = true,
+  openVpnEnabled: Boolean = false,
   onAddSubscriptionUrl: (String) -> String? = { null },
   onRemoveSubscriptionUrl: (String) -> Unit = {},
   onToggleOpenVpn: (Boolean) -> Unit = {},

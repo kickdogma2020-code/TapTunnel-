@@ -347,6 +347,7 @@ fun TapTunnelApp(
               onShowMessage = { msg ->
                 scope.launch { snackbarHostState.showSnackbar(msg) }
               },
+              onVerifyTop15 = serverListViewModel::verifyTop15Servers,
               onRunSpeedTest = serverListViewModel::runTop10SpeedTest,
             )
           }

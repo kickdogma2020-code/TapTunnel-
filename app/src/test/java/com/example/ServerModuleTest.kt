@@ -4,8 +4,10 @@ import com.example.servers.data.ConfigParser
 import com.example.servers.data.ServerHealthChecker
 import com.example.servers.data.ServerRepository
 import com.example.servers.data.SpeedTestManager
+import com.example.servers.data.SubscriptionPrefs
 import com.example.servers.model.HealthCheckProgress
 import com.example.servers.model.ServerListUiState
+import com.example.servers.model.ServerVerifyState
 import com.example.servers.model.VpnProtocol
 import com.example.servers.vpn.SingBoxConfigBuilder
 import java.util.Base64
@@ -332,6 +334,7 @@ class ServerModuleTest {
 
     val realityJson = Json.parseToJsonElement(SingBoxConfigBuilder.buildSpeedTestConfigJson(parsed[0], 18090)!!).jsonObject
     val realityOut = realityJson["outbounds"]!!.jsonArray.first().jsonObject
+    assertEquals("tcp", realityOut["network"]?.jsonPrimitive?.content)
     assertEquals("xtls-rprx-vision", realityOut["flow"]?.jsonPrimitive?.content)
     val realityTls = realityOut["tls"]!!.jsonObject
     assertEquals("chrome", realityTls["utls"]!!.jsonObject["fingerprint"]?.jsonPrimitive?.content)
@@ -341,6 +344,7 @@ class ServerModuleTest {
 
     val wsJson = Json.parseToJsonElement(SingBoxConfigBuilder.buildSpeedTestConfigJson(parsed[1], 18091)!!).jsonObject
     val wsOut = wsJson["outbounds"]!!.jsonArray.first().jsonObject
+    assertNull(wsOut["network"])
     assertNull(wsOut["flow"])
     val wsTransport = wsOut["transport"]!!.jsonObject
     assertEquals("/ws", wsTransport["path"]?.jsonPrimitive?.content)
@@ -349,13 +353,17 @@ class ServerModuleTest {
   }
 
   @Test
-  fun singBoxConfigBuilder_isConfigSupported_rejectsBrokenRealityAndLegacySs() {
+  fun configParser_andConfigBuilder_rejectBrokenRealityAndLegacySs() {
     val raw = listOf(
-      "vless://22222222-2222-2222-2222-222222222222@1.2.3.4:443?security=reality&sni=1.2.3.4&pbk=#BadReality",
+      "vless://22222222-2222-2222-2222-222222222222@1.2.3.4:443?security=reality&sni=www.microsoft.com&pbk=#MissingPbk",
+      "vless://22222222-2222-2222-2222-222222222222@1.2.3.4:443?security=reality&sni=1.2.3.4&pbk=someKey#IpSniReality",
       "ss://${b64("rc4-md5:pass")}@ss.example.net:8388#LegacySS",
       "trojan://pass@ok.example.net:443?security=tls&sni=ok.example.net#ValidTrojan",
     ).joinToString("\n")
     val parsed = ConfigParser.parseSubscription(raw)
+    // Missing pbk is dropped immediately during parseVless
+    assertEquals(3, parsed.size)
+    assertTrue(parsed.none { it.name == "MissingPbk" })
     assertEquals(false, SingBoxConfigBuilder.isConfigSupported(parsed[0]))
     assertEquals(false, SingBoxConfigBuilder.isConfigSupported(parsed[1]))
     assertEquals(true, SingBoxConfigBuilder.isConfigSupported(parsed[2]))
@@ -404,19 +412,20 @@ class ServerModuleTest {
   }
 
   @Test
-  fun healthChecker_twoStageProbe_filtersDeadTcpAndStreamsHttp204Immediately() = runTest {
+  fun healthChecker_fastTcpPrefilter_streamsAllAliveAndKeepsUdpHysteria2() = runTest {
     val servers = ConfigParser.parseSubscription(
       listOf(
         "trojan://p1@dead.example.net:443?security=tls&sni=dead.example.net#Dead",
         "vless://22222222-2222-2222-2222-222222222222@reality.example.net:443?security=reality&sni=www.microsoft.com&pbk=pubKey&sid=abcd#Reality",
         "trojan://p3@tcp-only.example.net:443?security=tls&sni=tcp-only.example.net#TcpOnly",
+        "hy2://pass@hy.example.net:8443?sni=hy.example.net#Hy2Udp",
       ).joinToString("\n"),
     )
-    val logErrorFlags = mutableListOf<Boolean>()
+    val observedTimeouts = mutableListOf<Int>()
     val liveEmissions = mutableListOf<List<String>>()
-    val httpTested = mutableListOf<String>()
     val checker = ServerHealthChecker(
-      tcpPrefilterProbe = { host, _, _ ->
+      tcpPrefilterProbe = { host, _, timeoutMs ->
+        observedTimeouts += timeoutMs
         when (host) {
           "dead.example.net" -> null
           "reality.example.net" -> 45L
@@ -424,30 +433,56 @@ class ServerModuleTest {
           else -> null
         }
       },
-      singleProbe = { server, timeoutMs, logErrors ->
-        assertEquals(6000, timeoutMs)
-        httpTested += server.host
-        logErrorFlags += logErrors
-        if (server.host == "reality.example.net") 190L else null
-      },
     )
 
-    checker.checkServers(servers) { progress, snapshot ->
+    val result = checker.checkServers(servers) { progress, snapshot ->
       if (progress.isRunning && snapshot.isNotEmpty()) {
         liveEmissions += snapshot.map { it.host }
       }
     }
 
-    assertEquals(listOf("reality.example.net", "tcp-only.example.net"), httpTested)
-    assertEquals(listOf(true, false), logErrorFlags)
-    assertTrue("Expected working HTTP 204 server to appear in UI immediately", liveEmissions.isNotEmpty())
-    assertEquals(listOf("reality.example.net"), liveEmissions.first())
+    assertTrue(observedTimeouts.all { it == ServerHealthChecker.DEFAULT_TCP_TIMEOUT_MS })
+    assertEquals(1200, ServerHealthChecker.DEFAULT_TCP_TIMEOUT_MS)
+    assertEquals(
+      listOf("reality.example.net", "tcp-only.example.net", "hy.example.net"),
+      result.map { it.host },
+    )
+    assertTrue(result.all { it.isAvailable == true && it.verifyState == ServerVerifyState.UNCHECKED })
+    assertTrue("Expected TCP-alive servers to stream immediately", liveEmissions.isNotEmpty())
   }
 
   @Test
-  fun serverRepository_includesActiveJsDelivrFeedsAnd400CandidatePool() {
+  fun serverListUiState_promotesVerifiedServersAndKeepsTimeoutVisible() {
+    val parsed = ConfigParser.parseSubscription(
+      listOf(
+        "trojan://p1@timeout.example.net:443?security=tls&sni=timeout.example.net#TimeoutNode",
+        "trojan://p2@unchecked.example.net:443?security=tls&sni=unchecked.example.net#UncheckedNode",
+        "trojan://p3@verified.example.net:443?security=tls&sni=verified.example.net#VerifiedNode",
+        "trojan://p4@verified-fast.example.net:443?security=tls&sni=verified-fast.example.net#VerifiedFast",
+      ).joinToString("\n"),
+    )
+    val servers = listOf(
+      parsed[0].copy(isAvailable = true, pingMs = 20L, verifyState = ServerVerifyState.TIMEOUT),
+      parsed[1].copy(isAvailable = true, pingMs = 30L, verifyState = ServerVerifyState.UNCHECKED),
+      parsed[2].copy(isAvailable = true, pingMs = 95L, verifyState = ServerVerifyState.VERIFIED, verifiedPingMs = 220L),
+      parsed[3].copy(isAvailable = true, pingMs = 110L, verifyState = ServerVerifyState.VERIFIED, verifiedPingMs = 140L),
+    )
+
+    val state = ServerListUiState(allCheckedServers = servers)
+    assertEquals(
+      listOf("verified-fast.example.net", "verified.example.net", "unchecked.example.net", "timeout.example.net"),
+      state.visibleServers.map { it.host },
+    )
+    assertEquals("verified-fast.example.net", state.bestForeignServer?.host)
+    assertEquals(false, state.openVpnEnabled)
+    assertEquals(false, SubscriptionPrefs().openVpnEnabled)
+  }
+
+  @Test
+  fun serverRepository_includesActiveJsDelivrFeedsAnd500CandidatePool() {
     assertEquals(15L, ServerRepository.TIMEOUT_SECONDS)
-    assertEquals(400, ServerRepository.MAX_CHECK_CANDIDATES)
+    assertEquals(500, ServerRepository.MAX_CHECK_CANDIDATES)
+    assertEquals(500, ServerHealthChecker.MAX_TCP_CANDIDATES)
     val allUrls = ServerRepository.defaultFeeds.flatMap { it.urls }
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/All_Configs_Sub.txt"))
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/vless.txt"))

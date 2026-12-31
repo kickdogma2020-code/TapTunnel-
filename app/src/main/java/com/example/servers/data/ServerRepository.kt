@@ -29,7 +29,7 @@ class ServerRepository(
 
   companion object {
     const val TIMEOUT_SECONDS = 15L
-    const val MAX_CHECK_CANDIDATES = 400
+    const val MAX_CHECK_CANDIDATES = 500
 
     val defaultFeeds: List<SubscriptionFeed> = listOf(
       SubscriptionFeed(
@@ -104,7 +104,7 @@ class ServerRepository(
 
   suspend fun fetchAllServers(
     customUrls: List<String> = emptyList(),
-    includeOpenVpn: Boolean = true,
+    includeOpenVpn: Boolean = false,
     maxCandidates: Int = MAX_CHECK_CANDIDATES,
   ): FetchResult = coroutineScope {
     val customFeeds = customUrls.mapIndexed { index, rawUrl ->

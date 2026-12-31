@@ -147,6 +147,7 @@ object ConfigParser {
     val query = parts.query
     val transport = (query["type"] ?: query["net"] ?: "tcp").lowercase()
     val security = (query["security"] ?: "none").lowercase()
+    if (security == "reality" && query["pbk"].isNullOrBlank()) return null
     val displayName = parts.fragment.ifBlank { "${parts.host}:${parts.port}" }
     val (countryCode, flag) = CountryFlagResolver.resolve(displayName)
 

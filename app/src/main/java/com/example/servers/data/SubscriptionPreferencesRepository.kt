@@ -19,7 +19,7 @@ private val Context.subscriptionDataStore: DataStore<Preferences> by preferences
 
 data class SubscriptionPrefs(
   val customUrls: List<String> = emptyList(),
-  val openVpnEnabled: Boolean = true,
+  val openVpnEnabled: Boolean = false,
   val selectedServer: VpnServer? = null,
 )
 
@@ -41,7 +41,7 @@ class SubscriptionPreferencesRepository(private val context: Context) {
       ?.let { raw -> runCatching { json.decodeFromString<VpnServer>(raw) }.getOrNull() }
     SubscriptionPrefs(
       customUrls = urls,
-      openVpnEnabled = prefs[Keys.OPENVPN_ENABLED] ?: true,
+      openVpnEnabled = prefs[Keys.OPENVPN_ENABLED] ?: false,
       selectedServer = selected,
     )
   }

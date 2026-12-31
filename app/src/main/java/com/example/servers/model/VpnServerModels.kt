@@ -28,6 +28,14 @@ enum class ProtocolFilter(val label: String) {
 }
 
 @Serializable
+enum class ServerVerifyState {
+  UNCHECKED,
+  CHECKING,
+  VERIFIED,
+  TIMEOUT,
+}
+
+@Serializable
 data class VpnServer(
   val id: String,
   val name: String,
@@ -41,6 +49,8 @@ data class VpnServer(
   val rawConfig: String,
   val params: Map<String, String> = emptyMap(),
   val pingMs: Long? = null,
+  val verifiedPingMs: Long? = null,
+  val verifyState: ServerVerifyState = ServerVerifyState.UNCHECKED,
   val downloadMbps: Double? = null,
   val isSpeedTesting: Boolean = false,
   val isAvailable: Boolean? = null,
@@ -101,6 +111,10 @@ data class ServerListUiState(
   val selectedFilter: ProtocolFilter = ProtocolFilter.ALL,
   val searchQuery: String = "",
   val isFetching: Boolean = false,
+  val isVerifyingTop15: Boolean = false,
+  val verifyChecked: Int = 0,
+  val verifyTotal: Int = 0,
+  val verifyStatusMessage: String = "",
   val isSpeedTesting: Boolean = false,
   val speedTestChecked: Int = 0,
   val speedTestTotal: Int = 0,
@@ -109,7 +123,7 @@ data class ServerListUiState(
   val errorMessage: String? = null,
   val healthProgress: HealthCheckProgress = HealthCheckProgress(),
   val customSubscriptionUrls: List<String> = emptyList(),
-  val openVpnEnabled: Boolean = true,
+  val openVpnEnabled: Boolean = false,
   val lastUpdatedMillis: Long? = null,
   val totalParsedCount: Int = 0,
   val succeededSources: Int = 0,
@@ -120,7 +134,14 @@ data class ServerListUiState(
       val query = searchQuery.trim().lowercase()
       return allCheckedServers
         .asSequence()
-        .filter { it.isAvailable == true && it.pingMs != null }
+        .filter {
+          it.isAvailable == true && (
+            it.pingMs != null ||
+              it.verifiedPingMs != null ||
+              it.protocol == VpnProtocol.HYSTERIA2 ||
+              it.protocol == VpnProtocol.WIREGUARD
+            )
+        }
         .filter { it.matchesFilter(selectedFilter) }
         .filter { server ->
           if (query.isEmpty()) true
@@ -133,8 +154,14 @@ data class ServerListUiState(
         }
         .sortedWith(
           compareBy<VpnServer> { it.isRuRelay || it.countryCode.equals("RU", ignoreCase = true) }
+            .thenByDescending { it.verifyState == ServerVerifyState.VERIFIED }
+            .thenBy {
+              if (it.verifyState == ServerVerifyState.VERIFIED) it.verifiedPingMs ?: Long.MAX_VALUE
+              else Long.MAX_VALUE
+            }
             .thenByDescending { it.downloadMbps != null }
             .thenByDescending { it.downloadMbps ?: -1.0 }
+            .thenBy { it.verifyState == ServerVerifyState.TIMEOUT }
             .thenBy { it.pingMs ?: Long.MAX_VALUE },
         )
         .toList()
@@ -143,12 +170,25 @@ data class ServerListUiState(
   val bestForeignServer: VpnServer?
     get() = allCheckedServers
       .asSequence()
-      .filter { it.isAvailable == true && it.pingMs != null }
+      .filter {
+        it.isAvailable == true && (
+          it.pingMs != null ||
+            it.verifiedPingMs != null ||
+            it.protocol == VpnProtocol.HYSTERIA2 ||
+            it.protocol == VpnProtocol.WIREGUARD
+          )
+      }
       .filter { !it.isRuRelay && !it.countryCode.equals("RU", ignoreCase = true) }
       .filter { it.protocol != VpnProtocol.OPENVPN }
       .sortedWith(
-        compareByDescending<VpnServer> { it.downloadMbps != null }
+        compareByDescending<VpnServer> { it.verifyState == ServerVerifyState.VERIFIED }
+          .thenBy {
+            if (it.verifyState == ServerVerifyState.VERIFIED) it.verifiedPingMs ?: Long.MAX_VALUE
+            else Long.MAX_VALUE
+          }
+          .thenByDescending { it.downloadMbps != null }
           .thenByDescending { it.downloadMbps ?: -1.0 }
+          .thenBy { it.verifyState == ServerVerifyState.TIMEOUT }
           .thenBy { it.pingMs ?: Long.MAX_VALUE },
       )
       .firstOrNull()

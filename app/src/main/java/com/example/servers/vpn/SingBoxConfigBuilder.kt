@@ -424,6 +424,9 @@ object SingBoxConfigBuilder {
       put("server", server.host.trim())
       put("server_port", server.port)
       put("uuid", p["uuid"].orEmpty().trim())
+      if (server.isReality && isTcpTransport) {
+        put("network", "tcp")
+      }
       if (sanitizedFlow.isNotEmpty()) {
         put("flow", sanitizedFlow)
       }

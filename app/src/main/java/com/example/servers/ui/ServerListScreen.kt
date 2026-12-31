@@ -7,6 +7,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -32,6 +34,7 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SettingsInputComponent
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -63,6 +66,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.servers.model.ProtocolFilter
 import com.example.servers.model.ServerListUiState
+import com.example.servers.model.ServerVerifyState
 import com.example.servers.model.VpnProtocol
 import com.example.servers.model.VpnServer
 import com.example.ui.theme.AmberPulse
@@ -72,6 +76,7 @@ import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.EmeraldSignal
 import java.util.Locale
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ServerListScreen(
   uiState: ServerListUiState,
@@ -86,6 +91,7 @@ fun ServerListScreen(
   onBuildConfigPreview: (VpnServer) -> String,
   onShowMessage: (String) -> Unit,
   modifier: Modifier = Modifier,
+  onVerifyTop15: () -> Unit = {},
   onRunSpeedTest: () -> Unit = {},
 ) {
   var showSourcesDialog by remember { mutableStateOf(false) }
@@ -237,11 +243,45 @@ fun ServerListScreen(
             )
           }
 
-          Row(
+          FlowRow(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
           ) {
+            OutlinedButton(
+              onClick = onVerifyTop15,
+              enabled = !isBusy && (visibleServers.isNotEmpty() || uiState.isVerifyingTop15),
+              modifier = Modifier.testTag("verify_top15_button"),
+              shape = RoundedCornerShape(10.dp),
+              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+              border = BorderStroke(
+                1.dp,
+                if (uiState.isVerifyingTop15) CoralAlert.copy(alpha = 0.6f)
+                else EmeraldSignal.copy(alpha = 0.55f),
+              ),
+            ) {
+              if (uiState.isVerifyingTop15) {
+                CircularProgressIndicator(
+                  modifier = Modifier.size(14.dp),
+                  strokeWidth = 2.dp,
+                  color = CoralAlert,
+                )
+              } else {
+                Icon(
+                  imageVector = Icons.Rounded.Verified,
+                  contentDescription = null,
+                  tint = EmeraldSignal,
+                  modifier = Modifier.size(16.dp),
+                )
+              }
+              Spacer(modifier = Modifier.width(6.dp))
+              Text(
+                text = if (uiState.isVerifyingTop15) "Стоп проверку" else "Найти 100% рабочие (Топ-15)",
+                color = if (uiState.isVerifyingTop15) CoralAlert else EmeraldSignal,
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+              )
+            }
+
             OutlinedButton(
               onClick = onRunSpeedTest,
               enabled = !isBusy && (visibleServers.isNotEmpty() || uiState.isSpeedTesting),
@@ -274,6 +314,33 @@ fun ServerListScreen(
                 color = if (uiState.isSpeedTesting) CoralAlert else ElectricCyan,
                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
               )
+            }
+          }
+
+          AnimatedVisibility(visible = uiState.verifyStatusMessage.isNotBlank()) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+              Text(
+                text = uiState.verifyStatusMessage,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+              )
+              if (uiState.isVerifyingTop15 && uiState.verifyTotal > 0) {
+                LinearProgressIndicator(
+                  progress = {
+                    (uiState.verifyChecked.toFloat() / uiState.verifyTotal.coerceAtLeast(1))
+                      .coerceIn(0f, 1f)
+                  },
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .height(5.dp)
+                    .clip(CircleShape)
+                    .testTag("verify_progress_bar"),
+                  color = EmeraldSignal,
+                  trackColor = MaterialTheme.colorScheme.surface,
+                )
+              }
             }
           }
 
@@ -507,22 +574,94 @@ private fun ServerCard(
 
         Spacer(modifier = Modifier.width(8.dp))
 
-        // Color-coded TCP ping & real download speed badges
+        // Verification status, TCP ping & real download speed badges
         Column(
           horizontalAlignment = Alignment.End,
           verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-          Surface(
-            shape = RoundedCornerShape(10.dp),
-            color = pingColor.copy(alpha = 0.14f),
-            border = BorderStroke(1.dp, pingColor.copy(alpha = 0.45f)),
-            modifier = Modifier.testTag("server_ping_badge_${server.id}"),
-          ) {
+          when (server.verifyState) {
+            ServerVerifyState.VERIFIED -> {
+              Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = EmeraldSignal.copy(alpha = 0.16f),
+                border = BorderStroke(1.dp, EmeraldSignal.copy(alpha = 0.55f)),
+                modifier = Modifier.testTag("server_verified_badge_${server.id}"),
+              ) {
+                Text(
+                  text = "✓ Проверен (${server.verifiedPingMs ?: pingMs ?: 0} мс)",
+                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                  color = EmeraldSignal,
+                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+              }
+            }
+            ServerVerifyState.CHECKING -> {
+              Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = ElectricCyan.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.45f)),
+                modifier = Modifier.testTag("server_checking_badge_${server.id}"),
+              ) {
+                Row(
+                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                  CircularProgressIndicator(
+                    modifier = Modifier.size(10.dp),
+                    strokeWidth = 1.5.dp,
+                    color = ElectricCyan,
+                  )
+                  Text(
+                    text = "Проверка…",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                    color = ElectricCyan,
+                  )
+                }
+              }
+            }
+            ServerVerifyState.TIMEOUT -> {
+              Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.12f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+                modifier = Modifier.testTag("server_timeout_badge_${server.id}"),
+              ) {
+                Text(
+                  text = "Таймаут",
+                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+              }
+            }
+            ServerVerifyState.UNCHECKED -> {
+              Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = pingColor.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, pingColor.copy(alpha = 0.45f)),
+                modifier = Modifier.testTag("server_ping_badge_${server.id}"),
+              ) {
+                Text(
+                  text = when {
+                    pingMs != null -> "TCP: $pingMs мс"
+                    server.protocol == VpnProtocol.HYSTERIA2 -> "UDP • Hy2"
+                    server.protocol == VpnProtocol.WIREGUARD -> "UDP • WG"
+                    else -> "—"
+                  },
+                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                  color = pingColor,
+                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+              }
+            }
+          }
+
+          if (server.verifyState != ServerVerifyState.UNCHECKED && pingMs != null) {
             Text(
-              text = if (pingMs != null) "$pingMs мс" else "—",
-              style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-              color = pingColor,
-              modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+              text = "TCP: $pingMs мс",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
           }
 

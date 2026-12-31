@@ -72,9 +72,12 @@ class SpeedTestManager(private val context: Context) {
     const val PRIMARY_TEST_URL = "https://speed.cloudflare.com/__down?bytes=5000000"
     const val FALLBACK_TEST_URL = "http://cachefly.cachefly.net/10mb.test"
     const val GENERATE_204_URL = "http://connectivitycheck.gstatic.com/generate_204"
+    const val FALLBACK_CHECK_URL = "https://cp.cloudflare.com/"
     const val HARD_TIMEOUT_MS = 4_000L
     const val PROBE_TIMEOUT_MS = 6_000L
+    const val SEQUENTIAL_COOLDOWN_MS = 300L
     const val TOP_SERVERS_COUNT = 10
+    const val TOP_VERIFY_COUNT = 15
     private const val MAX_LOGGED_PROBE_ERRORS = 8
 
     // Serialize headless CommandServer lifetimes so libbox instances never clash
@@ -127,10 +130,21 @@ class SpeedTestManager(private val context: Context) {
   }
 
   /**
+   * Strict sequential real-channel check for one server at a time.
+   * Ensures `closeService()`, `close()`, and a mandatory 300 ms cooldown before the next
+   * `libbox` instance can start.
+   */
+  suspend fun probeSequentialHttp204(
+    server: VpnServer,
+    timeoutMs: Int = PROBE_TIMEOUT_MS.toInt(),
+    logErrors: Boolean = false,
+  ): Long? = probeHttp204Single(server = server, timeoutMs = timeoutMs, logErrors = logErrors)
+
+  /**
    * Probes ONE server using a minimal headless `sing-box` config (1 `mixed` inbound on a random
    * free port, 1 `outbound`, no `tun` inbound, no complex `route.rules`).
-   * Returns round-trip latency in ms ONLY if `HEAD https://www.gstatic.com/generate_204`
-   * returns HTTP `204`.
+   * Returns round-trip latency in ms if `http://connectivitycheck.gstatic.com/generate_204`
+   * returns HTTP `204` or fallback `https://cp.cloudflare.com/` returns HTTP `200`/`204`.
    */
   suspend fun probeHttp204Single(
     server: VpnServer,
@@ -222,6 +236,7 @@ class SpeedTestManager(private val context: Context) {
           runCatching { srv.closeService() }
           runCatching { srv.close() }
         }
+        delay(SEQUENTIAL_COOLDOWN_MS)
       }
     }
   }
@@ -242,38 +257,42 @@ class SpeedTestManager(private val context: Context) {
       .followRedirects(false)
       .build()
 
-    val request = Request.Builder()
-      .url(GENERATE_204_URL)
-      .head()
-      .header("User-Agent", "TapTunnel-Probe/1.0")
-      .header("Cache-Control", "no-cache")
-      .build()
+    val targets = listOf(
+      GENERATE_204_URL to setOf(204),
+      FALLBACK_CHECK_URL to setOf(200, 204),
+    )
 
-    val startNanos = System.nanoTime()
-    return try {
-      client.newCall(request).execute().use { response ->
-        if (response.code == 204) {
-          ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
-        } else {
-          logProbeError(
-            server = server,
-            stage = "HTTP 204",
-            message = "Ожидался код 204, получен HTTP ${response.code}",
-            forceLog = logErrors,
-          )
-          null
+    var lastFailure: String? = null
+    for ((url, acceptedCodes) in targets) {
+      val request = Request.Builder()
+        .url(url)
+        .head()
+        .header("User-Agent", "TapTunnel-Probe/1.0")
+        .header("Cache-Control", "no-cache")
+        .build()
+
+      val startNanos = System.nanoTime()
+      try {
+        client.newCall(request).execute().use { response ->
+          if (response.code in acceptedCodes) {
+            return ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
+          } else {
+            lastFailure = "$url -> HTTP ${response.code}"
+          }
         }
+      } catch (e: Exception) {
+        val coreDetail = adapter.lastErrorMessage?.let { " | libbox: $it" }.orEmpty()
+        lastFailure = "$url -> ${e.javaClass.simpleName}: ${e.message}$coreDetail"
       }
-    } catch (e: Exception) {
-      val coreDetail = adapter.lastErrorMessage?.let { " | libbox: $it" }.orEmpty()
-      logProbeError(
-        server = server,
-        stage = "HTTP 204",
-        message = "${e.javaClass.simpleName}: ${e.message}$coreDetail",
-        forceLog = logErrors,
-      )
-      null
     }
+
+    logProbeError(
+      server = server,
+      stage = "HTTP 204",
+      message = lastFailure ?: "Таймаут проверки",
+      forceLog = logErrors,
+    )
+    return null
   }
 
   suspend fun measureRealSpeed(server: VpnServer): SpeedResult = withContext(Dispatchers.IO) {
@@ -360,6 +379,7 @@ class SpeedTestManager(private val context: Context) {
           runCatching { srv.closeService() }
           runCatching { srv.close() }
         }
+        delay(SEQUENTIAL_COOLDOWN_MS)
       }
     }
   }
