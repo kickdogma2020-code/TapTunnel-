@@ -19,6 +19,7 @@ private val Context.subscriptionDataStore: DataStore<Preferences> by preferences
 
 data class SubscriptionPrefs(
   val customUrls: List<String> = emptyList(),
+  val manualLinks: List<String> = emptyList(),
   val openVpnEnabled: Boolean = false,
   val selectedServer: VpnServer? = null,
 )
@@ -29,6 +30,7 @@ class SubscriptionPreferencesRepository(private val context: Context) {
 
   private object Keys {
     val CUSTOM_URLS = stringPreferencesKey("custom_subscription_urls_json")
+    val MANUAL_LINKS = stringPreferencesKey("manual_server_links_json")
     val OPENVPN_ENABLED = booleanPreferencesKey("openvpn_vpngate_enabled")
     val SELECTED_SERVER = stringPreferencesKey("selected_vpn_server_json")
   }
@@ -37,10 +39,14 @@ class SubscriptionPreferencesRepository(private val context: Context) {
     val urls = prefs[Keys.CUSTOM_URLS]
       ?.let { raw -> runCatching { json.decodeFromString<List<String>>(raw) }.getOrNull() }
       .orEmpty()
+    val manualLinks = prefs[Keys.MANUAL_LINKS]
+      ?.let { raw -> runCatching { json.decodeFromString<List<String>>(raw) }.getOrNull() }
+      .orEmpty()
     val selected = prefs[Keys.SELECTED_SERVER]
       ?.let { raw -> runCatching { json.decodeFromString<VpnServer>(raw) }.getOrNull() }
     SubscriptionPrefs(
       customUrls = urls,
+      manualLinks = manualLinks,
       openVpnEnabled = prefs[Keys.OPENVPN_ENABLED] ?: false,
       selectedServer = selected,
     )
@@ -50,6 +56,13 @@ class SubscriptionPreferencesRepository(private val context: Context) {
     val cleaned = urls.map { it.trim() }.filter { it.startsWith("http://") || it.startsWith("https://") }.distinct()
     context.subscriptionDataStore.edit { prefs ->
       prefs[Keys.CUSTOM_URLS] = json.encodeToString(cleaned)
+    }
+  }
+
+  suspend fun saveManualLinks(links: List<String>) {
+    val cleaned = links.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    context.subscriptionDataStore.edit { prefs ->
+      prefs[Keys.MANUAL_LINKS] = json.encodeToString(cleaned)
     }
   }
 

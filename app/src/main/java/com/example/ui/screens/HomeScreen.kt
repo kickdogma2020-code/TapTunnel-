@@ -45,16 +45,15 @@ import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -109,15 +108,13 @@ fun HomeScreen(
   onOpenConfig: () -> Unit,
   modifier: Modifier = Modifier,
   selectedServer: VpnServer? = null,
+  onNextServer: (() -> Unit)? = null,
+  hasServersToSwitch: Boolean = false,
   onOpenSplitTunneling: (() -> Unit)? = null,
   splitTunnelBadge: String? = null,
-  isVerifyingTop15: Boolean = false,
-  verifyStatusMessage: String = "",
-  onFindWorkingServers: (() -> Unit)? = null,
 ) {
   val selectedRegion = KnownRegions.findByCode(settings.selectedRegionCode)
   val isSelectedVerified = selectedServer?.verifyState == ServerVerifyState.VERIFIED
-  val showVerifyHint = !isSelectedVerified || isVerifyingTop15
   val displayFlag = selectedServer?.countryFlag ?: selectedRegion.flagEmoji
   val displayLabel = selectedServer?.name ?: selectedRegion.label
   val displaySubtitle = if (selectedServer != null) {
@@ -206,15 +203,10 @@ fun HomeScreen(
               regionLabel = displayLabel,
               regionSubtitle = displaySubtitle,
               isVerified = isSelectedVerified,
+              showNextButton = hasServersToSwitch && onNextServer != null,
+              onNextClick = { onNextServer?.invoke() },
               onClick = onOpenRegions,
             )
-            AnimatedVisibility(visible = showVerifyHint) {
-              VerifyServersHintBanner(
-                isVerifying = isVerifyingTop15,
-                statusText = verifyStatusMessage,
-                onClick = { onFindWorkingServers?.invoke() ?: onOpenRegions() },
-              )
-            }
             LiveTelemetrySection(tunnelState = tunnelState, mtu = settings.mtu)
             ProxyPortsBar(tunnelState = tunnelState, onOpenConfig = onOpenConfig)
             if (onOpenSplitTunneling != null) {
@@ -255,17 +247,10 @@ fun HomeScreen(
             regionLabel = displayLabel,
             regionSubtitle = displaySubtitle,
             isVerified = isSelectedVerified,
+            showNextButton = hasServersToSwitch && onNextServer != null,
+            onNextClick = { onNextServer?.invoke() },
             onClick = onOpenRegions,
           )
-
-          AnimatedVisibility(visible = showVerifyHint) {
-            VerifyServersHintBanner(
-              isVerifying = isVerifyingTop15,
-              statusText = verifyStatusMessage,
-              onClick = { onFindWorkingServers?.invoke() ?: onOpenRegions() },
-              modifier = Modifier.padding(top = 10.dp),
-            )
-          }
 
           Spacer(modifier = Modifier.height(14.dp))
           LiveTelemetrySection(tunnelState = tunnelState, mtu = settings.mtu)
@@ -638,6 +623,8 @@ private fun RegionSelectorCard(
   regionLabel: String,
   regionSubtitle: String,
   isVerified: Boolean = false,
+  showNextButton: Boolean = false,
+  onNextClick: () -> Unit = {},
   onClick: () -> Unit,
 ) {
   Card(
@@ -656,128 +643,115 @@ private fun RegionSelectorCard(
       if (isVerified) EmeraldSignal.copy(alpha = 0.55f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.6f),
     ),
   ) {
-    Row(
+    Column(
       modifier = Modifier
         .fillMaxWidth()
-        .padding(horizontal = 16.dp, vertical = 14.dp),
-      verticalAlignment = Alignment.CenterVertically,
+        .padding(horizontal = 16.dp, vertical = 12.dp),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-      Box(
-        modifier = Modifier
-          .size(44.dp)
-          .clip(CircleShape)
-          .background(MaterialTheme.colorScheme.surfaceContainerHigh),
-        contentAlignment = Alignment.Center,
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
       ) {
-        Text(
-          text = regionFlag,
-          style = MaterialTheme.typography.titleLarge,
-        )
-      }
-      Spacer(modifier = Modifier.width(14.dp))
-      Column(modifier = Modifier.weight(1f)) {
-        Text(
-          text = stringResource(R.string.label_region),
-          style = MaterialTheme.typography.labelSmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Text(
-          text = regionLabel,
-          style = MaterialTheme.typography.titleMedium,
-          color = MaterialTheme.colorScheme.onSurface,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-          text = regionSubtitle,
-          style = MaterialTheme.typography.bodyMedium,
-          color = if (isVerified) EmeraldSignal else MaterialTheme.colorScheme.onSurfaceVariant,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
-      }
-      Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
-      ) {
-        Row(
-          modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-          verticalAlignment = Alignment.CenterVertically,
+        Box(
+          modifier = Modifier
+            .size(44.dp)
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+          contentAlignment = Alignment.Center,
         ) {
           Text(
-            text = stringResource(R.string.label_change),
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.primary,
+            text = regionFlag,
+            style = MaterialTheme.typography.titleLarge,
           )
-          Icon(
-            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.size(16.dp),
+        }
+        Spacer(modifier = Modifier.width(14.dp))
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text = stringResource(R.string.label_region),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          Text(
+            text = regionLabel,
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+          Text(
+            text = regionSubtitle,
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (isVerified) EmeraldSignal else MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
           )
         }
       }
-    }
-  }
-}
 
-@Composable
-private fun VerifyServersHintBanner(
-  isVerifying: Boolean,
-  statusText: String,
-  onClick: () -> Unit,
-  modifier: Modifier = Modifier,
-) {
-  val accent = if (isVerifying) ElectricCyan else EmeraldSignal
-  Surface(
-    modifier = modifier
-      .fillMaxWidth()
-      .minimumInteractiveComponentSize()
-      .testTag("home_verify_hint_banner")
-      .clip(MaterialTheme.shapes.medium)
-      .clickable(onClick = onClick),
-    shape = MaterialTheme.shapes.medium,
-    color = accent.copy(alpha = 0.10f),
-    border = BorderStroke(1.dp, accent.copy(alpha = 0.40f)),
-  ) {
-    Row(
-      modifier = Modifier
-        .fillMaxWidth()
-        .padding(horizontal = 14.dp, vertical = 12.dp),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-      if (isVerifying) {
-        CircularProgressIndicator(
-          modifier = Modifier.size(18.dp),
-          strokeWidth = 2.dp,
-          color = accent,
-        )
-      } else {
-        Icon(
-          imageVector = Icons.Rounded.Verified,
-          contentDescription = null,
-          tint = accent,
-          modifier = Modifier.size(20.dp),
-        )
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        if (showNextButton) {
+          Surface(
+            modifier = Modifier
+              .minimumInteractiveComponentSize()
+              .clip(RoundedCornerShape(12.dp))
+              .clickable(onClick = onNextClick)
+              .testTag("next_server_button"),
+            shape = RoundedCornerShape(12.dp),
+            color = EmeraldSignal.copy(alpha = 0.14f),
+            border = BorderStroke(1.dp, EmeraldSignal.copy(alpha = 0.45f)),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+              Text(
+                text = "Следующий",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = EmeraldSignal,
+              )
+              Icon(
+                imageVector = Icons.Rounded.Refresh,
+                contentDescription = "Переключиться на следующий узел",
+                tint = EmeraldSignal,
+                modifier = Modifier.size(15.dp),
+              )
+            }
+          }
+        }
+
+        Surface(
+          modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .testTag("choose_region_button"),
+          shape = RoundedCornerShape(12.dp),
+          color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text(
+              text = stringResource(R.string.label_change),
+              style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+              color = MaterialTheme.colorScheme.primary,
+            )
+            Icon(
+              imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.primary,
+              modifier = Modifier.size(16.dp),
+            )
+          }
+        }
       }
-      Text(
-        text = if (isVerifying && statusText.isNotBlank()) {
-          statusText
-        } else {
-          "Нажмите «Найти рабочие», чтобы подобрать быстрый узел"
-        },
-        style = MaterialTheme.typography.bodyMedium,
-        color = MaterialTheme.colorScheme.onSurface,
-        modifier = Modifier.weight(1f),
-        maxLines = 2,
-        overflow = TextOverflow.Ellipsis,
-      )
-      Icon(
-        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-        contentDescription = null,
-        tint = accent,
-      )
     }
   }
 }

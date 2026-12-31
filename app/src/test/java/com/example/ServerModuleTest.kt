@@ -526,37 +526,38 @@ class ServerModuleTest {
   }
 
   @Test
-  fun serverRepository_includesActiveJsDelivrFeedsAnd500CandidatePool() {
+  fun serverRepository_includesFreshRussiaAndTelegramFeedsAnd20NodeManualCheck() {
     assertEquals(15L, ServerRepository.TIMEOUT_SECONDS)
     assertEquals(500, ServerRepository.MAX_CHECK_CANDIDATES)
     assertEquals(500, ServerHealthChecker.MAX_TCP_CANDIDATES)
     val allUrls = ServerRepository.defaultFeeds.flatMap { it.urls }
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/WHITE-CIDR-RU-checked.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/Vless-Reality-White-Lists-Rus-Mobile.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/sakha1370/OpenRay@main/output/all_valid_proxies.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/zieng2/wl@main/vless.txt"))
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/vless.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/trojan.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/peasoft/NoMoreWalls@master/list.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/mahdibland/V2RayAggregator@master/sub/splitted/vless.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/ALIILAPRO/v2rayNG-Config@main/server.txt"))
-    assertTrue(allUrls.none { it.contains("yebekhe/TVC") || it.contains("Epodonios/v2ray-configs") })
+    assertEquals(20, SpeedTestManager.MAX_PARALLEL_CANDIDATES)
+    assertEquals(20, ServerHealthChecker.MAX_PARALLEL_CANDIDATES)
   }
 
   @Test
-  fun healthChecker_findWorkingServersInBatches_stopsAt3AndRespectsCountryFilter() = runTest {
-    val lines = (1..25).map { idx ->
+  fun healthChecker_findWorkingServersInBatches_limitsToTop20LowestPingAndStopsAt3() = runTest {
+    val lines = (1..30).map { idx ->
       val flag = if (idx <= 15) "%F0%9F%87%A9%F0%9F%87%AA" else "%F0%9F%87%B3%F0%9F%87%B1"
       "trojan://p$idx@node$idx.example.net:443?security=tls&sni=node$idx.example.net#$flag%20Node$idx"
     }
     val servers = ConfigParser.parseSubscription(lines.joinToString("\n")).mapIndexed { idx, s ->
-      s.copy(isAvailable = true, pingMs = (idx + 1) * 10L)
+      s.copy(isAvailable = true, pingMs = (30 - idx) * 10L)
     }
 
     val checker = ServerHealthChecker()
     val batchSizesSeen = mutableListOf<Int>()
     val checkedHosts = mutableListOf<String>()
 
-    val foundGlobal = checker.findWorkingServersInBatches(
+    val foundAllBatches = checker.findWorkingServersInBatches(
       servers = servers,
       batchSize = 10,
-      maxCandidates = 100,
+      maxCandidates = ServerHealthChecker.MAX_PARALLEL_CANDIDATES,
       targetWorkingCount = 3,
       batchTimeoutMs = 3_500L,
       batchProbe = { batch, remaining, timeoutMs, onFound ->
@@ -564,22 +565,31 @@ class ServerModuleTest {
         assertTrue(remaining in 1..3)
         batchSizesSeen += batch.size
         checkedHosts += batch.map { it.host }
+        emptyMap()
+      },
+    )
+    assertEquals(0, foundAllBatches.size)
+    // Must check ONLY top 20 lowest-TCP-ping nodes in 2 batches of 10
+    assertEquals(listOf(10, 10), batchSizesSeen)
+    assertEquals(20, checkedHosts.size)
+    // node30 has lowest ping (10ms) and should be first
+    assertEquals("node30.example.net", checkedHosts.first())
+
+    val fastBatches = mutableListOf<Int>()
+    val foundEarly = checker.findWorkingServersInBatches(
+      servers = servers,
+      batchProbe = { batch, remaining, _, onFound ->
+        fastBatches += batch.size
         val hits = mutableMapOf<String, Long>()
-        for (srv in batch) {
-          if (srv.host in setOf("node2.example.net", "node5.example.net", "node9.example.net", "node12.example.net")) {
-            hits[srv.id] = 40L
-            onFound(srv, 40L)
-            if (hits.size >= remaining) break
-          }
+        for (srv in batch.take(remaining.coerceAtMost(3))) {
+          hits[srv.id] = 35L
+          onFound(srv, 35L)
         }
         hits
       },
     )
-
-    assertEquals(listOf(10), batchSizesSeen)
-    assertEquals(3, foundGlobal.size)
-    assertTrue(foundGlobal.all { it.verifyState == ServerVerifyState.VERIFIED })
-    assertTrue(checkedHosts.none { it == "node12.example.net" })
+    assertEquals(listOf(10), fastBatches)
+    assertEquals(3, foundEarly.size)
 
     // Country-specific search must probe ONLY German nodes
     val deHostsSeen = mutableListOf<String>()
@@ -602,7 +612,33 @@ class ServerModuleTest {
     assertEquals("во Франции", GeoIpResolver.countryInPhraseRu("FR"))
     assertEquals(10, SpeedTestManager.PARALLEL_BATCH_SIZE)
     assertEquals(3_500L, SpeedTestManager.BATCH_PROBE_TIMEOUT_MS)
-    assertEquals(100, SpeedTestManager.MAX_PARALLEL_CANDIDATES)
     assertEquals(3, SpeedTestManager.TARGET_WORKING_SERVERS)
+  }
+
+  @Test
+  fun regionGroup_picksLowestPingNonTimeoutNodeAndIncludesManualLinks() {
+    val parsed = ConfigParser.parseSubscription(
+      listOf(
+        "trojan://p1@de-timeout.example.net:443?security=tls&sni=de-timeout.example.net#%F0%9F%87%A9%F0%9F%87%AA%20DE%20Timeout",
+        "trojan://p2@de-slow.example.net:443?security=tls&sni=de-slow.example.net#%F0%9F%87%A9%F0%9F%87%AA%20DE%20Slow",
+        "trojan://p3@de-fast.example.net:443?security=tls&sni=de-fast.example.net#%F0%9F%87%A9%F0%9F%87%AA%20DE%20Fast",
+      ).joinToString("\n"),
+    )
+    val manual = ConfigParser.parseSubscription(
+      "vless://22222222-2222-2222-2222-222222222222@manual.example.net:443?security=reality&sni=www.microsoft.com&pbk=pubKey&sid=abcd#ManualNode",
+      sourceLabel = "Вручную",
+    ).first().copy(isAvailable = true)
+
+    val servers = listOf(
+      parsed[0].copy(isAvailable = true, pingMs = 15L, verifyState = ServerVerifyState.TIMEOUT),
+      parsed[1].copy(isAvailable = true, pingMs = 120L, verifyState = ServerVerifyState.UNCHECKED),
+      parsed[2].copy(isAvailable = true, pingMs = 35L, verifyState = ServerVerifyState.UNCHECKED),
+      manual,
+    )
+
+    val state = ServerListUiState(allCheckedServers = servers)
+    assertTrue(state.visibleServers.any { it.host == "manual.example.net" })
+    val deGroup = state.regionGroups.first { it.countryCode == "DE" }
+    assertEquals("de-fast.example.net", deGroup.bestServer.host)
   }
 }

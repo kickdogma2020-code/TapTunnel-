@@ -41,7 +41,7 @@ class ServerHealthChecker(
     const val MAX_TCP_CANDIDATES = 500
     const val DEFAULT_PARALLEL_BATCH_SIZE = 10
     const val DEFAULT_BATCH_TIMEOUT_MS = 3_500L
-    const val MAX_PARALLEL_CANDIDATES = 100
+    const val MAX_PARALLEL_CANDIDATES = 20
     const val DEFAULT_TARGET_WORKING = 3
 
     fun defaultTcpPing(host: String, port: Int, timeoutMs: Int): Long? {
@@ -123,8 +123,8 @@ class ServerHealthChecker(
       .filter { normalizedCountry == null || it.countryCode.equals(normalizedCountry, ignoreCase = true) }
       .sortedWith(
         compareBy<VpnServer> { it.verifyState == ServerVerifyState.TIMEOUT }
-          .thenBy { protocolPriority(it) }
-          .thenBy { it.pingMs ?: Long.MAX_VALUE },
+          .thenBy { it.pingMs ?: Long.MAX_VALUE }
+          .thenBy { protocolPriority(it) },
       )
       .take(maxCandidates.coerceAtLeast(1))
       .toList()

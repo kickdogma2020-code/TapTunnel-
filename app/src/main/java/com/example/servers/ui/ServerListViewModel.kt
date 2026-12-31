@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.model.LogLevel
+import com.example.servers.data.ConfigParser
 import com.example.servers.data.GeoIpResolver
 import com.example.servers.data.ServerHealthChecker
 import com.example.servers.data.ServerRepository
@@ -44,11 +45,15 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   init {
     viewModelScope.launch {
       prefsRepository.prefsFlow.collect { prefs ->
+        val manualParsed = parseManualLinks(prefs.manualLinks)
         _uiState.update { current ->
+          val mergedServers = mergeManualServers(current.allCheckedServers, manualParsed)
           current.copy(
             customSubscriptionUrls = prefs.customUrls,
+            manualLinks = prefs.manualLinks,
             openVpnEnabled = prefs.openVpnEnabled,
-            selectedServer = current.selectedServer ?: prefs.selectedServer,
+            allCheckedServers = mergedServers,
+            selectedServer = current.selectedServer ?: prefs.selectedServer ?: manualParsed.firstOrNull(),
           )
         }
       }
@@ -142,7 +147,9 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
           }
         }
 
-        val liveServers = GeoIpResolver.resolveUnknownCountries(tcpAliveServers)
+        val resolvedForeign = GeoIpResolver.resolveUnknownCountries(tcpAliveServers)
+        val manualParsed = parseManualLinks(_uiState.value.manualLinks)
+        val liveServers = mergeManualServers(resolvedForeign, manualParsed)
         val regionCount = liveServers.map { it.countryCode.uppercase() }.distinct().size
 
         _uiState.update { state ->
@@ -162,7 +169,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
             selectedServer = updatedSelected,
             lastUpdatedMillis = System.currentTimeMillis(),
             fetchStatusMessage = if (liveServers.isNotEmpty()) {
-              "Найдено ${liveServers.size} серверов в $regionCount странах. Нажмите на страну для автоподключения."
+              "Найдено ${liveServers.size} серверов в $regionCount странах. Нажмите на страну для мгновенного подключения."
             } else {
               "Ни один сервер не ответил по TCP за 1.2 сек."
             },
@@ -235,11 +242,16 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
       .filter { SingBoxConfigBuilder.isConfigSupported(it) }
       .filter { !it.isRuRelay && !it.countryCode.equals("RU", ignoreCase = true) }
 
-    val pool = if (normalizedCountry != null) {
+    val pool = (if (normalizedCountry != null) {
       allForeign.filter { it.countryCode.equals(normalizedCountry, ignoreCase = true) }
     } else {
       allForeign
-    }.take(SpeedTestManager.MAX_PARALLEL_CANDIDATES)
+    })
+      .sortedWith(
+        compareBy<VpnServer> { it.verifyState == ServerVerifyState.TIMEOUT }
+          .thenBy { it.pingMs ?: Long.MAX_VALUE },
+      )
+      .take(SpeedTestManager.MAX_PARALLEL_CANDIDATES)
 
     if (pool.isEmpty()) {
       val msg = if (normalizedCountry != null) {
@@ -561,13 +573,17 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   }
 
   fun selectRegionGroup(group: RegionGroup): VpnServer {
-    val best = group.bestServer
+    val best = group.servers.firstOrNull {
+      it.verifyState != ServerVerifyState.TIMEOUT && SingBoxConfigBuilder.isConfigSupported(it)
+    } ?: group.bestServer
     selectServer(best)
     return best
   }
 
   fun selectAutoFastestRegion(): VpnServer? {
-    val best = _uiState.value.bestForeignServer
+    val best = _uiState.value.visibleServers
+      .firstOrNull { it.verifyState != ServerVerifyState.TIMEOUT && SingBoxConfigBuilder.isConfigSupported(it) }
+      ?: _uiState.value.bestForeignServer
     _uiState.update { it.copy(selectedServer = best, isAutoFastestSelected = true) }
     viewModelScope.launch {
       prefsRepository.saveSelectedServer(best)
@@ -581,14 +597,60 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
     return best
   }
 
+  /**
+   * Picks the next node in the current country (or next fastest node overall in
+   * «Самый быстрый регион» mode), excluding `TIMEOUT` nodes when alternatives exist.
+   */
+  fun selectNextServer(): VpnServer? {
+    val state = _uiState.value
+    val visible = state.visibleServers.filter {
+      SingBoxConfigBuilder.isConfigSupported(it) &&
+        !it.isRuRelay &&
+        !it.countryCode.equals("RU", ignoreCase = true)
+    }
+    if (visible.isEmpty()) return null
+
+    val current = state.selectedServer
+    val pool: List<VpnServer> = if (!state.isAutoFastestSelected && current != null) {
+      val country = current.countryCode.trim().uppercase()
+      val sameCountry = visible.filter { it.countryCode.equals(country, ignoreCase = true) }
+      val nonTimeoutCountry = sameCountry.filter { it.verifyState != ServerVerifyState.TIMEOUT }
+      val candidatePool = if (nonTimeoutCountry.size > 1) nonTimeoutCountry else sameCountry
+      if (candidatePool.size > 1) {
+        candidatePool
+      } else {
+        visible.filter { it.verifyState != ServerVerifyState.TIMEOUT }.ifEmpty { visible }
+      }
+    } else {
+      visible.filter { it.verifyState != ServerVerifyState.TIMEOUT }.ifEmpty { visible }
+    }
+
+    val currentIdx = pool.indexOfFirst { it.id == current?.id }
+    val nextServer = if (currentIdx >= 0) pool[(currentIdx + 1) % pool.size] else pool.first()
+
+    _uiState.update { it.copy(selectedServer = nextServer) }
+    viewModelScope.launch {
+      prefsRepository.saveSelectedServer(nextServer)
+    }
+    TunnelStateHolder.addLog(
+      "Быстрая смена узла → ${nextServer.countryFlag} ${GeoIpResolver.countryNameRu(nextServer.countryCode)}: ${nextServer.name} (${nextServer.verifiedPingMs ?: nextServer.pingMs ?: "—"} мс)",
+      LogLevel.INFO,
+    )
+    return nextServer
+  }
+
   companion object {
     const val TARGET_VERIFIED_COUNT = SpeedTestManager.TARGET_WORKING_SERVERS
+    const val MANUAL_SOURCE_LABEL = "Вручную"
   }
 
   fun addCustomSubscriptionUrl(rawUrl: String): String? {
     val cleaned = rawUrl.trim()
+    if (looksLikeServerLink(cleaned)) {
+      return addManualServerLink(cleaned)
+    }
     if (!cleaned.startsWith("https://") && !cleaned.startsWith("http://")) {
-      return "URL должен начинаться с https:// или http://"
+      return "URL должен начинаться с https:// или http:// (или вставьте vless:// / hy2://)"
     }
     val existing = _uiState.value.customSubscriptionUrls
     if (existing.any { it.equals(cleaned, ignoreCase = true) }) {
@@ -608,6 +670,107 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
     viewModelScope.launch {
       prefsRepository.saveCustomUrls(updated)
     }
+  }
+
+  fun addManualServerLink(rawInput: String): String? {
+    val cleanedLines = rawInput
+      .lineSequence()
+      .map { it.trim() }
+      .filter { it.isNotBlank() }
+      .toList()
+    if (cleanedLines.isEmpty()) {
+      return "Вставьте ссылку vless://, hy2://, trojan://, vmess://, ss:// или wg://"
+    }
+    val parsed = ConfigParser.parseSubscription(
+      rawContent = cleanedLines.joinToString("\n"),
+      sourceLabel = MANUAL_SOURCE_LABEL,
+    ).map { it.copy(isAvailable = true) }
+
+    if (parsed.isEmpty()) {
+      return "Не удалось распознать ключ (проверьте формат ссылки и параметры)"
+    }
+
+    val updatedLinks = (_uiState.value.manualLinks + parsed.map { it.rawConfig }).distinct()
+    val merged = mergeManualServers(_uiState.value.allCheckedServers, parseManualLinks(updatedLinks))
+    val chosen = merged.firstOrNull { srv -> parsed.any { it.id == srv.id } } ?: parsed.first()
+
+    _uiState.update {
+      it.copy(
+        manualLinks = updatedLinks,
+        allCheckedServers = merged,
+        selectedServer = chosen,
+        isAutoFastestSelected = false,
+      )
+    }
+    viewModelScope.launch {
+      prefsRepository.saveManualLinks(updatedLinks)
+      prefsRepository.saveSelectedServer(chosen)
+    }
+    TunnelStateHolder.addLog(
+      "Добавлен ключ вручную (${parsed.size}): ${chosen.countryFlag} ${chosen.name} (${chosen.protocolBadge})",
+      LogLevel.INFO,
+    )
+    return null
+  }
+
+  fun removeManualServerLink(rawLink: String) {
+    val updatedLinks = _uiState.value.manualLinks.filterNot { it == rawLink }
+    val manualParsed = parseManualLinks(updatedLinks)
+    _uiState.update { state ->
+      val withoutRemoved = state.allCheckedServers.filterNot {
+        it.sourceLabel == MANUAL_SOURCE_LABEL && it.rawConfig == rawLink
+      }
+      val merged = mergeManualServers(withoutRemoved, manualParsed)
+      val updatedSelected = if (state.selectedServer?.rawConfig == rawLink) {
+        merged.firstOrNull()
+      } else {
+        state.selectedServer
+      }
+      state.copy(
+        manualLinks = updatedLinks,
+        allCheckedServers = merged,
+        selectedServer = updatedSelected,
+      )
+    }
+    viewModelScope.launch {
+      prefsRepository.saveManualLinks(updatedLinks)
+    }
+  }
+
+  private fun parseManualLinks(links: List<String>): List<VpnServer> {
+    if (links.isEmpty()) return emptyList()
+    return ConfigParser.parseSubscription(
+      rawContent = links.joinToString("\n"),
+      sourceLabel = MANUAL_SOURCE_LABEL,
+    ).map { it.copy(isAvailable = true) }
+  }
+
+  private fun mergeManualServers(
+    base: List<VpnServer>,
+    manualServers: List<VpnServer>,
+  ): List<VpnServer> {
+    if (manualServers.isEmpty()) return base
+    val existingByEndpoint = base.associateBy { it.endpointKey }
+    val combined = base.toMutableList()
+    for (manual in manualServers) {
+      val existing = existingByEndpoint[manual.endpointKey]
+      if (existing == null) {
+        combined.add(0, manual)
+      }
+    }
+    return combined
+  }
+
+  private fun looksLikeServerLink(text: String): Boolean {
+    val lower = text.trim().lowercase()
+    return lower.startsWith("vless://") ||
+      lower.startsWith("vmess://") ||
+      lower.startsWith("trojan://") ||
+      lower.startsWith("ss://") ||
+      lower.startsWith("hy2://") ||
+      lower.startsWith("hysteria2://") ||
+      lower.startsWith("wg://") ||
+      lower.startsWith("wireguard://")
   }
 
   fun setOpenVpnEnabled(enabled: Boolean) {

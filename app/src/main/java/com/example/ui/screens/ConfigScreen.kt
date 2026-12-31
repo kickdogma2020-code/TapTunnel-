@@ -68,9 +68,12 @@ fun ConfigScreen(
   splitTunnelSummary: String = "Приложения + обход .ru/.рф напрямую",
   onOpenSplitTunneling: () -> Unit = {},
   customSubscriptionUrls: List<String> = emptyList(),
+  manualLinks: List<String> = emptyList(),
   openVpnEnabled: Boolean = false,
   onAddSubscriptionUrl: (String) -> String? = { null },
   onRemoveSubscriptionUrl: (String) -> Unit = {},
+  onAddManualLink: (String) -> String? = { null },
+  onRemoveManualLink: (String) -> Unit = {},
   onToggleOpenVpn: (Boolean) -> Unit = {},
 ) {
   val context = LocalContext.current
@@ -81,6 +84,7 @@ fun ConfigScreen(
   var mtuText by remember(settings) { mutableStateOf(settings.mtu.toString()) }
   var dnsServer by remember(settings) { mutableStateOf(settings.dnsServer) }
   var newSubUrl by remember { mutableStateOf("") }
+  var newManualLink by remember { mutableStateOf("") }
 
   LaunchedEffect(settings) {
     customJson = settings.customConfigJson
@@ -279,12 +283,12 @@ fun ConfigScreen(
           verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
           Text(
-            text = "Подписки URL (автообновление)",
+            text = "Подписки URL и ручные ключи",
             style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.onSurface,
           )
           Text(
-            text = "Встроенные источники (Barry-Far, Leon406 SubCrawler, NoMoreWalls) работают через зеркало jsDelivr. Ниже можно добавить свои URL подписок VLESS/VMess/Trojan/SS/Hy2/WG.",
+            text = "Встроенные агрегаторы (Igareck White-CIDR & Rus-Mobile, OpenRay Telegram, Zieng2, Barry-Far) загружаются через jsDelivr. Ниже можно добавить свои URL подписок или вставить одиночные ссылки vless:// / hy2://.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -297,7 +301,7 @@ fun ConfigScreen(
             OutlinedTextField(
               value = newSubUrl,
               onValueChange = { newSubUrl = it },
-              label = { Text("https://…") },
+              label = { Text("URL подписки (https://…)") },
               singleLine = true,
               modifier = Modifier
                 .weight(1f)
@@ -337,6 +341,60 @@ fun ConfigScreen(
                 Icon(
                   imageVector = Icons.Rounded.DeleteOutline,
                   contentDescription = "Удалить подписку",
+                  tint = MaterialTheme.colorScheme.error,
+                )
+              }
+            }
+          }
+
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            OutlinedTextField(
+              value = newManualLink,
+              onValueChange = { newManualLink = it },
+              label = { Text("Одиночный ключ (vless://, hy2://…)") },
+              singleLine = true,
+              modifier = Modifier
+                .weight(1f)
+                .testTag("config_manual_link_input"),
+            )
+            OutlinedButton(
+              onClick = {
+                val err = onAddManualLink(newManualLink)
+                if (err != null) {
+                  onShowMessage(err)
+                } else {
+                  newManualLink = ""
+                  onShowMessage("Ключ добавлен и выбран для подключения")
+                }
+              },
+              shape = MaterialTheme.shapes.medium,
+              modifier = Modifier.testTag("config_add_manual_link_button"),
+            ) {
+              Icon(imageVector = Icons.Rounded.Add, contentDescription = "Добавить ключ вручную")
+            }
+          }
+
+          manualLinks.forEach { link ->
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                text = link,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+              )
+              IconButton(onClick = { onRemoveManualLink(link) }) {
+                Icon(
+                  imageVector = Icons.Rounded.DeleteOutline,
+                  contentDescription = "Удалить ключ",
                   tint = MaterialTheme.colorScheme.error,
                 )
               }

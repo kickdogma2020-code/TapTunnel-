@@ -123,8 +123,8 @@ fun SubscriptionSourcesDialog(
             newUrl = it
             validationError = null
           },
-          label = { Text("Своя ссылка или jsDelivr") },
-          placeholder = { Text("https://cdn.jsdelivr.net/gh/...") },
+          label = { Text("URL подписки или ключ vless:// / hy2://") },
+          placeholder = { Text("https://... или vless://...") },
           singleLine = true,
           isError = validationError != null,
           supportingText = validationError?.let { msg -> { Text(msg, color = CoralAlert) } },

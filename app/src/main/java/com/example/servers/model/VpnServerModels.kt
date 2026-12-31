@@ -112,7 +112,8 @@ data class RegionGroup(
   val countryFlag: String,
   val servers: List<VpnServer>,
 ) {
-  val bestServer: VpnServer get() = servers.first()
+  val bestServer: VpnServer
+    get() = servers.firstOrNull { it.verifyState != ServerVerifyState.TIMEOUT } ?: servers.first()
   val verifiedCount: Int get() = servers.count { it.verifyState == ServerVerifyState.VERIFIED }
   val hasVerified: Boolean get() = verifiedCount > 0
   val hasUncheckedOrVerified: Boolean get() = servers.any { it.verifyState != ServerVerifyState.TIMEOUT }
@@ -139,6 +140,7 @@ data class ServerListUiState(
   val errorMessage: String? = null,
   val healthProgress: HealthCheckProgress = HealthCheckProgress(),
   val customSubscriptionUrls: List<String> = emptyList(),
+  val manualLinks: List<String> = emptyList(),
   val openVpnEnabled: Boolean = false,
   val lastUpdatedMillis: Long? = null,
   val totalParsedCount: Int = 0,
@@ -156,7 +158,8 @@ data class ServerListUiState(
             it.pingMs != null ||
               it.verifiedPingMs != null ||
               it.protocol == VpnProtocol.HYSTERIA2 ||
-              it.protocol == VpnProtocol.WIREGUARD
+              it.protocol == VpnProtocol.WIREGUARD ||
+              it.sourceLabel == "Вручную"
             )
         }
         .filter { it.matchesFilter(selectedFilter) }
@@ -180,8 +183,8 @@ data class ServerListUiState(
             .thenByDescending { it.downloadMbps != null }
             .thenByDescending { it.downloadMbps ?: -1.0 }
             .thenBy { it.verifyState == ServerVerifyState.TIMEOUT }
-            .thenBy { protocolRank(it) }
-            .thenBy { it.pingMs ?: Long.MAX_VALUE },
+            .thenBy { it.pingMs ?: Long.MAX_VALUE }
+            .thenBy { protocolRank(it) },
         )
         .toList()
     }
@@ -200,8 +203,8 @@ data class ServerListUiState(
               else Long.MAX_VALUE
             }
             .thenBy { it.verifyState == ServerVerifyState.TIMEOUT }
-            .thenBy { protocolRank(it) }
-            .thenBy { it.pingMs ?: Long.MAX_VALUE },
+            .thenBy { it.pingMs ?: Long.MAX_VALUE }
+            .thenBy { protocolRank(it) },
         )
         val flag = sortedMembers.firstOrNull { it.countryFlag != "🌐" }?.countryFlag
           ?: CountryFlagResolver.codeToFlag(code)
@@ -232,7 +235,8 @@ data class ServerListUiState(
           it.pingMs != null ||
             it.verifiedPingMs != null ||
             it.protocol == VpnProtocol.HYSTERIA2 ||
-            it.protocol == VpnProtocol.WIREGUARD
+            it.protocol == VpnProtocol.WIREGUARD ||
+            it.sourceLabel == "Вручную"
           )
       }
       .filter { !it.isRuRelay && !it.countryCode.equals("RU", ignoreCase = true) }
@@ -246,8 +250,8 @@ data class ServerListUiState(
           .thenByDescending { it.downloadMbps != null }
           .thenByDescending { it.downloadMbps ?: -1.0 }
           .thenBy { it.verifyState == ServerVerifyState.TIMEOUT }
-          .thenBy { protocolRank(it) }
-          .thenBy { it.pingMs ?: Long.MAX_VALUE },
+          .thenBy { it.pingMs ?: Long.MAX_VALUE }
+          .thenBy { protocolRank(it) },
       )
       .firstOrNull()
 

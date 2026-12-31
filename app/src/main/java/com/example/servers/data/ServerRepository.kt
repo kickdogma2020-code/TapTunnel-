@@ -33,43 +33,43 @@ class ServerRepository(
 
     val defaultFeeds: List<SubscriptionFeed> = listOf(
       SubscriptionFeed(
+        id = "igareck_white_cidr",
+        label = "Igareck White-CIDR (РФ)",
+        urls = listOf(
+          "https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/WHITE-CIDR-RU-checked.txt",
+          "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-CIDR-RU-checked.txt",
+        ),
+      ),
+      SubscriptionFeed(
+        id = "igareck_rus_mobile",
+        label = "Igareck Reality Mobile (РФ)",
+        urls = listOf(
+          "https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/Vless-Reality-White-Lists-Rus-Mobile.txt",
+          "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
+        ),
+      ),
+      SubscriptionFeed(
+        id = "sakha1370_openray",
+        label = "OpenRay Telegram",
+        urls = listOf(
+          "https://cdn.jsdelivr.net/gh/sakha1370/OpenRay@main/output/all_valid_proxies.txt",
+          "https://raw.githubusercontent.com/sakha1370/OpenRay/main/output/all_valid_proxies.txt",
+        ),
+      ),
+      SubscriptionFeed(
+        id = "zieng2_vless",
+        label = "Zieng2 VLESS Reality",
+        urls = listOf(
+          "https://cdn.jsdelivr.net/gh/zieng2/wl@main/vless.txt",
+          "https://raw.githubusercontent.com/zieng2/wl/main/vless.txt",
+        ),
+      ),
+      SubscriptionFeed(
         id = "barry_far_vless",
         label = "Barry-Far VLESS",
         urls = listOf(
           "https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/vless.txt",
           "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/vless.txt",
-        ),
-      ),
-      SubscriptionFeed(
-        id = "barry_far_trojan",
-        label = "Barry-Far Trojan",
-        urls = listOf(
-          "https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/trojan.txt",
-          "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/trojan.txt",
-        ),
-      ),
-      SubscriptionFeed(
-        id = "peasoft_nomorewalls",
-        label = "NoMoreWalls",
-        urls = listOf(
-          "https://cdn.jsdelivr.net/gh/peasoft/NoMoreWalls@master/list.txt",
-          "https://raw.githubusercontent.com/peasoft/NoMoreWalls/master/list.txt",
-        ),
-      ),
-      SubscriptionFeed(
-        id = "mahdibland_vless",
-        label = "V2RayAggregator VLESS",
-        urls = listOf(
-          "https://cdn.jsdelivr.net/gh/mahdibland/V2RayAggregator@master/sub/splitted/vless.txt",
-          "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/sub/splitted/vless.txt",
-        ),
-      ),
-      SubscriptionFeed(
-        id = "aliilapro_server",
-        label = "ALIILAPRO",
-        urls = listOf(
-          "https://cdn.jsdelivr.net/gh/ALIILAPRO/v2rayNG-Config@main/server.txt",
-          "https://raw.githubusercontent.com/ALIILAPRO/v2rayNG-Config/main/server.txt",
         ),
       ),
     )
