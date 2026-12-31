@@ -765,7 +765,7 @@ private fun VerifyServersHintBanner(
         text = if (isVerifying && statusText.isNotBlank()) {
           statusText
         } else {
-          "Нажмите \"Найти 100% рабочие\", чтобы отсеять пустые серверы"
+          "Нажмите «Найти рабочие», чтобы подобрать быстрый узел"
         },
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurface,

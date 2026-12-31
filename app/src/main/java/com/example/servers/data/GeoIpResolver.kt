@@ -115,6 +115,52 @@ object GeoIpResolver {
     return russianCountryNames[upper] ?: if (upper.isBlank() || upper == "UN") "Другие регионы" else upper
   }
 
+  private val russianCountryInPhrases: Map<String, String> = mapOf(
+    "DE" to "в Германии",
+    "NL" to "в Нидерландах",
+    "FI" to "в Финляндии",
+    "PL" to "в Польше",
+    "US" to "в США",
+    "GB" to "в Великобритании",
+    "UK" to "в Великобритании",
+    "FR" to "во Франции",
+    "SE" to "в Швеции",
+    "CH" to "в Швейцарии",
+    "TR" to "в Турции",
+    "JP" to "в Японии",
+    "SG" to "в Сингапуре",
+    "CA" to "в Канаде",
+    "AT" to "в Австрии",
+    "IT" to "в Италии",
+    "ES" to "в Испании",
+    "NO" to "в Норвегии",
+    "CZ" to "в Чехии",
+    "RO" to "в Румынии",
+    "LV" to "в Латвии",
+    "LT" to "в Литве",
+    "EE" to "в Эстонии",
+    "KZ" to "в Казахстане",
+    "UA" to "в Украине",
+    "HK" to "в Гонконге",
+    "KR" to "в Южной Корее",
+    "IE" to "в Ирландии",
+    "BE" to "в Бельгии",
+    "DK" to "в Дании",
+    "HU" to "в Венгрии",
+    "BG" to "в Болгарии",
+    "RS" to "в Сербии",
+    "PT" to "в Португалии",
+    "LU" to "в Люксембурге",
+    "MD" to "в Молдове",
+    "GE" to "в Грузии",
+    "AM" to "в Армении",
+  )
+
+  fun countryInPhraseRu(countryCode: String): String {
+    val upper = countryCode.trim().uppercase()
+    return russianCountryInPhrases[upper] ?: "в регионе ${countryNameRu(upper)}"
+  }
+
   /**
    * Resolves `UN` country codes for [servers] via `http://ip-api.com/batch` (max 100 unique IPs),
    * updates their `countryCode` and `countryFlag`, and excludes any newly discovered `RU` nodes.

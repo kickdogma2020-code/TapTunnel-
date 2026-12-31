@@ -162,7 +162,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
             selectedServer = updatedSelected,
             lastUpdatedMillis = System.currentTimeMillis(),
             fetchStatusMessage = if (liveServers.isNotEmpty()) {
-              "Найдено ${liveServers.size} серверов в $regionCount странах. Нажмите «Найти рабочие (Топ-15)»."
+              "Найдено ${liveServers.size} серверов в $regionCount странах. Нажмите на страну для автоподключения."
             } else {
               "Ни один сервер не ответил по TCP за 1.2 сек."
             },
@@ -205,152 +205,200 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   }
 
   /**
-   * Stage 2 (on-demand): strictly sequential HTTP 204 / `api.ipify.org` check for the Top-15
-   * foreign sing-box nodes (1 server at a time, 5s timeout per node, 300 ms cooldown after
-   * closing each `libbox` instance). Stops early as soon as [stopAtVerifiedCount] (default `5`)
-   * working servers are found. Never removes timed-out servers from the visible list.
+   * Stage 2: fast parallel batch HTTP `204` verification (10 nodes simultaneously per batch,
+   * 3.5 s hard timeout per batch, up to 100 TCP-alive candidates). Stops immediately once
+   * [stopAtVerifiedCount] (default `3`) working servers return HTTP `204`.
+   *
+   * When [countryCode] is non-null, verifies **only nodes from that country** first so selecting
+   * Germany searches German servers immediately.
    */
   fun verifyTop15Servers(
     stopAtVerifiedCount: Int = TARGET_VERIFIED_COUNT,
+    countryCode: String? = null,
     onFirstVerified: ((VpnServer) -> Unit)? = null,
+    onNotFound: ((String) -> Unit)? = null,
   ) {
     if (verifyJob?.isActive == true) {
-      cancelVerifyTop15()
-      return
+      if (countryCode == null && onFirstVerified == null) {
+        cancelVerifyTop15()
+        return
+      } else {
+        cancelVerifyTop15()
+      }
     }
     if (speedTestJob?.isActive == true) {
       cancelSpeedTest()
     }
 
-    val candidates = _uiState.value.visibleServers
+    val normalizedCountry = countryCode?.trim()?.uppercase()?.takeIf { it.isNotBlank() && it != "UN" }
+    val allForeign = _uiState.value.visibleServers
       .filter { SingBoxConfigBuilder.isConfigSupported(it) }
       .filter { !it.isRuRelay && !it.countryCode.equals("RU", ignoreCase = true) }
-      .sortedWith(
-        compareBy<VpnServer> {
-          when {
-            it.isReality -> 0
-            it.protocol == VpnProtocol.HYSTERIA2 -> 1
-            it.protocol == VpnProtocol.TROJAN -> 2
-            else -> 3
-          }
-        }.thenBy { it.pingMs ?: Long.MAX_VALUE },
-      )
-      .take(SpeedTestManager.TOP_VERIFY_COUNT)
 
-    if (candidates.isEmpty()) {
-      _uiState.update {
-        it.copy(verifyStatusMessage = "Сначала обновите список, чтобы найти живые по TCP серверы")
+    val pool = if (normalizedCountry != null) {
+      allForeign.filter { it.countryCode.equals(normalizedCountry, ignoreCase = true) }
+    } else {
+      allForeign
+    }.take(SpeedTestManager.MAX_PARALLEL_CANDIDATES)
+
+    if (pool.isEmpty()) {
+      val msg = if (normalizedCountry != null) {
+        "В регионе ${GeoIpResolver.countryNameRu(normalizedCountry)} нет доступных узлов"
+      } else {
+        "Сначала обновите список, чтобы найти живые по TCP серверы"
       }
+      _uiState.update { it.copy(verifyStatusMessage = msg) }
+      onNotFound?.invoke(msg)
       return
     }
 
     val targetCount = stopAtVerifiedCount.coerceAtLeast(1)
+    val inPhrase = normalizedCountry?.let { GeoIpResolver.countryInPhraseRu(it) }
 
     verifyJob = viewModelScope.launch {
       speedTestManager.resetErrorLogBudget()
+      val initialStatus = if (inPhrase != null) {
+        "Подбор рабочего узла $inPhrase (0/${pool.size})…"
+      } else {
+        "Параллельный поиск рабочих узлов (0/${pool.size}, цель: $targetCount)…"
+      }
       _uiState.update {
         it.copy(
           isVerifyingTop15 = true,
           verifyChecked = 0,
-          verifyTotal = candidates.size,
-          verifyStatusMessage = "Проверка канала (цель: $targetCount рабочих): 0/${candidates.size}…",
+          verifyTotal = pool.size,
+          verifyStatusMessage = initialStatus,
         )
       }
 
       TunnelStateHolder.addLog(
-        "Последовательная проверка Топ-${candidates.size} (цель: $targetCount, generate_204 / api.ipify.org, 5 сек/узел)",
+        "Параллельная проверка ${pool.size} узлов пачками по ${SpeedTestManager.PARALLEL_BATCH_SIZE} " +
+          "(таймаут ${SpeedTestManager.BATCH_PROBE_TIMEOUT_MS} мс, цель: $targetCount" +
+          (normalizedCountry?.let { ", страна: $it" }.orEmpty()) + ")",
         LogLevel.INFO,
       )
 
-      var checkedCount = 0
+      var batchIndex = 0
       var verifiedCount = 0
-      var notifiedFirst = false
+      var checkedCount = 0
+
       try {
-        for ((index, candidate) in candidates.withIndex()) {
-          _uiState.update { state ->
-            state.copy(
-              verifyStatusMessage = "Проверка ${index + 1}/${candidates.size} (найдено $verifiedCount/$targetCount): ${candidate.countryFlag} ${GeoIpResolver.countryNameRu(candidate.countryCode)}",
-              allCheckedServers = state.allCheckedServers.map { s ->
-                if (s.id == candidate.id) s.copy(verifyState = ServerVerifyState.CHECKING) else s
-              },
+        val verifiedServers = healthChecker.findWorkingServersInBatches(
+          servers = pool,
+          batchSize = SpeedTestManager.PARALLEL_BATCH_SIZE,
+          maxCandidates = SpeedTestManager.MAX_PARALLEL_CANDIDATES,
+          targetWorkingCount = targetCount,
+          batchTimeoutMs = SpeedTestManager.BATCH_PROBE_TIMEOUT_MS,
+          countryCode = normalizedCountry,
+          batchProbe = { batch, remainingTarget, timeoutMs, onFound ->
+            batchIndex++
+            speedTestManager.probeBatchHttp204(
+              batch = batch,
+              targetWorkingCount = remainingTarget,
+              timeoutMs = timeoutMs,
+              logErrors = batchIndex == 1,
+              onServerVerified = onFound,
             )
-          }
-
-          val latency = speedTestManager.probeSequentialHttp204(
-            server = candidate,
-            timeoutMs = SpeedTestManager.PROBE_TIMEOUT_MS.toInt(),
-            logErrors = index == 0,
-          )
-          checkedCount++
-          val passed = latency != null
-          if (passed) verifiedCount++
-
-          var verifiedServerSnapshot: VpnServer? = null
-          _uiState.update { state ->
-            val updatedList = state.allCheckedServers.map { s ->
-              if (s.id == candidate.id) {
-                val updated = s.copy(
-                  verifyState = if (passed) ServerVerifyState.VERIFIED else ServerVerifyState.TIMEOUT,
-                  verifiedPingMs = latency,
+          },
+          onBatchStart = { checkedSoFar, batch, totalCandidates, foundSoFar ->
+            checkedCount = (checkedSoFar + batch.size).coerceAtMost(totalCandidates)
+            val batchIds = batch.map { it.id }.toSet()
+            val statusText = if (inPhrase != null) {
+              "Подбор рабочего узла $inPhrase ($checkedSoFar/$totalCandidates, найдено: $foundSoFar)…"
+            } else {
+              "Параллельная проверка пачкой (${checkedSoFar + 1}–$checkedCount из $totalCandidates, найдено: $foundSoFar/$targetCount)…"
+            }
+            viewModelScope.launch {
+              _uiState.update { state ->
+                state.copy(
+                  verifyStatusMessage = statusText,
+                  allCheckedServers = state.allCheckedServers.map { s ->
+                    if (s.id in batchIds && s.verifyState != ServerVerifyState.VERIFIED) {
+                      s.copy(verifyState = ServerVerifyState.CHECKING)
+                    } else {
+                      s
+                    }
+                  },
                 )
-                if (passed) verifiedServerSnapshot = updated
-                updated
-              } else {
-                s
               }
             }
-            val currentSel = state.selectedServer
-            val matchedSel = currentSel?.let { sel -> updatedList.firstOrNull { it.id == sel.id } ?: sel }
-            val promotedSel = if (passed && (state.isAutoFastestSelected || matchedSel == null || matchedSel.verifyState != ServerVerifyState.VERIFIED || matchedSel.isRuRelay)) {
-              verifiedServerSnapshot ?: matchedSel
-            } else {
-              matchedSel
+          },
+          onServerResult = { updatedServer, latencyMs ->
+            val passed = latencyMs != null
+            if (passed) verifiedCount++
+            viewModelScope.launch {
+              _uiState.update { state ->
+                val updatedList = state.allCheckedServers.map { s ->
+                  if (s.id == updatedServer.id) {
+                    if (s.verifyState == ServerVerifyState.VERIFIED && !passed) s else updatedServer
+                  } else {
+                    s
+                  }
+                }
+                val newChecked = (state.verifyChecked + 1).coerceAtMost(state.verifyTotal)
+                val statusText = if (passed) {
+                  if (inPhrase != null) {
+                    "Найден рабочий узел $inPhrase: ${updatedServer.verifiedPingMs} мс!"
+                  } else {
+                    "Найдено рабочих: $verifiedCount/$targetCount (проверено $newChecked/${state.verifyTotal})"
+                  }
+                } else {
+                  state.verifyStatusMessage
+                }
+                val currentSel = state.selectedServer
+                val matchedSel = currentSel?.let { sel -> updatedList.firstOrNull { it.id == sel.id } ?: sel }
+                val shouldPromote = passed && (
+                  (normalizedCountry != null && updatedServer.countryCode.equals(normalizedCountry, true)) ||
+                    state.isAutoFastestSelected ||
+                    matchedSel == null ||
+                    matchedSel.verifyState != ServerVerifyState.VERIFIED ||
+                    matchedSel.isRuRelay
+                  )
+                state.copy(
+                  allCheckedServers = updatedList,
+                  selectedServer = if (shouldPromote) updatedServer else matchedSel,
+                  verifyChecked = newChecked,
+                  verifyStatusMessage = statusText,
+                )
+              }
             }
-            state.copy(
-              allCheckedServers = updatedList,
-              selectedServer = promotedSel,
-              verifyChecked = checkedCount,
-              verifyStatusMessage = "Проверено $checkedCount/${candidates.size}, рабочих: $verifiedCount/$targetCount",
-            )
-          }
-
-          TunnelStateHolder.addLog(
-            "Канал [${checkedCount}/${candidates.size}] ${GeoIpResolver.countryNameRu(candidate.countryCode)} (${candidate.name}): " +
-              if (passed) "✓ Проверен ($latency мс)" else "Таймаут (оставлен в списке)",
-            if (passed) LogLevel.INFO else LogLevel.WARN,
-          )
-
-          if (passed && !notifiedFirst && verifiedServerSnapshot != null) {
-            notifiedFirst = true
-            val srv = verifiedServerSnapshot
-            viewModelScope.launch { prefsRepository.saveSelectedServer(srv) }
-            onFirstVerified?.invoke(srv)
-          }
-
-          if (verifiedCount >= targetCount) {
-            _uiState.update { state ->
-              state.copy(
-                isVerifyingTop15 = false,
-                verifyStatusMessage = "Готово! Найдено $verifiedCount рабочих серверов (подняты наверх списка).",
+            if (passed) {
+              TunnelStateHolder.addLog(
+                "✓ Рабочий узел ${GeoIpResolver.countryNameRu(updatedServer.countryCode)} (${updatedServer.name}): $latencyMs мс",
+                LogLevel.INFO,
               )
             }
-            TunnelStateHolder.addLog(
-              "Остановка проверки: достигнута цель — $verifiedCount рабочих серверов из $checkedCount проверенных",
-              LogLevel.INFO,
-            )
-            return@launch
-          }
+          },
+          onFirstWorking = { firstServer ->
+            viewModelScope.launch {
+              prefsRepository.saveSelectedServer(firstServer)
+              onFirstVerified?.invoke(firstServer)
+            }
+          },
+        )
+
+        val finalFound = verifiedServers.size
+        val summary = when {
+          finalFound > 0 && inPhrase != null ->
+            "Готово! Найдено $finalFound рабочих узлов $inPhrase (лучший: ${verifiedServers.first().verifiedPingMs} мс)."
+          finalFound > 0 ->
+            "Готово! Найдено $finalFound рабочих серверов (подняты наверх списка)."
+          inPhrase != null ->
+            "Не найдено рабочих узлов $inPhrase. Выберите другую страну или обновите списки."
+          else ->
+            "Не найдено рабочих серверов среди $checkedCount проверенных узлов. Обновите списки."
         }
 
         _uiState.update { state ->
           state.copy(
             isVerifyingTop15 = false,
-            verifyStatusMessage = if (verifiedCount > 0) {
-              "Готово: подтверждено $verifiedCount из $checkedCount (подняты наверх списка)"
-            } else {
-              "Проверено $checkedCount узлов — канал не подтверждён (все серверы оставлены в списке)"
-            },
+            verifyChecked = state.verifyTotal,
+            verifyStatusMessage = summary,
           )
+        }
+        TunnelStateHolder.addLog(summary, if (finalFound > 0) LogLevel.INFO else LogLevel.WARN)
+        if (finalFound == 0) {
+          onNotFound?.invoke(summary)
         }
       } catch (_: CancellationException) {
         _uiState.update { state ->
@@ -363,7 +411,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
                 s
               }
             },
-            verifyStatusMessage = "Проверка остановлена (рабочих: $verifiedCount)",
+            verifyStatusMessage = "Поиск остановлен (найдено рабочих: $verifiedCount)",
           )
         }
       }
@@ -534,7 +582,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   }
 
   companion object {
-    const val TARGET_VERIFIED_COUNT = 5
+    const val TARGET_VERIFIED_COUNT = SpeedTestManager.TARGET_WORKING_SERVERS
   }
 
   fun addCustomSubscriptionUrl(rawUrl: String): String? {

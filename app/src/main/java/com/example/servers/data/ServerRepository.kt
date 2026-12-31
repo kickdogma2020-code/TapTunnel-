@@ -33,14 +33,6 @@ class ServerRepository(
 
     val defaultFeeds: List<SubscriptionFeed> = listOf(
       SubscriptionFeed(
-        id = "barry_far_all",
-        label = "Barry-Far All",
-        urls = listOf(
-          "https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/All_Configs_Sub.txt",
-          "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt",
-        ),
-      ),
-      SubscriptionFeed(
         id = "barry_far_vless",
         label = "Barry-Far VLESS",
         urls = listOf(
@@ -57,19 +49,27 @@ class ServerRepository(
         ),
       ),
       SubscriptionFeed(
-        id = "leon406_vless",
-        label = "Leon406 VLESS",
-        urls = listOf(
-          "https://cdn.jsdelivr.net/gh/Leon406/SubCrawler@main/sub/share/vless",
-          "https://raw.githubusercontent.com/Leon406/SubCrawler/main/sub/share/vless",
-        ),
-      ),
-      SubscriptionFeed(
         id = "peasoft_nomorewalls",
         label = "NoMoreWalls",
         urls = listOf(
           "https://cdn.jsdelivr.net/gh/peasoft/NoMoreWalls@master/list.txt",
           "https://raw.githubusercontent.com/peasoft/NoMoreWalls/master/list.txt",
+        ),
+      ),
+      SubscriptionFeed(
+        id = "mahdibland_vless",
+        label = "V2RayAggregator VLESS",
+        urls = listOf(
+          "https://cdn.jsdelivr.net/gh/mahdibland/V2RayAggregator@master/sub/splitted/vless.txt",
+          "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/sub/splitted/vless.txt",
+        ),
+      ),
+      SubscriptionFeed(
+        id = "aliilapro_server",
+        label = "ALIILAPRO",
+        urls = listOf(
+          "https://cdn.jsdelivr.net/gh/ALIILAPRO/v2rayNG-Config@main/server.txt",
+          "https://raw.githubusercontent.com/ALIILAPRO/v2rayNG-Config/main/server.txt",
         ),
       ),
     )

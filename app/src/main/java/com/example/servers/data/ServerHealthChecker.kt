@@ -4,6 +4,7 @@ import com.example.servers.model.HealthCheckProgress
 import com.example.servers.model.ServerVerifyState
 import com.example.servers.model.VpnProtocol
 import com.example.servers.model.VpnServer
+import com.example.servers.vpn.SingBoxConfigBuilder
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicInteger
@@ -11,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -37,6 +39,10 @@ class ServerHealthChecker(
     const val DEFAULT_TCP_CONCURRENCY = 40
     const val DEFAULT_TCP_TIMEOUT_MS = 1200
     const val MAX_TCP_CANDIDATES = 500
+    const val DEFAULT_PARALLEL_BATCH_SIZE = 10
+    const val DEFAULT_BATCH_TIMEOUT_MS = 3_500L
+    const val MAX_PARALLEL_CANDIDATES = 100
+    const val DEFAULT_TARGET_WORKING = 3
 
     fun defaultTcpPing(host: String, port: Int, timeoutMs: Int): Long? {
       if (host.isBlank() || port !in 1..65535) return null
@@ -82,6 +88,114 @@ class ServerHealthChecker(
     )
 
     finalSorted
+  }
+
+  /**
+   * Fast parallel Stage 2 real-channel search:
+   * - Scans up to [maxCandidates] (default `100`) TCP-alive servers in parallel batches of
+   *   [batchSize] (default `10`) with a hard timeout of [batchTimeoutMs] (default `3500 ms`).
+   * - When [countryCode] is provided, checks **only nodes belonging to that country**.
+   * - Immediately stops as soon as [targetWorkingCount] (default `3`) working servers respond
+   *   with HTTP `204`. Never marks untested servers as timed out.
+   */
+  suspend fun findWorkingServersInBatches(
+    servers: List<VpnServer>,
+    batchSize: Int = DEFAULT_PARALLEL_BATCH_SIZE,
+    maxCandidates: Int = MAX_PARALLEL_CANDIDATES,
+    targetWorkingCount: Int = DEFAULT_TARGET_WORKING,
+    batchTimeoutMs: Long = DEFAULT_BATCH_TIMEOUT_MS,
+    countryCode: String? = null,
+    batchProbe: suspend (
+      batch: List<VpnServer>,
+      remainingTarget: Int,
+      timeoutMs: Long,
+      onFound: suspend (VpnServer, Long) -> Unit,
+    ) -> Map<String, Long>,
+    onBatchStart: (checkedSoFar: Int, batch: List<VpnServer>, totalCandidates: Int, foundCount: Int) -> Unit = { _, _, _, _ -> },
+    onServerResult: (server: VpnServer, latencyMs: Long?) -> Unit = { _, _ -> },
+    onFirstWorking: ((VpnServer) -> Unit)? = null,
+  ): List<VpnServer> = coroutineScope {
+    val normalizedCountry = countryCode?.trim()?.uppercase()?.takeIf { it.isNotBlank() && it != "UN" }
+    val candidates = servers
+      .asSequence()
+      .filter { !it.isRuRelay && !it.countryCode.equals("RU", ignoreCase = true) }
+      .filter { SingBoxConfigBuilder.isConfigSupported(it) }
+      .filter { normalizedCountry == null || it.countryCode.equals(normalizedCountry, ignoreCase = true) }
+      .sortedWith(
+        compareBy<VpnServer> { it.verifyState == ServerVerifyState.TIMEOUT }
+          .thenBy { protocolPriority(it) }
+          .thenBy { it.pingMs ?: Long.MAX_VALUE },
+      )
+      .take(maxCandidates.coerceAtLeast(1))
+      .toList()
+
+    if (candidates.isEmpty()) return@coroutineScope emptyList()
+
+    val safeBatchSize = batchSize.coerceIn(1, 20)
+    val safeTarget = targetWorkingCount.coerceAtLeast(1)
+    val stateMutex = Mutex()
+    val verified = mutableListOf<VpnServer>()
+    val verifiedIds = mutableSetOf<String>()
+    var checkedSoFar = 0
+    var notifiedFirst = false
+
+    suspend fun recordVerified(server: VpnServer, latencyMs: Long) {
+      var verifiedServer: VpnServer? = null
+      var shouldNotifyFirst = false
+      stateMutex.withLock {
+        if (verifiedIds.add(server.id)) {
+          val copy = server.copy(
+            verifyState = ServerVerifyState.VERIFIED,
+            verifiedPingMs = latencyMs,
+            isAvailable = true,
+          )
+          verified += copy
+          verifiedServer = copy
+          if (!notifiedFirst) {
+            notifiedFirst = true
+            shouldNotifyFirst = true
+          }
+        }
+      }
+      val recorded = verifiedServer ?: return
+      onServerResult(recorded, latencyMs)
+      if (shouldNotifyFirst) {
+        onFirstWorking?.invoke(recorded)
+      }
+    }
+
+    for (batch in candidates.chunked(safeBatchSize)) {
+      coroutineContext.ensureActive()
+      val currentFound = stateMutex.withLock { verified.size }
+      if (currentFound >= safeTarget) break
+
+      val remainingTarget = safeTarget - currentFound
+      onBatchStart(checkedSoFar, batch, candidates.size, currentFound)
+
+      val batchResults = batchProbe(batch, remainingTarget, batchTimeoutMs) { server, latencyMs ->
+        recordVerified(server, latencyMs)
+      }
+
+      checkedSoFar += batch.size
+      for (server in batch) {
+        val latency = batchResults[server.id]
+        if (latency != null) {
+          recordVerified(server, latency)
+        } else {
+          val alreadyVerified = stateMutex.withLock { server.id in verifiedIds }
+          if (!alreadyVerified) {
+            onServerResult(server.copy(verifyState = ServerVerifyState.TIMEOUT), null)
+          }
+        }
+      }
+
+      val totalFound = stateMutex.withLock { verified.size }
+      if (totalFound >= safeTarget) break
+    }
+
+    stateMutex.withLock {
+      verified.sortedBy { it.verifiedPingMs ?: Long.MAX_VALUE }
+    }
   }
 
   private suspend fun runFastTcpPrefilter(

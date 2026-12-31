@@ -1,6 +1,7 @@
 package com.example
 
 import com.example.servers.data.ConfigParser
+import com.example.servers.data.GeoIpResolver
 import com.example.servers.data.ServerHealthChecker
 import com.example.servers.data.ServerRepository
 import com.example.servers.data.SpeedTestManager
@@ -530,11 +531,78 @@ class ServerModuleTest {
     assertEquals(500, ServerRepository.MAX_CHECK_CANDIDATES)
     assertEquals(500, ServerHealthChecker.MAX_TCP_CANDIDATES)
     val allUrls = ServerRepository.defaultFeeds.flatMap { it.urls }
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/All_Configs_Sub.txt"))
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/vless.txt"))
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/trojan.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/Leon406/SubCrawler@main/sub/share/vless"))
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/peasoft/NoMoreWalls@master/list.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/mahdibland/V2RayAggregator@master/sub/splitted/vless.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/ALIILAPRO/v2rayNG-Config@main/server.txt"))
     assertTrue(allUrls.none { it.contains("yebekhe/TVC") || it.contains("Epodonios/v2ray-configs") })
+  }
+
+  @Test
+  fun healthChecker_findWorkingServersInBatches_stopsAt3AndRespectsCountryFilter() = runTest {
+    val lines = (1..25).map { idx ->
+      val flag = if (idx <= 15) "%F0%9F%87%A9%F0%9F%87%AA" else "%F0%9F%87%B3%F0%9F%87%B1"
+      "trojan://p$idx@node$idx.example.net:443?security=tls&sni=node$idx.example.net#$flag%20Node$idx"
+    }
+    val servers = ConfigParser.parseSubscription(lines.joinToString("\n")).mapIndexed { idx, s ->
+      s.copy(isAvailable = true, pingMs = (idx + 1) * 10L)
+    }
+
+    val checker = ServerHealthChecker()
+    val batchSizesSeen = mutableListOf<Int>()
+    val checkedHosts = mutableListOf<String>()
+
+    val foundGlobal = checker.findWorkingServersInBatches(
+      servers = servers,
+      batchSize = 10,
+      maxCandidates = 100,
+      targetWorkingCount = 3,
+      batchTimeoutMs = 3_500L,
+      batchProbe = { batch, remaining, timeoutMs, onFound ->
+        assertEquals(3_500L, timeoutMs)
+        assertTrue(remaining in 1..3)
+        batchSizesSeen += batch.size
+        checkedHosts += batch.map { it.host }
+        val hits = mutableMapOf<String, Long>()
+        for (srv in batch) {
+          if (srv.host in setOf("node2.example.net", "node5.example.net", "node9.example.net", "node12.example.net")) {
+            hits[srv.id] = 40L
+            onFound(srv, 40L)
+            if (hits.size >= remaining) break
+          }
+        }
+        hits
+      },
+    )
+
+    assertEquals(listOf(10), batchSizesSeen)
+    assertEquals(3, foundGlobal.size)
+    assertTrue(foundGlobal.all { it.verifyState == ServerVerifyState.VERIFIED })
+    assertTrue(checkedHosts.none { it == "node12.example.net" })
+
+    // Country-specific search must probe ONLY German nodes
+    val deHostsSeen = mutableListOf<String>()
+    val foundDe = checker.findWorkingServersInBatches(
+      servers = servers,
+      countryCode = "DE",
+      batchProbe = { batch, _, _, onFound ->
+        deHostsSeen += batch.map { it.host }
+        val first = batch.first()
+        onFound(first, 55L)
+        mapOf(first.id to 55L)
+      },
+    )
+    assertTrue(deHostsSeen.isNotEmpty())
+    assertTrue(deHostsSeen.all { h -> servers.first { it.host == h }.countryCode == "DE" })
+    assertTrue(foundDe.all { it.countryCode == "DE" })
+
+    assertEquals("в Германии", GeoIpResolver.countryInPhraseRu("DE"))
+    assertEquals("в Нидерландах", GeoIpResolver.countryInPhraseRu("NL"))
+    assertEquals("во Франции", GeoIpResolver.countryInPhraseRu("FR"))
+    assertEquals(10, SpeedTestManager.PARALLEL_BATCH_SIZE)
+    assertEquals(3_500L, SpeedTestManager.BATCH_PROBE_TIMEOUT_MS)
+    assertEquals(100, SpeedTestManager.MAX_PARALLEL_CANDIDATES)
+    assertEquals(3, SpeedTestManager.TARGET_WORKING_SERVERS)
   }
 }

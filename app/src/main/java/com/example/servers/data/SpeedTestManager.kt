@@ -34,16 +34,21 @@ import java.net.Proxy
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
@@ -75,12 +80,18 @@ class SpeedTestManager(private val context: Context) {
     const val API_IPIFY_URL = "https://api.ipify.org"
     const val HARD_TIMEOUT_MS = 4_000L
     const val PROBE_TIMEOUT_MS = 5_000L
+    const val BATCH_PROBE_TIMEOUT_MS = 3_500L
+    const val PARALLEL_BATCH_SIZE = 10
+    const val MAX_PARALLEL_CANDIDATES = 100
+    const val TARGET_WORKING_SERVERS = 3
     const val SEQUENTIAL_COOLDOWN_MS = 300L
+    const val BATCH_COOLDOWN_MS = 120L
     const val TOP_SERVERS_COUNT = 10
     const val TOP_VERIFY_COUNT = 15
     private const val MAX_LOGGED_PROBE_ERRORS = 8
 
-    // Serialize headless CommandServer lifetimes so libbox instances never clash
+    // Serialize headless CommandServer lifetimes so libbox command sockets never clash,
+    // while probing up to 10 distinct local SOCKS5 ports simultaneously inside each batch.
     private val commandServerMutex = Mutex()
 
     fun calculateMbps(downloadedBytes: Long, elapsedMillis: Long): Double {
@@ -139,6 +150,199 @@ class SpeedTestManager(private val context: Context) {
     timeoutMs: Int = PROBE_TIMEOUT_MS.toInt(),
     logErrors: Boolean = false,
   ): Long? = probeHttp204Single(server = server, timeoutMs = timeoutMs, logErrors = logErrors)
+
+  /**
+   * Checks a batch of up to 10 servers **simultaneously** inside a single headless `libbox`
+   * service where every node gets its own dedicated local SOCKS5 port (`freePort`) and disabled
+   * `cache_file`. Runs all HTTP `204` probes in parallel via `coroutineScope` + `async` with a
+   * strict [timeoutMs] (default `3500 ms`) budget. Cancels remaining probes in the batch
+   * immediately (`cancelChildren()`) once [targetWorkingCount] working nodes respond with `204`.
+   */
+  suspend fun probeBatchHttp204(
+    batch: List<VpnServer>,
+    targetWorkingCount: Int = TARGET_WORKING_SERVERS,
+    timeoutMs: Long = BATCH_PROBE_TIMEOUT_MS,
+    logErrors: Boolean = false,
+    onServerVerified: (suspend (VpnServer, Long) -> Unit)? = null,
+  ): Map<String, Long> = withContext(Dispatchers.IO) {
+    if (batch.isEmpty() || targetWorkingCount <= 0) return@withContext emptyMap()
+
+    LibboxRuntime.ensureInitialized(context)
+
+    val validTargets = mutableListOf<Pair<VpnServer, Int>>()
+    val reservedPorts = mutableSetOf<Int>()
+    for (server in batch) {
+      if (!SingBoxConfigBuilder.isConfigSupported(server)) continue
+      val freePort = allocateUniqueFreePort(reservedPorts) ?: continue
+      val singleJson = SingBoxConfigBuilder.buildSpeedTestConfigJson(server, localProxyPort = freePort) ?: continue
+      val valid = runCatching { Libbox.checkConfig(singleJson) }.isSuccess
+      if (valid) {
+        reservedPorts += freePort
+        validTargets += server to freePort
+      } else if (logErrors) {
+        logProbeError(server, "libbox.checkConfig", "Конфиг отклонён и исключён из пачки", forceLog = false)
+      }
+    }
+
+    if (validTargets.isEmpty()) return@withContext emptyMap()
+
+    val batchConfigJson = SingBoxConfigBuilder.buildBatchProbeConfigJson(validTargets)
+      ?: return@withContext emptyMap()
+
+    commandServerMutex.withLock {
+      var commandServer: CommandServer? = null
+      val adapter = HeadlessSpeedTestPlatformAdapter(context.applicationContext)
+      val results = ConcurrentHashMap<String, Long>()
+      val foundCounter = AtomicInteger(0)
+
+      try {
+        try {
+          Libbox.checkConfig(batchConfigJson)
+        } catch (e: Exception) {
+          logProbeError(
+            server = validTargets.first().first,
+            stage = "libbox.batchConfig",
+            message = "${e.javaClass.simpleName}: ${e.message}",
+            forceLog = logErrors,
+            jsonSnippet = batchConfigJson,
+          )
+          return@withLock emptyMap()
+        }
+
+        val serverInstance = Libbox.newCommandServer(adapter, adapter)
+        commandServer = serverInstance
+        serverInstance.start()
+        try {
+          serverInstance.startOrReloadService(batchConfigJson, OverrideOptions())
+        } catch (e: Exception) {
+          logProbeError(
+            server = validTargets.first().first,
+            stage = "libbox.batchStart",
+            message = "${e.javaClass.simpleName}: ${e.message}",
+            forceLog = logErrors,
+          )
+          return@withLock emptyMap()
+        }
+
+        val firstPort = validTargets.first().second
+        if (!waitForLocalPort(firstPort, maxWaitMs = 900L)) {
+          val detail = adapter.lastErrorMessage ?: "порт пачки 127.0.0.1:$firstPort не открылся"
+          logProbeError(validTargets.first().first, "libbox.batchListen", detail, forceLog = logErrors)
+          return@withLock emptyMap()
+        }
+
+        val safeTimeout = timeoutMs.coerceIn(1_500L, 6_000L)
+        val probeClient = OkHttpClient.Builder()
+          .connectTimeout(safeTimeout, TimeUnit.MILLISECONDS)
+          .readTimeout(safeTimeout, TimeUnit.MILLISECONDS)
+          .callTimeout(safeTimeout, TimeUnit.MILLISECONDS)
+          .retryOnConnectionFailure(false)
+          .followRedirects(false)
+          .build()
+
+        withTimeoutOrNull(safeTimeout) {
+          coroutineScope {
+            val batchScopeContext = coroutineContext
+            val jobs = validTargets.map { (server, port) ->
+              async(Dispatchers.IO) {
+                if (foundCounter.get() >= targetWorkingCount) return@async
+                val latency = executeSingleBatchGenerate204(
+                  baseClient = probeClient,
+                  localProxyPort = port,
+                  timeoutMs = safeTimeout,
+                )
+                if (latency != null) {
+                  val currentCount = foundCounter.incrementAndGet()
+                  results[server.id] = latency
+                  onServerVerified?.invoke(server, latency)
+                  if (currentCount >= targetWorkingCount) {
+                    batchScopeContext.cancelChildren()
+                  }
+                }
+              }
+            }
+            jobs.forEach { job ->
+              try {
+                job.await()
+              } catch (_: CancellationException) {
+                // Expected when targetWorkingCount is reached and siblings are cancelled immediately
+              }
+            }
+          }
+        }
+
+        // Propagate cancellation only if our caller itself was cancelled
+        coroutineContext.ensureActive()
+        if (results.isEmpty() && logErrors) {
+          val coreDetail = adapter.lastErrorMessage?.let { " | libbox: $it" }.orEmpty()
+          logProbeError(
+            server = validTargets.first().first,
+            stage = "Пачка 204",
+            message = "0/${validTargets.size} ответили 204 за ${safeTimeout} мс$coreDetail",
+            forceLog = true,
+          )
+        }
+        results.toMap()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        logProbeError(
+          server = validTargets.first().first,
+          stage = "libbox.batchProbe",
+          message = "${e.javaClass.simpleName}: ${e.message}",
+          forceLog = logErrors,
+        )
+        results.toMap()
+      } finally {
+        commandServer?.let { srv ->
+          runCatching { srv.closeService() }
+          runCatching { srv.close() }
+        }
+        delay(BATCH_COOLDOWN_MS)
+      }
+    }
+  }
+
+  private fun executeSingleBatchGenerate204(
+    baseClient: OkHttpClient,
+    localProxyPort: Int,
+    timeoutMs: Long,
+  ): Long? {
+    val client = baseClient.newBuilder()
+      .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", localProxyPort)))
+      .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+      .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+      .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+      .build()
+
+    val request = Request.Builder()
+      .url(GENERATE_204_URL)
+      .header("User-Agent", "TapTunnel-BatchProbe/1.0")
+      .header("Cache-Control", "no-cache")
+      .head()
+      .build()
+
+    val startNanos = System.nanoTime()
+    return try {
+      client.newCall(request).execute().use { response ->
+        if (response.code == 204) {
+          ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
+        } else {
+          null
+        }
+      }
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  private fun allocateUniqueFreePort(used: Set<Int>): Int? {
+    repeat(6) {
+      val port = runCatching { findFreeLocalPort() }.getOrNull() ?: return@repeat
+      if (port in 1..65535 && port !in used) return port
+    }
+    return null
+  }
 
   /**
    * Probes ONE server using a minimal headless `sing-box` config (1 `mixed` inbound on a random

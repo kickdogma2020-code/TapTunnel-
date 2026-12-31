@@ -57,6 +57,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.model.VpnConnectionState
+import com.example.servers.data.GeoIpResolver
 import com.example.servers.model.ServerVerifyState
 import com.example.servers.model.VpnServer
 import com.example.servers.ui.ServerListScreen
@@ -157,46 +158,6 @@ fun TapTunnelApp(
     }
   }
 
-  val executeConnectOrDisconnect = {
-    val state = tunnelState.connectionState
-    val verifiedForeign = serverListState.bestForeignServer?.takeIf {
-      it.verifyState == ServerVerifyState.VERIFIED
-    }
-    val selectedForeign = serverListState.selectedServer?.takeIf {
-      !it.isRuRelay && !it.countryCode.equals("RU", ignoreCase = true)
-    }
-    val activeServer = when {
-      selectedForeign?.verifyState == ServerVerifyState.VERIFIED -> selectedForeign
-      verifiedForeign != null -> verifiedForeign
-      else -> selectedForeign ?: serverListState.bestForeignServer ?: serverListState.selectedServer
-    }
-    if (state == VpnConnectionState.CONNECTED || state == VpnConnectionState.CONNECTING) {
-      pendingSingBoxServer = null
-      serverListViewModel.cancelVerifyTop15()
-      viewModel.stopVpnService()
-    } else if (activeServer != null && activeServer.verifyState == ServerVerifyState.VERIFIED) {
-      launchSingBoxConnect(activeServer)
-    } else if (serverListState.visibleServers.isNotEmpty() && !serverListState.isVerifyingTop15) {
-      scope.launch {
-        snackbarHostState.showSnackbar("Ищем рабочий сервер (5 сек/узел)…")
-      }
-      serverListViewModel.verifyTop15Servers(
-        stopAtVerifiedCount = 1,
-        onFirstVerified = { workingServer ->
-          launchSingBoxConnect(workingServer)
-        },
-      )
-    } else if (activeServer != null) {
-      launchSingBoxConnect(activeServer)
-    } else {
-      pendingSingBoxServer = null
-      val consentIntent = viewModel.onSingleTapPowerButton()
-      if (consentIntent != null) {
-        vpnConsentLauncher.launch(consentIntent)
-      }
-    }
-  }
-
   val notificationPermissionLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.RequestPermission(),
   ) { _ ->
@@ -204,31 +165,108 @@ fun TapTunnelApp(
     if (targetServer != null) {
       pendingSingBoxServer = null
       launchSingBoxConnect(targetServer)
-    } else {
-      executeConnectOrDisconnect()
     }
   }
 
-  val requestConnectWithNotifications: (VpnServer?) -> Unit = { serverOverride ->
+  val requestConnectWithNotifications: (VpnServer) -> Unit = { server ->
     val needsNotificationPerm = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
       ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
       PackageManager.PERMISSION_GRANTED
-    val isStarting = serverOverride != null ||
-      tunnelState.connectionState == VpnConnectionState.DISCONNECTED ||
-      tunnelState.connectionState == VpnConnectionState.ERROR
 
-    if (needsNotificationPerm && isStarting) {
-      pendingSingBoxServer = serverOverride ?: serverListState.selectedServer
+    if (needsNotificationPerm) {
+      pendingSingBoxServer = server
       notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-    } else if (serverOverride != null) {
-      launchSingBoxConnect(serverOverride)
     } else {
-      executeConnectOrDisconnect()
+      launchSingBoxConnect(server)
     }
   }
 
-  val handleSingleTapToggle = {
-    requestConnectWithNotifications(null)
+  val connectOrFindVerifiedForRegion: (countryCode: String?, explicitServer: VpnServer?, forceReconnect: Boolean) -> Unit =
+    { countryCode, explicitServer, forceReconnect ->
+      val isVpnRunning = tunnelState.connectionState == VpnConnectionState.CONNECTED ||
+        tunnelState.connectionState == VpnConnectionState.CONNECTING
+      val normalizedCountry = countryCode?.trim()?.uppercase()?.takeIf { it.isNotBlank() && it != "UN" }
+
+      val verifiedCandidate: VpnServer? = when {
+        explicitServer != null && explicitServer.verifyState == ServerVerifyState.VERIFIED -> explicitServer
+        normalizedCountry != null -> serverListState.visibleServers.firstOrNull {
+          it.countryCode.equals(normalizedCountry, ignoreCase = true) &&
+            it.verifyState == ServerVerifyState.VERIFIED &&
+            SingBoxConfigBuilder.supportsSingBox(it.protocol)
+        }
+        else -> serverListState.bestForeignServer?.takeIf {
+          it.verifyState == ServerVerifyState.VERIFIED &&
+            SingBoxConfigBuilder.supportsSingBox(it.protocol)
+        }
+      }
+
+      if (verifiedCandidate != null) {
+        serverListViewModel.selectServer(verifiedCandidate)
+        if (isVpnRunning && forceReconnect) {
+          viewModel.stopVpnService()
+        }
+        requestConnectWithNotifications(verifiedCandidate)
+      } else if (serverListState.visibleServers.isEmpty()) {
+        scope.launch {
+          snackbarHostState.showSnackbar("Сначала обновите список серверов")
+        }
+      } else {
+        // Never open tun0 to a TIMEOUT or unverified node — find a working node in parallel first
+        if (isVpnRunning) {
+          viewModel.stopVpnService()
+        }
+        val searchHint = if (normalizedCountry != null) {
+          "Подбор рабочего узла ${GeoIpResolver.countryInPhraseRu(normalizedCountry)}…"
+        } else {
+          "Быстрый подбор рабочего сервера…"
+        }
+        scope.launch {
+          snackbarHostState.showSnackbar(searchHint)
+        }
+        serverListViewModel.verifyTop15Servers(
+          stopAtVerifiedCount = 3,
+          countryCode = normalizedCountry,
+          onFirstVerified = { workingServer ->
+            requestConnectWithNotifications(workingServer)
+          },
+          onNotFound = { errorMsg ->
+            scope.launch {
+              snackbarHostState.showSnackbar(errorMsg)
+            }
+          },
+        )
+      }
+    }
+
+  val executeConnectOrDisconnect: () -> Unit = {
+    val state = tunnelState.connectionState
+    if (state == VpnConnectionState.CONNECTED || state == VpnConnectionState.CONNECTING) {
+      pendingSingBoxServer = null
+      serverListViewModel.cancelVerifyTop15()
+      viewModel.stopVpnService()
+    } else if (serverListState.isVerifyingTop15) {
+      serverListViewModel.cancelVerifyTop15()
+    } else if (serverListState.visibleServers.isEmpty()) {
+      scope.launch {
+        snackbarHostState.showSnackbar("Сначала откройте «Регионы» и обновите список серверов")
+      }
+    } else if (serverListState.isAutoFastestSelected) {
+      connectOrFindVerifiedForRegion(null, null, false)
+    } else {
+      val selected = serverListState.selectedServer?.takeIf {
+        !it.isRuRelay && !it.countryCode.equals("RU", ignoreCase = true)
+      }
+      val targetCountry = selected?.countryCode
+      connectOrFindVerifiedForRegion(
+        targetCountry,
+        selected?.takeIf { it.verifyState == ServerVerifyState.VERIFIED },
+        false,
+      )
+    }
+  }
+
+  val handleSingleTapToggle: () -> Unit = {
+    executeConnectOrDisconnect()
   }
 
   val tabs = remember {
@@ -364,46 +402,40 @@ fun TapTunnelApp(
               onSelectServer = serverListViewModel::selectServer,
               onSelectRegionGroup = { group ->
                 serverListViewModel.selectRegionGroup(group)
+                navigateToTab(HomeRoute)
+                connectOrFindVerifiedForRegion(
+                  group.countryCode,
+                  group.servers.firstOrNull { it.verifyState == ServerVerifyState.VERIFIED },
+                  true,
+                )
               },
               onSelectAutoFastest = {
-                val best = serverListViewModel.selectAutoFastestRegion()
-                if (best != null) {
-                  navigateToTab(HomeRoute)
-                  requestConnectWithNotifications(best)
-                } else {
-                  scope.launch {
-                    snackbarHostState.showSnackbar("Сначала обновите список серверов")
-                  }
-                }
+                serverListViewModel.selectAutoFastestRegion()
+                navigateToTab(HomeRoute)
+                connectOrFindVerifiedForRegion(null, null, true)
               },
               onApplyRegion = {
-                val target = if (serverListState.isAutoFastestSelected) {
-                  serverListState.bestForeignServer
+                navigateToTab(HomeRoute)
+                if (serverListState.isAutoFastestSelected) {
+                  connectOrFindVerifiedForRegion(null, null, true)
                 } else {
-                  serverListState.selectedServer ?: serverListState.bestForeignServer
-                }
-                if (target != null) {
-                  navigateToTab(HomeRoute)
-                  if (SingBoxConfigBuilder.supportsSingBox(target.protocol)) {
-                    requestConnectWithNotifications(target)
-                  } else {
-                    scope.launch {
-                      snackbarHostState.showSnackbar(
-                        "OpenVPN: скопируйте .ovpn конфиг в списке узлов.",
-                      )
-                    }
-                  }
-                } else {
-                  scope.launch {
-                    snackbarHostState.showSnackbar("Сначала обновите список серверов")
-                  }
+                  val sel = serverListState.selectedServer
+                  connectOrFindVerifiedForRegion(
+                    sel?.countryCode,
+                    sel?.takeIf { it.verifyState == ServerVerifyState.VERIFIED },
+                    true,
+                  )
                 }
               },
               onConnectServer = { server ->
                 serverListViewModel.selectServer(server)
                 navigateToTab(HomeRoute)
                 if (SingBoxConfigBuilder.supportsSingBox(server.protocol)) {
-                  requestConnectWithNotifications(server)
+                  connectOrFindVerifiedForRegion(
+                    server.countryCode,
+                    server.takeIf { it.verifyState == ServerVerifyState.VERIFIED },
+                    true,
+                  )
                 } else {
                   scope.launch {
                     snackbarHostState.showSnackbar(

@@ -107,7 +107,6 @@ fun ServerListScreen(
   val visibleServers = uiState.visibleServers
   val isBusy = uiState.isFetching || uiState.healthProgress.isRunning
   val isAnyTaskRunning = isBusy || uiState.isVerifyingTop15 || uiState.isSpeedTesting
-  val canApply = visibleServers.isNotEmpty() || uiState.selectedServer != null
 
   if (showSourcesDialog) {
     SubscriptionSourcesDialog(
@@ -152,7 +151,7 @@ fun ServerListScreen(
     ) {
       Spacer(modifier = Modifier.height(12.dp))
 
-      // Top bar: «Выбор региона», sources icon, and «Применить»
+      // Top bar: «Выбор региона» and sources icon (one-tap connect on row click)
       Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -174,19 +173,6 @@ fun ServerListScreen(
             imageVector = Icons.Rounded.SettingsInputComponent,
             contentDescription = "Источники подписок",
             tint = MaterialTheme.colorScheme.primary,
-          )
-        }
-        Button(
-          onClick = onApplyRegion,
-          enabled = canApply,
-          shape = RoundedCornerShape(12.dp),
-          contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-          modifier = Modifier.testTag("apply_region_button"),
-        ) {
-          Text(
-            text = "Применить",
-            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-            maxLines = 1,
           )
         }
       }
@@ -308,7 +294,7 @@ fun ServerListScreen(
               }
               Spacer(modifier = Modifier.width(6.dp))
               Text(
-                text = if (uiState.isVerifyingTop15) "Стоп" else "Найти рабочие (Топ-15)",
+                text = if (uiState.isVerifyingTop15) "Стоп" else "Найти рабочие",
                 color = when {
                   uiState.isVerifyingTop15 -> CoralAlert
                   !isVpnActive && !isBusy && visibleServers.isNotEmpty() -> EmeraldSignal
@@ -465,7 +451,7 @@ fun ServerListScreen(
                   expandedCountries + group.countryCode
                 }
               },
-              onSelectSubServer = onSelectServer,
+              onSelectSubServer = onConnectServer,
               onPreviewConfig = { previewServer = it },
             )
           }
