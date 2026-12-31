@@ -284,7 +284,7 @@ fun ConfigScreen(
             color = MaterialTheme.colorScheme.onSurface,
           )
           Text(
-            text = "Встроенные источники (Barry-Far, Epodonios, Yebekhe TVC) работают с автоматическим зеркалом jsDelivr. Ниже можно добавить свои URL подписок VLESS/VMess/Trojan/SS/Hy2/WG.",
+            text = "Встроенные источники (Barry-Far, Leon406 SubCrawler, NoMoreWalls) работают через зеркало jsDelivr. Ниже можно добавить свои URL подписок VLESS/VMess/Trojan/SS/Hy2/WG.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )

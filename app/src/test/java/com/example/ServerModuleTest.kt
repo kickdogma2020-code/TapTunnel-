@@ -404,20 +404,31 @@ class ServerModuleTest {
   }
 
   @Test
-  fun healthChecker_singleProbe_streamsWorkingServersImmediatelyAndLogsFirstError() = runTest {
+  fun healthChecker_twoStageProbe_filtersDeadTcpAndStreamsHttp204Immediately() = runTest {
     val servers = ConfigParser.parseSubscription(
       listOf(
-        "trojan://p1@first.example.net:443?security=tls&sni=first.example.net#First",
-        "trojan://p2@alive.example.net:443?security=tls&sni=alive.example.net#Alive",
-        "trojan://p3@third.example.net:443?security=tls&sni=third.example.net#Third",
+        "trojan://p1@dead.example.net:443?security=tls&sni=dead.example.net#Dead",
+        "vless://22222222-2222-2222-2222-222222222222@reality.example.net:443?security=reality&sni=www.microsoft.com&pbk=pubKey&sid=abcd#Reality",
+        "trojan://p3@tcp-only.example.net:443?security=tls&sni=tcp-only.example.net#TcpOnly",
       ).joinToString("\n"),
     )
     val logErrorFlags = mutableListOf<Boolean>()
     val liveEmissions = mutableListOf<List<String>>()
+    val httpTested = mutableListOf<String>()
     val checker = ServerHealthChecker(
-      singleProbe = { server, _, logErrors ->
+      tcpPrefilterProbe = { host, _, _ ->
+        when (host) {
+          "dead.example.net" -> null
+          "reality.example.net" -> 45L
+          "tcp-only.example.net" -> 80L
+          else -> null
+        }
+      },
+      singleProbe = { server, timeoutMs, logErrors ->
+        assertEquals(6000, timeoutMs)
+        httpTested += server.host
         logErrorFlags += logErrors
-        if (server.host == "alive.example.net") 77L else null
+        if (server.host == "reality.example.net") 190L else null
       },
     )
 
@@ -427,20 +438,22 @@ class ServerModuleTest {
       }
     }
 
-    assertEquals(listOf(true, false, false), logErrorFlags)
-    assertTrue("Expected working server to appear in UI immediately before completion", liveEmissions.isNotEmpty())
-    assertEquals(listOf("alive.example.net"), liveEmissions.first())
+    assertEquals(listOf("reality.example.net", "tcp-only.example.net"), httpTested)
+    assertEquals(listOf(true, false), logErrorFlags)
+    assertTrue("Expected working HTTP 204 server to appear in UI immediately", liveEmissions.isNotEmpty())
+    assertEquals(listOf("reality.example.net"), liveEmissions.first())
   }
 
   @Test
-  fun serverRepository_includesJsDelivrVlessRealityHy2FeedsAnd15sTimeout() {
+  fun serverRepository_includesActiveJsDelivrFeedsAnd400CandidatePool() {
     assertEquals(15L, ServerRepository.TIMEOUT_SECONDS)
-    assertEquals(150, ServerRepository.MAX_CHECK_CANDIDATES)
+    assertEquals(400, ServerRepository.MAX_CHECK_CANDIDATES)
     val allUrls = ServerRepository.defaultFeeds.flatMap { it.urls }
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/All_Configs_Sub.txt"))
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/vless.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/Epodonios/v2ray-configs@main/Splitted-By-Protocol/vless.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/yebekhe/TVC@main/subscriptions/xray/normal/vless"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/yebekhe/TVC@main/subscriptions/xray/normal/reality"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/yebekhe/TVC@main/subscriptions/xray/normal/hy2"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/trojan.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/Leon406/SubCrawler@main/sub/share/vless"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/peasoft/NoMoreWalls@master/list.txt"))
+    assertTrue(allUrls.none { it.contains("yebekhe/TVC") || it.contains("Epodonios/v2ray-configs") })
   }
 }

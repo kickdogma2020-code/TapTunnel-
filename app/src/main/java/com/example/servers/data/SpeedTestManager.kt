@@ -71,9 +71,9 @@ class SpeedTestManager(private val context: Context) {
   companion object {
     const val PRIMARY_TEST_URL = "https://speed.cloudflare.com/__down?bytes=5000000"
     const val FALLBACK_TEST_URL = "http://cachefly.cachefly.net/10mb.test"
-    const val GENERATE_204_URL = "https://www.gstatic.com/generate_204"
+    const val GENERATE_204_URL = "http://connectivitycheck.gstatic.com/generate_204"
     const val HARD_TIMEOUT_MS = 4_000L
-    const val PROBE_TIMEOUT_MS = 3_000L
+    const val PROBE_TIMEOUT_MS = 6_000L
     const val TOP_SERVERS_COUNT = 10
     private const val MAX_LOGGED_PROBE_ERRORS = 8
 
@@ -198,7 +198,7 @@ class SpeedTestManager(private val context: Context) {
           return@withLock null
         }
 
-        val safeTimeout = timeoutMs.toLong().coerceIn(1_500L, 6_000L)
+        val safeTimeout = timeoutMs.toLong().coerceIn(2_000L, 10_000L)
         executeHttp204Head(
           server = server,
           localProxyPort = freePort,
@@ -234,7 +234,7 @@ class SpeedTestManager(private val context: Context) {
     adapter: HeadlessSpeedTestPlatformAdapter,
   ): Long? {
     val client = OkHttpClient.Builder()
-      .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", localProxyPort)))
+      .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", localProxyPort)))
       .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
       .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
       .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
@@ -317,10 +317,10 @@ class SpeedTestManager(private val context: Context) {
         }
 
         val client = OkHttpClient.Builder()
-          .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", localPort)))
-          .connectTimeout(3_000L, TimeUnit.MILLISECONDS)
-          .readTimeout(HARD_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-          .callTimeout(HARD_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+          .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", localPort)))
+          .connectTimeout(6_000L, TimeUnit.MILLISECONDS)
+          .readTimeout(6_000L, TimeUnit.MILLISECONDS)
+          .callTimeout(6_000L, TimeUnit.MILLISECONDS)
           .retryOnConnectionFailure(false)
           .build()
 

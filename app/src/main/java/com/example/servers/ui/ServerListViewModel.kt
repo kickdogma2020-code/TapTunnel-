@@ -107,25 +107,30 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
             totalParsedCount = result.totalParsedBeforeFilter,
             succeededSources = result.succeededSources,
             totalSources = result.totalSources,
-            fetchStatusMessage = "Выбрано ${result.servers.size} из ${result.totalParsedBeforeFilter} узлов$ruNote • источники ${result.succeededSources}/${result.totalSources}. Проверка HTTP 204…",
+            fetchStatusMessage = "Этап 1/2: TCP-префильтр ${result.servers.size} узлов$ruNote • источники ${result.succeededSources}/${result.totalSources}",
             healthProgress = HealthCheckProgress(0, result.servers.size, 0, isRunning = true),
           )
         }
 
         TunnelStateHolder.addLog(
-          "Подписки: ${result.succeededSources}/${result.totalSources} источников, спарсено ${result.totalParsedBeforeFilter} (отсеяно РФ: ${result.filteredRuCount}), к проверке ${result.servers.size} случайных",
+          "Подписки: ${result.succeededSources}/${result.totalSources} источников, спарсено ${result.totalParsedBeforeFilter} (отсеяно РФ: ${result.filteredRuCount}), отобрано ${result.servers.size} приоритетных (Reality/Hy2/Trojan)",
           LogLevel.INFO,
         )
 
-        val liveServers = healthChecker.checkServers(result.servers) { progress, snapshot ->
+        val liveServers = healthChecker.checkServers(
+          servers = result.servers,
+          onStageMessage = { stageText ->
+            _uiState.update { state -> state.copy(fetchStatusMessage = stageText) }
+          },
+        ) { progress, snapshot ->
           _uiState.update { state ->
             state.copy(
               allCheckedServers = snapshot,
               healthProgress = progress,
-              fetchStatusMessage = if (progress.isRunning) {
-                "Проверено ${progress.checked}/${progress.total}, доступно: ${progress.alive}"
+              fetchStatusMessage = if (!progress.isRunning) {
+                "Готово: проверено ${progress.checked}/${progress.total} живых, рабочих (HTTP 204): ${progress.alive}"
               } else {
-                "Готово: проверено ${progress.checked}/${progress.total}, доступно: ${progress.alive}"
+                state.fetchStatusMessage
               },
             )
           }
@@ -148,14 +153,14 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
             selectedServer = updatedSelected,
             lastUpdatedMillis = System.currentTimeMillis(),
             errorMessage = if (liveServers.isEmpty()) {
-              "Ни один сервер не вернул HTTP 204 (generate_204) за 3 сек. Попробуйте обновить список или добавить свою подписку."
+              "Ни один живой по TCP сервер не вернул HTTP 204 за 6 сек. Подробности — в «Журнале»."
             } else null,
           )
         }
 
         val foreignCount = liveServers.count { !it.isRuRelay && !it.countryCode.equals("RU", true) }
         TunnelStateHolder.addLog(
-          "Проверка HTTP 204 завершена: рабочих ${liveServers.size} из ${result.servers.size} (зарубежных: $foreignCount)",
+          "Двухэтапная проверка завершена: рабочих ${liveServers.size} (зарубежных: $foreignCount)",
           if (liveServers.isNotEmpty()) LogLevel.INFO else LogLevel.WARN,
         )
       } catch (_: CancellationException) {

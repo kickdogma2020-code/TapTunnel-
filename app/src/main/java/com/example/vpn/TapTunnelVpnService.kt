@@ -349,14 +349,14 @@ class TapTunnelVpnService : VpnService() {
 
   private fun measureTunnelPingMs(mixedPort: Int): Long? {
     val client = OkHttpClient.Builder()
-      .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", mixedPort)))
-      .connectTimeout(3000L, TimeUnit.MILLISECONDS)
-      .readTimeout(3000L, TimeUnit.MILLISECONDS)
-      .callTimeout(3000L, TimeUnit.MILLISECONDS)
+      .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", mixedPort)))
+      .connectTimeout(6000L, TimeUnit.MILLISECONDS)
+      .readTimeout(6000L, TimeUnit.MILLISECONDS)
+      .callTimeout(6000L, TimeUnit.MILLISECONDS)
       .retryOnConnectionFailure(false)
       .build()
     val request = Request.Builder()
-      .url("https://www.gstatic.com/generate_204")
+      .url("http://connectivitycheck.gstatic.com/generate_204")
       .head()
       .build()
     return runCatching {

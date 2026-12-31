@@ -29,9 +29,17 @@ class ServerRepository(
 
   companion object {
     const val TIMEOUT_SECONDS = 15L
-    const val MAX_CHECK_CANDIDATES = 150
+    const val MAX_CHECK_CANDIDATES = 400
 
     val defaultFeeds: List<SubscriptionFeed> = listOf(
+      SubscriptionFeed(
+        id = "barry_far_all",
+        label = "Barry-Far All",
+        urls = listOf(
+          "https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/All_Configs_Sub.txt",
+          "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt",
+        ),
+      ),
       SubscriptionFeed(
         id = "barry_far_vless",
         label = "Barry-Far VLESS",
@@ -41,43 +49,27 @@ class ServerRepository(
         ),
       ),
       SubscriptionFeed(
-        id = "epodonios_vless",
-        label = "Epodonios VLESS",
+        id = "barry_far_trojan",
+        label = "Barry-Far Trojan",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/Epodonios/v2ray-configs@main/Splitted-By-Protocol/vless.txt",
-          "https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/Splitted-By-Protocol/vless.txt",
+          "https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/trojan.txt",
+          "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/trojan.txt",
         ),
       ),
       SubscriptionFeed(
-        id = "yebekhe_tvc_vless",
-        label = "Yebekhe TVC VLESS",
+        id = "leon406_vless",
+        label = "Leon406 VLESS",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/yebekhe/TVC@main/subscriptions/xray/normal/vless",
-          "https://raw.githubusercontent.com/yebekhe/TVC/main/subscriptions/xray/normal/vless",
+          "https://cdn.jsdelivr.net/gh/Leon406/SubCrawler@main/sub/share/vless",
+          "https://raw.githubusercontent.com/Leon406/SubCrawler/main/sub/share/vless",
         ),
       ),
       SubscriptionFeed(
-        id = "yebekhe_tvc_reality",
-        label = "Yebekhe TVC Reality",
+        id = "peasoft_nomorewalls",
+        label = "NoMoreWalls",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/yebekhe/TVC@main/subscriptions/xray/normal/reality",
-          "https://raw.githubusercontent.com/yebekhe/TVC/main/subscriptions/xray/normal/reality",
-        ),
-      ),
-      SubscriptionFeed(
-        id = "yebekhe_tvc_hy2",
-        label = "Yebekhe TVC Hysteria2",
-        urls = listOf(
-          "https://cdn.jsdelivr.net/gh/yebekhe/TVC@main/subscriptions/xray/normal/hy2",
-          "https://raw.githubusercontent.com/yebekhe/TVC/main/subscriptions/xray/normal/hy2",
-        ),
-      ),
-      SubscriptionFeed(
-        id = "barry_far_mix",
-        label = "Barry-Far All",
-        urls = listOf(
-          "https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/All_Configs_Sub.txt",
-          "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt",
+          "https://cdn.jsdelivr.net/gh/peasoft/NoMoreWalls@master/list.txt",
+          "https://raw.githubusercontent.com/peasoft/NoMoreWalls/master/list.txt",
         ),
       ),
     )
@@ -117,7 +109,6 @@ class ServerRepository(
   ): FetchResult = coroutineScope {
     val customFeeds = customUrls.mapIndexed { index, rawUrl ->
       val mirror = toJsDelivrMirror(rawUrl)
-      // Prefer jsDelivr mirror first for better reachability
       val orderedUrls = listOfNotNull(mirror, rawUrl.trim()).distinct()
       SubscriptionFeed(
         id = "custom_$index",
@@ -155,9 +146,8 @@ class ServerRepository(
     val nonRu = deduped.filterNot { it.isRuRelay || it.countryCode.equals("RU", ignoreCase = true) }
     val filteredRuCount = deduped.size - nonRu.size
 
-    // Shuffle and pick up to 150 foreign sing-box-compatible candidates,
-    // prioritizing VLESS / Reality / Hysteria2 over slower/older protocols.
-    val sampled = selectShuffledCandidates(nonRu, maxCandidates)
+    // Prioritize Reality, Hysteria2, and Trojan before falling back to other protocols
+    val sampled = selectPriorityShuffledCandidates(nonRu, maxCandidates)
 
     FetchResult(
       servers = sampled,
@@ -169,18 +159,17 @@ class ServerRepository(
     )
   }
 
-  private fun selectShuffledCandidates(servers: List<VpnServer>, limit: Int): List<VpnServer> {
+  private fun selectPriorityShuffledCandidates(servers: List<VpnServer>, limit: Int): List<VpnServer> {
     val supported = servers.filter { SingBoxConfigBuilder.isConfigSupported(it) }
 
-    val reality = supported.filter { it.protocol == VpnProtocol.VLESS && it.isReality }.shuffled()
+    val reality = supported.filter { it.isReality }.shuffled()
     val hysteria2 = supported.filter { it.protocol == VpnProtocol.HYSTERIA2 }.shuffled()
-    val vless = supported.filter { it.protocol == VpnProtocol.VLESS && !it.isReality }.shuffled()
+    val trojan = supported.filter { it.protocol == VpnProtocol.TROJAN && !it.isReality }.shuffled()
     val others = supported.filter {
-      it.protocol != VpnProtocol.VLESS && it.protocol != VpnProtocol.HYSTERIA2
+      !it.isReality && it.protocol != VpnProtocol.HYSTERIA2 && it.protocol != VpnProtocol.TROJAN
     }.shuffled()
 
-    // Take a rich randomized pool led by Reality + Hysteria2 + VLESS
-    val priorityPool = (reality + hysteria2 + vless + others)
+    val priorityPool = (reality + hysteria2 + trojan + others)
       .distinctBy { it.id }
 
     return if (priorityPool.size <= limit) priorityPool else priorityPool.take(limit)
