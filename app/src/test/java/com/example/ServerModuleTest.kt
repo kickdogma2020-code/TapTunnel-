@@ -194,15 +194,21 @@ class ServerModuleTest {
       val configText = SingBoxConfigBuilder.buildConfigJson(server)
       assertNotNull("Expected sing-box config for ${server.protocol}", configText)
       val root = Json.parseToJsonElement(configText!!).jsonObject
-      val dnsServers = root["dns"]!!.jsonObject["servers"]!!.jsonArray
+      val dnsObj = root["dns"]!!.jsonObject
+      assertEquals("ipv4_only", dnsObj["strategy"]?.jsonPrimitive?.content)
+      val dnsServers = dnsObj["servers"]!!.jsonArray
       assertEquals("https", dnsServers[0].jsonObject["type"]?.jsonPrimitive?.content)
       assertEquals("udp", dnsServers[1].jsonObject["type"]?.jsonPrimitive?.content)
       val tunInbound = root["inbounds"]!!.jsonArray[0].jsonObject
       assertEquals("tun0", tunInbound["interface_name"]?.jsonPrimitive?.content)
+      val tunAddresses = tunInbound["address"]!!.jsonArray.map { it.jsonPrimitive.content }
+      assertEquals(listOf("172.19.0.1/30", "fdfe:dcba:9876::1/126"), tunAddresses)
       assertEquals("1400", tunInbound["mtu"]?.jsonPrimitive?.content)
       assertEquals("gvisor", tunInbound["stack"]?.jsonPrimitive?.content)
       assertNull(tunInbound["dns_mode"])
       assertEquals("direct-dns", root["route"]!!.jsonObject["default_domain_resolver"]?.jsonPrimitive?.content)
+      assertEquals(5_000L, SpeedTestManager.PROBE_TIMEOUT_MS)
+      assertEquals("https://api.ipify.org", SpeedTestManager.API_IPIFY_URL)
 
       if (server.protocol == VpnProtocol.WIREGUARD) {
         val wgEndpoint = root["endpoints"]!!.jsonArray.first().jsonObject

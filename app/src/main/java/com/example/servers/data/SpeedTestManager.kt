@@ -72,9 +72,9 @@ class SpeedTestManager(private val context: Context) {
     const val PRIMARY_TEST_URL = "https://speed.cloudflare.com/__down?bytes=5000000"
     const val FALLBACK_TEST_URL = "http://cachefly.cachefly.net/10mb.test"
     const val GENERATE_204_URL = "http://connectivitycheck.gstatic.com/generate_204"
-    const val FALLBACK_CHECK_URL = "https://cp.cloudflare.com/"
+    const val API_IPIFY_URL = "https://api.ipify.org"
     const val HARD_TIMEOUT_MS = 4_000L
-    const val PROBE_TIMEOUT_MS = 6_000L
+    const val PROBE_TIMEOUT_MS = 5_000L
     const val SEQUENTIAL_COOLDOWN_MS = 300L
     const val TOP_SERVERS_COUNT = 10
     const val TOP_VERIFY_COUNT = 15
@@ -248,33 +248,49 @@ class SpeedTestManager(private val context: Context) {
     logErrors: Boolean,
     adapter: HeadlessSpeedTestPlatformAdapter,
   ): Long? {
-    val client = OkHttpClient.Builder()
-      .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", localProxyPort)))
-      .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
-      .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
-      .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
-      .retryOnConnectionFailure(false)
-      .followRedirects(false)
-      .build()
+    val budgetMs = timeoutMs.coerceIn(2_000L, 10_000L)
+    val deadlineNanos = System.nanoTime() + budgetMs * 1_000_000L
 
     val targets = listOf(
-      GENERATE_204_URL to setOf(204),
-      FALLBACK_CHECK_URL to setOf(200, 204),
+      Triple(GENERATE_204_URL, "HEAD", setOf(204)),
+      Triple(API_IPIFY_URL, "GET", setOf(200)),
     )
 
     var lastFailure: String? = null
-    for ((url, acceptedCodes) in targets) {
-      val request = Request.Builder()
+    for ((url, method, acceptedCodes) in targets) {
+      val remainingMs = ((deadlineNanos - System.nanoTime()) / 1_000_000L)
+      if (remainingMs < 500L) break
+
+      val client = OkHttpClient.Builder()
+        .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", localProxyPort)))
+        .connectTimeout(remainingMs, TimeUnit.MILLISECONDS)
+        .readTimeout(remainingMs, TimeUnit.MILLISECONDS)
+        .callTimeout(remainingMs, TimeUnit.MILLISECONDS)
+        .retryOnConnectionFailure(false)
+        .followRedirects(false)
+        .build()
+
+      val requestBuilder = Request.Builder()
         .url(url)
-        .head()
         .header("User-Agent", "TapTunnel-Probe/1.0")
         .header("Cache-Control", "no-cache")
-        .build()
+      val request = if (method == "HEAD") requestBuilder.head().build() else requestBuilder.get().build()
 
       val startNanos = System.nanoTime()
       try {
         client.newCall(request).execute().use { response ->
           if (response.code in acceptedCodes) {
+            if (url == API_IPIFY_URL) {
+              val ipText = response.body?.string()?.trim().orEmpty()
+              if (ipText.isBlank()) {
+                lastFailure = "$url -> пустой ответ"
+                return@use
+              }
+              TunnelStateHolder.addLog(
+                "Проверен выходной IP (${server.name}): $ipText",
+                LogLevel.INFO,
+              )
+            }
             return ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
           } else {
             lastFailure = "$url -> HTTP ${response.code}"
@@ -288,8 +304,8 @@ class SpeedTestManager(private val context: Context) {
 
     logProbeError(
       server = server,
-      stage = "HTTP 204",
-      message = lastFailure ?: "Таймаут проверки",
+      stage = "Проверка канала",
+      message = lastFailure ?: "Таймаут проверки (${budgetMs / 1000} сек)",
       forceLog = logErrors,
     )
     return null

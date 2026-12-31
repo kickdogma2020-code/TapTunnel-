@@ -57,6 +57,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.model.VpnConnectionState
+import com.example.servers.model.ServerVerifyState
 import com.example.servers.model.VpnServer
 import com.example.servers.ui.ServerListScreen
 import com.example.servers.ui.ServerListViewModel
@@ -158,12 +159,33 @@ fun TapTunnelApp(
 
   val executeConnectOrDisconnect = {
     val state = tunnelState.connectionState
-    val activeServer = serverListState.selectedServer?.takeIf {
+    val verifiedForeign = serverListState.bestForeignServer?.takeIf {
+      it.verifyState == ServerVerifyState.VERIFIED
+    }
+    val selectedForeign = serverListState.selectedServer?.takeIf {
       !it.isRuRelay && !it.countryCode.equals("RU", ignoreCase = true)
-    } ?: serverListState.bestForeignServer ?: serverListState.selectedServer
+    }
+    val activeServer = when {
+      selectedForeign?.verifyState == ServerVerifyState.VERIFIED -> selectedForeign
+      verifiedForeign != null -> verifiedForeign
+      else -> selectedForeign ?: serverListState.bestForeignServer ?: serverListState.selectedServer
+    }
     if (state == VpnConnectionState.CONNECTED || state == VpnConnectionState.CONNECTING) {
       pendingSingBoxServer = null
+      serverListViewModel.cancelVerifyTop15()
       viewModel.stopVpnService()
+    } else if (activeServer != null && activeServer.verifyState == ServerVerifyState.VERIFIED) {
+      launchSingBoxConnect(activeServer)
+    } else if (serverListState.visibleServers.isNotEmpty() && !serverListState.isVerifyingTop15) {
+      scope.launch {
+        snackbarHostState.showSnackbar("Ищем рабочий сервер (5 сек/узел)…")
+      }
+      serverListViewModel.verifyTop15Servers(
+        stopOnFirstVerified = true,
+        onFirstVerified = { workingServer ->
+          launchSingBoxConnect(workingServer)
+        },
+      )
     } else if (activeServer != null) {
       launchSingBoxConnect(activeServer)
     } else {
@@ -318,6 +340,16 @@ fun TapTunnelApp(
               selectedServer = serverListState.selectedServer,
               onOpenSplitTunneling = { navController.navigate(SplitTunnelingRoute) },
               splitTunnelBadge = splitSummary,
+              isVerifyingTop15 = serverListState.isVerifyingTop15,
+              verifyStatusMessage = serverListState.verifyStatusMessage,
+              onFindWorkingServers = {
+                navigateToTab(RegionsRoute)
+                if (serverListState.visibleServers.isNotEmpty() && !serverListState.isVerifyingTop15) {
+                  serverListViewModel.verifyTop15Servers()
+                } else if (serverListState.visibleServers.isEmpty() && !serverListState.isFetching) {
+                  serverListViewModel.refreshAndCheckServers()
+                }
+              },
             )
           }
           composable<RegionsRoute> {
@@ -347,7 +379,7 @@ fun TapTunnelApp(
               onShowMessage = { msg ->
                 scope.launch { snackbarHostState.showSnackbar(msg) }
               },
-              onVerifyTop15 = serverListViewModel::verifyTop15Servers,
+              onVerifyTop15 = { serverListViewModel.verifyTop15Servers() },
               onRunSpeedTest = serverListViewModel::runTop10SpeedTest,
             )
           }

@@ -60,6 +60,8 @@ class SingBoxPlatformAdapter(
   private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
   private var activeNetworkListener: InterfaceUpdateListener? = null
 
+  private val loggedProtectSuccess = java.util.concurrent.atomic.AtomicBoolean(false)
+
   // =========================================================================
   // PlatformInterface
   // =========================================================================
@@ -67,8 +69,16 @@ class SingBoxPlatformAdapter(
   override fun usePlatformAutoDetectInterfaceControl(): Boolean = true
 
   override fun autoDetectInterfaceControl(fd: Int) {
+    if (fd < 0) {
+      TunnelStateHolder.addLog("Внимание: некорректный fd=$fd для protect()", LogLevel.WARN)
+      return
+    }
     val protected = vpnService.protect(fd)
-    if (!protected) {
+    if (protected) {
+      if (loggedProtectSuccess.compareAndSet(false, true)) {
+        TunnelStateHolder.addLog("Защита сокетов sing-box активна (protect($fd) = true)", LogLevel.INFO)
+      }
+    } else {
       TunnelStateHolder.addLog("Внимание: VpnService.protect($fd) вернул false", LogLevel.WARN)
     }
   }
@@ -100,16 +110,22 @@ class SingBoxPlatformAdapter(
       hasInet4Address = true
     }
     if (!hasInet4Address) {
-      builder.addAddress("172.19.0.1", 30)
+      builder.addAddress(SingBoxConfigBuilder.DEFAULT_TUN_IPV4_ADDRESS, SingBoxConfigBuilder.DEFAULT_TUN_IPV4_PREFIX)
     }
 
+    var hasInet6Address = false
     val inet6Addresses = options.inet6Address
     while (inet6Addresses.hasNext()) {
       val prefix = inet6Addresses.next()
       builder.addAddress(prefix.address(), prefix.prefix())
+      hasInet6Address = true
+    }
+    if (!hasInet6Address) {
+      builder.addAddress(SingBoxConfigBuilder.DEFAULT_TUN_IPV6_ADDRESS, SingBoxConfigBuilder.DEFAULT_TUN_IPV6_PREFIX)
     }
 
     var hasInet4Route = false
+    var hasInet6Route = false
     if (options.autoRoute) {
       val inet4Routes = options.inet4RouteAddress
       while (inet4Routes.hasNext()) {
@@ -122,6 +138,7 @@ class SingBoxPlatformAdapter(
       while (inet6Routes.hasNext()) {
         val prefix = inet6Routes.next()
         builder.addRoute(prefix.address(), prefix.prefix())
+        hasInet6Route = true
       }
 
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -150,12 +167,16 @@ class SingBoxPlatformAdapter(
         }
       }
     }
-    // Always guarantee full IPv4 capture through tun0
+    // Always guarantee full IPv4 and IPv6 capture through tun0 to prevent operator IPv6 leaks
     if (!hasInet4Route) {
       builder.addRoute("0.0.0.0", 0)
     }
+    if (!hasInet6Route) {
+      builder.addRoute("::", 0)
+    }
 
     val dnsAdded = mutableListOf<String>()
+    var hasInet6Dns = false
     val dnsServers = options.dnsServerAddress
     while (dnsServers.hasNext()) {
       val dns = dnsServers.next().trim()
@@ -163,6 +184,7 @@ class SingBoxPlatformAdapter(
         runCatching {
           builder.addDnsServer(dns)
           dnsAdded += dns
+          if (dns.contains(':')) hasInet6Dns = true
         }
       }
     }
@@ -171,12 +193,19 @@ class SingBoxPlatformAdapter(
       runCatching {
         builder.addDnsServer(preferredDns)
         dnsAdded += preferredDns
+        if (preferredDns.contains(':')) hasInet6Dns = true
       }
       if (preferredDns != "1.1.1.1") {
         runCatching {
           builder.addDnsServer("1.1.1.1")
           dnsAdded += "1.1.1.1"
         }
+      }
+    }
+    if (!hasInet6Dns) {
+      runCatching {
+        builder.addDnsServer(SingBoxConfigBuilder.DEFAULT_TUN_IPV6_DNS)
+        dnsAdded += SingBoxConfigBuilder.DEFAULT_TUN_IPV6_DNS
       }
     }
 
@@ -259,7 +288,7 @@ class SingBoxPlatformAdapter(
       ?: throw IllegalStateException("Не удалось создать TUN-интерфейс (VpnService.Builder.establish вернул null)")
 
     TunnelStateHolder.addLog(
-      "tun0 открыт (fd=${pfd.fd}, MTU=$requestedMtu, маршрут=0.0.0.0/0, DNS=${dnsAdded.joinToString()})",
+      "tun0 открыт (fd=${pfd.fd}, MTU=$requestedMtu, маршруты=0.0.0.0/0,::/0, DNS=${dnsAdded.joinToString()})",
       LogLevel.INFO,
     )
     onTunOpened(pfd)

@@ -38,8 +38,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.AltRoute
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.rounded.AltRoute
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.ErrorOutline
@@ -50,9 +50,11 @@ import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -90,6 +92,7 @@ import com.example.model.KnownRegions
 import com.example.model.TunnelSettings
 import com.example.model.TunnelUiState
 import com.example.model.VpnConnectionState
+import com.example.servers.model.ServerVerifyState
 import com.example.servers.model.VpnServer
 import com.example.ui.components.Formatters
 import com.example.ui.theme.AmberPulse
@@ -108,12 +111,23 @@ fun HomeScreen(
   selectedServer: VpnServer? = null,
   onOpenSplitTunneling: (() -> Unit)? = null,
   splitTunnelBadge: String? = null,
+  isVerifyingTop15: Boolean = false,
+  verifyStatusMessage: String = "",
+  onFindWorkingServers: (() -> Unit)? = null,
 ) {
   val selectedRegion = KnownRegions.findByCode(settings.selectedRegionCode)
+  val isSelectedVerified = selectedServer?.verifyState == ServerVerifyState.VERIFIED
+  val showVerifyHint = !isSelectedVerified || isVerifyingTop15
   val displayFlag = selectedServer?.countryFlag ?: selectedRegion.flagEmoji
   val displayLabel = selectedServer?.name ?: selectedRegion.label
   val displaySubtitle = if (selectedServer != null) {
-    val tail = selectedServer.pingMs?.let { "$it мс" } ?: "${selectedServer.host}:${selectedServer.port}"
+    val tail = when {
+      selectedServer.verifyState == ServerVerifyState.VERIFIED && selectedServer.verifiedPingMs != null ->
+        "✓ Проверен (${selectedServer.verifiedPingMs} мс)"
+      selectedServer.verifyState == ServerVerifyState.TIMEOUT -> "Таймаут"
+      selectedServer.pingMs != null -> "TCP: ${selectedServer.pingMs} мс"
+      else -> "${selectedServer.host}:${selectedServer.port}"
+    }
     "${selectedServer.protocolBadge} • $tail"
   } else {
     selectedRegion.subtitle
@@ -191,8 +205,16 @@ fun HomeScreen(
               regionFlag = displayFlag,
               regionLabel = displayLabel,
               regionSubtitle = displaySubtitle,
+              isVerified = isSelectedVerified,
               onClick = onOpenRegions,
             )
+            AnimatedVisibility(visible = showVerifyHint) {
+              VerifyServersHintBanner(
+                isVerifying = isVerifyingTop15,
+                statusText = verifyStatusMessage,
+                onClick = { onFindWorkingServers?.invoke() ?: onOpenRegions() },
+              )
+            }
             LiveTelemetrySection(tunnelState = tunnelState, mtu = settings.mtu)
             ProxyPortsBar(tunnelState = tunnelState, onOpenConfig = onOpenConfig)
             if (onOpenSplitTunneling != null) {
@@ -232,8 +254,18 @@ fun HomeScreen(
             regionFlag = displayFlag,
             regionLabel = displayLabel,
             regionSubtitle = displaySubtitle,
+            isVerified = isSelectedVerified,
             onClick = onOpenRegions,
           )
+
+          AnimatedVisibility(visible = showVerifyHint) {
+            VerifyServersHintBanner(
+              isVerifying = isVerifyingTop15,
+              statusText = verifyStatusMessage,
+              onClick = { onFindWorkingServers?.invoke() ?: onOpenRegions() },
+              modifier = Modifier.padding(top = 10.dp),
+            )
+          }
 
           Spacer(modifier = Modifier.height(14.dp))
           LiveTelemetrySection(tunnelState = tunnelState, mtu = settings.mtu)
@@ -605,6 +637,7 @@ private fun RegionSelectorCard(
   regionFlag: String,
   regionLabel: String,
   regionSubtitle: String,
+  isVerified: Boolean = false,
   onClick: () -> Unit,
 ) {
   Card(
@@ -618,7 +651,10 @@ private fun RegionSelectorCard(
     colors = CardDefaults.cardColors(
       containerColor = MaterialTheme.colorScheme.surfaceContainer,
     ),
-    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
+    border = BorderStroke(
+      1.dp,
+      if (isVerified) EmeraldSignal.copy(alpha = 0.55f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.6f),
+    ),
   ) {
     Row(
       modifier = Modifier
@@ -655,7 +691,7 @@ private fun RegionSelectorCard(
         Text(
           text = regionSubtitle,
           style = MaterialTheme.typography.bodyMedium,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          color = if (isVerified) EmeraldSignal else MaterialTheme.colorScheme.onSurfaceVariant,
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
         )
@@ -681,6 +717,67 @@ private fun RegionSelectorCard(
           )
         }
       }
+    }
+  }
+}
+
+@Composable
+private fun VerifyServersHintBanner(
+  isVerifying: Boolean,
+  statusText: String,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val accent = if (isVerifying) ElectricCyan else EmeraldSignal
+  Surface(
+    modifier = modifier
+      .fillMaxWidth()
+      .minimumInteractiveComponentSize()
+      .testTag("home_verify_hint_banner")
+      .clip(MaterialTheme.shapes.medium)
+      .clickable(onClick = onClick),
+    shape = MaterialTheme.shapes.medium,
+    color = accent.copy(alpha = 0.10f),
+    border = BorderStroke(1.dp, accent.copy(alpha = 0.40f)),
+  ) {
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 14.dp, vertical = 12.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      if (isVerifying) {
+        CircularProgressIndicator(
+          modifier = Modifier.size(18.dp),
+          strokeWidth = 2.dp,
+          color = accent,
+        )
+      } else {
+        Icon(
+          imageVector = Icons.Rounded.Verified,
+          contentDescription = null,
+          tint = accent,
+          modifier = Modifier.size(20.dp),
+        )
+      }
+      Text(
+        text = if (isVerifying && statusText.isNotBlank()) {
+          statusText
+        } else {
+          "Нажмите \"Найти 100% рабочие\", чтобы отсеять пустые серверы"
+        },
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurface,
+        modifier = Modifier.weight(1f),
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+      )
+      Icon(
+        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+        contentDescription = null,
+        tint = accent,
+      )
     }
   }
 }
@@ -984,7 +1081,7 @@ private fun SplitTunnelShortcutBar(
         modifier = Modifier.weight(1f),
       ) {
         Icon(
-          imageVector = Icons.Rounded.AltRoute,
+          imageVector = Icons.AutoMirrored.Rounded.AltRoute,
           contentDescription = null,
           tint = EmeraldSignal,
           modifier = Modifier.size(18.dp),

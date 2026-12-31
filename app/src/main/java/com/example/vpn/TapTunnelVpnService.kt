@@ -350,25 +350,29 @@ class TapTunnelVpnService : VpnService() {
   private fun measureTunnelPingMs(mixedPort: Int): Long? {
     val client = OkHttpClient.Builder()
       .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", mixedPort)))
-      .connectTimeout(6000L, TimeUnit.MILLISECONDS)
-      .readTimeout(6000L, TimeUnit.MILLISECONDS)
-      .callTimeout(6000L, TimeUnit.MILLISECONDS)
+      .connectTimeout(5000L, TimeUnit.MILLISECONDS)
+      .readTimeout(5000L, TimeUnit.MILLISECONDS)
+      .callTimeout(5000L, TimeUnit.MILLISECONDS)
       .retryOnConnectionFailure(false)
       .build()
-    val request = Request.Builder()
-      .url("http://connectivitycheck.gstatic.com/generate_204")
-      .head()
-      .build()
-    return runCatching {
-      val start = SystemClock.elapsedRealtime()
-      client.newCall(request).execute().use { response ->
-        if (response.code == 204) {
-          (SystemClock.elapsedRealtime() - start).coerceAtLeast(1L)
-        } else {
-          null
+    val checks = listOf(
+      Request.Builder().url("http://connectivitycheck.gstatic.com/generate_204").head().build() to setOf(204),
+      Request.Builder().url("https://api.ipify.org").get().build() to setOf(200),
+    )
+    for ((request, validCodes) in checks) {
+      val latency = runCatching {
+        val start = SystemClock.elapsedRealtime()
+        client.newCall(request).execute().use { response ->
+          if (response.code in validCodes) {
+            (SystemClock.elapsedRealtime() - start).coerceAtLeast(1L)
+          } else {
+            null
+          }
         }
-      }
-    }.getOrNull()
+      }.getOrNull()
+      if (latency != null) return latency
+    }
+    return null
   }
 
   // =========================================================================

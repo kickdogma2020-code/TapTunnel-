@@ -196,11 +196,14 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   }
 
   /**
-   * Stage 2 (on-demand): strictly sequential HTTP 204 / Cloudflare check for the Top-15
-   * foreign sing-box nodes (1 server at a time, 300 ms cooldown after closing each `libbox`
-   * instance). Never removes timed-out servers from the visible list.
+   * Stage 2 (on-demand): strictly sequential HTTP 204 / `api.ipify.org` check for the Top-15
+   * foreign sing-box nodes (1 server at a time, 5s timeout per node, 300 ms cooldown after
+   * closing each `libbox` instance). Never removes timed-out servers from the visible list.
    */
-  fun verifyTop15Servers() {
+  fun verifyTop15Servers(
+    stopOnFirstVerified: Boolean = false,
+    onFirstVerified: ((VpnServer) -> Unit)? = null,
+  ) {
     if (verifyJob?.isActive == true) {
       cancelVerifyTop15()
       return
@@ -243,12 +246,13 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
       }
 
       TunnelStateHolder.addLog(
-        "Последовательная проверка Топ-${candidates.size} (HTTP 204 / Cloudflare, пауза 300 мс)",
+        "Последовательная проверка Топ-${candidates.size} (generate_204 / api.ipify.org, 5 сек/узел, пауза 300 мс)",
         LogLevel.INFO,
       )
 
       var checkedCount = 0
       var verifiedCount = 0
+      var notifiedFirst = false
       try {
         for ((index, candidate) in candidates.withIndex()) {
           _uiState.update { state ->
@@ -262,19 +266,23 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
 
           val latency = speedTestManager.probeSequentialHttp204(
             server = candidate,
+            timeoutMs = SpeedTestManager.PROBE_TIMEOUT_MS.toInt(),
             logErrors = index == 0,
           )
           checkedCount++
           val passed = latency != null
           if (passed) verifiedCount++
 
+          var verifiedServerSnapshot: VpnServer? = null
           _uiState.update { state ->
             val updatedList = state.allCheckedServers.map { s ->
               if (s.id == candidate.id) {
-                s.copy(
+                val updated = s.copy(
                   verifyState = if (passed) ServerVerifyState.VERIFIED else ServerVerifyState.TIMEOUT,
                   verifiedPingMs = latency,
                 )
+                if (passed) verifiedServerSnapshot = updated
+                updated
               } else {
                 s
               }
@@ -282,7 +290,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
             val currentSel = state.selectedServer
             val matchedSel = currentSel?.let { sel -> updatedList.firstOrNull { it.id == sel.id } ?: sel }
             val promotedSel = if (passed && (matchedSel == null || matchedSel.verifyState != ServerVerifyState.VERIFIED || matchedSel.isRuRelay)) {
-              updatedList.firstOrNull { it.id == candidate.id } ?: matchedSel
+              verifiedServerSnapshot ?: matchedSel
             } else {
               matchedSel
             }
@@ -299,6 +307,22 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
               if (passed) "✓ Проверен ($latency мс)" else "Таймаут (оставлен в списке)",
             if (passed) LogLevel.INFO else LogLevel.WARN,
           )
+
+          if (passed && !notifiedFirst && verifiedServerSnapshot != null) {
+            notifiedFirst = true
+            val srv = verifiedServerSnapshot
+            viewModelScope.launch { prefsRepository.saveSelectedServer(srv) }
+            onFirstVerified?.invoke(srv)
+            if (stopOnFirstVerified) {
+              _uiState.update { state ->
+                state.copy(
+                  isVerifyingTop15 = false,
+                  verifyStatusMessage = "Найден рабочий сервер: ${srv.countryFlag} ${srv.name} ($latency мс)",
+                )
+              }
+              return@launch
+            }
+          }
         }
 
         _uiState.update { state ->

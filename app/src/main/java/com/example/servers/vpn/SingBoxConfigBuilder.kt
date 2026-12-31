@@ -32,6 +32,13 @@ object SingBoxConfigBuilder {
   const val DEFAULT_TUN_MTU = TunnelSettings.DEFAULT_MTU // 1400
   const val MIN_TUN_MTU = TunnelSettings.MIN_MTU // 1280
   const val MAX_TUN_MTU = TunnelSettings.MAX_MTU // 1500
+  const val DEFAULT_TUN_IPV4_ADDRESS = "172.19.0.1"
+  const val DEFAULT_TUN_IPV4_PREFIX = 30
+  const val DEFAULT_TUN_IPV4_CIDR = "172.19.0.1/30"
+  const val DEFAULT_TUN_IPV6_ADDRESS = "fdfe:dcba:9876::1"
+  const val DEFAULT_TUN_IPV6_PREFIX = 126
+  const val DEFAULT_TUN_IPV6_CIDR = "fdfe:dcba:9876::1/126"
+  const val DEFAULT_TUN_IPV6_DNS = "2606:4700:4700::1111"
   const val DEFAULT_MIXED_PROXY_PORT = 2080
   const val DEFAULT_TUN_STACK = TunnelSettings.DEFAULT_TUN_STACK // "gvisor"
   const val DEFAULT_DIRECT_DNS_GLOBAL = "8.8.8.8"
@@ -161,7 +168,7 @@ object SingBoxConfigBuilder {
           }
         }
         put("final", "remote-dns")
-        put("strategy", "prefer_ipv4")
+        put("strategy", "ipv4_only")
       }
 
       putJsonArray("inbounds") {
@@ -170,7 +177,8 @@ object SingBoxConfigBuilder {
           put("tag", "tun-in")
           put("interface_name", "tun0")
           putJsonArray("address") {
-            add("172.19.0.1/30")
+            add(DEFAULT_TUN_IPV4_CIDR)
+            add(DEFAULT_TUN_IPV6_CIDR)
           }
           put("mtu", safeMtu)
           put("auto_route", true)
@@ -265,7 +273,7 @@ object SingBoxConfigBuilder {
           }
         }
         put("final", "direct-dns")
-        put("strategy", "prefer_ipv4")
+        put("strategy", "ipv4_only")
       }
       putJsonArray("inbounds") {
         addJsonObject {
@@ -346,7 +354,7 @@ object SingBoxConfigBuilder {
           }
         }
         put("final", "direct-dns")
-        put("strategy", "prefer_ipv4")
+        put("strategy", "ipv4_only")
       }
       putJsonArray("inbounds") {
         validTargets.forEachIndexed { index, (_, port) ->
