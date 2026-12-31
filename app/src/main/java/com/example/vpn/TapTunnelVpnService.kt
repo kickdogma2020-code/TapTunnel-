@@ -267,6 +267,9 @@ class TapTunnelVpnService : VpnService() {
 
       startSingBoxStatsLoop()
       startPingLoop(mixedPort)
+      serviceScope.launch {
+        verifyTunnelExitIp(mixedPort)
+      }
     } catch (e: Exception) {
       val errorMsg = "${e.javaClass.simpleName}: ${e.message?.takeIf { it.isNotBlank() } ?: "Не удалось запустить ядро sing-box"}"
       TunnelStateHolder.addLog("Ошибка запуска sing-box: $errorMsg", LogLevel.ERROR)
@@ -373,6 +376,40 @@ class TapTunnelVpnService : VpnService() {
       if (latency != null) return latency
     }
     return null
+  }
+
+  private fun verifyTunnelExitIp(mixedPort: Int) {
+    val client = OkHttpClient.Builder()
+      .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", mixedPort)))
+      .connectTimeout(6000L, TimeUnit.MILLISECONDS)
+      .readTimeout(6000L, TimeUnit.MILLISECONDS)
+      .callTimeout(6000L, TimeUnit.MILLISECONDS)
+      .retryOnConnectionFailure(false)
+      .build()
+    val request = Request.Builder()
+      .url("https://api.ipify.org")
+      .header("User-Agent", "TapTunnel-Check/1.0")
+      .get()
+      .build()
+    runCatching {
+      client.newCall(request).execute().use { response ->
+        if (response.isSuccessful) {
+          val exitIp = response.body?.string()?.trim().orEmpty()
+          if (exitIp.isNotEmpty()) {
+            TunnelStateHolder.addLog("Внешний IP через туннель: $exitIp", LogLevel.INFO)
+          } else {
+            TunnelStateHolder.addLog("Внешний IP через туннель: пустой ответ api.ipify.org", LogLevel.WARN)
+          }
+        } else {
+          TunnelStateHolder.addLog("Проверка внешнего IP вернула HTTP ${response.code}", LogLevel.WARN)
+        }
+      }
+    }.onFailure { err ->
+      TunnelStateHolder.addLog(
+        "Не удалось проверить внешний IP через туннель: ${err.javaClass.simpleName}: ${err.message}",
+        LogLevel.WARN,
+      )
+    }
   }
 
   // =========================================================================

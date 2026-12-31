@@ -20,15 +20,17 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lan
-import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SettingsInputComponent
@@ -40,16 +42,15 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -58,19 +59,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.servers.data.GeoIpResolver
 import com.example.servers.model.ProtocolFilter
+import com.example.servers.model.RegionGroup
 import com.example.servers.model.ServerListUiState
 import com.example.servers.model.ServerVerifyState
 import com.example.servers.model.VpnProtocol
 import com.example.servers.model.VpnServer
 import com.example.ui.theme.AmberPulse
-import com.example.ui.theme.ChampagneAccent
 import com.example.ui.theme.CoralAlert
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.EmeraldSignal
@@ -91,14 +92,22 @@ fun ServerListScreen(
   onBuildConfigPreview: (VpnServer) -> String,
   onShowMessage: (String) -> Unit,
   modifier: Modifier = Modifier,
+  isVpnActive: Boolean = false,
+  onSelectRegionGroup: (RegionGroup) -> Unit = { onSelectServer(it.bestServer) },
+  onSelectAutoFastest: () -> Unit = {},
+  onApplyRegion: () -> Unit = {},
   onVerifyTop15: () -> Unit = {},
   onRunSpeedTest: () -> Unit = {},
 ) {
   var showSourcesDialog by remember { mutableStateOf(false) }
   var previewServer by remember { mutableStateOf<VpnServer?>(null) }
+  var expandedCountries by remember { mutableStateOf(setOf<String>()) }
 
+  val regionGroups = uiState.regionGroups
   val visibleServers = uiState.visibleServers
   val isBusy = uiState.isFetching || uiState.healthProgress.isRunning
+  val isAnyTaskRunning = isBusy || uiState.isVerifyingTop15 || uiState.isSpeedTesting
+  val canApply = visibleServers.isNotEmpty() || uiState.selectedServer != null
 
   if (showSourcesDialog) {
     SubscriptionSourcesDialog(
@@ -120,6 +129,15 @@ fun ServerListScreen(
     )
   }
 
+  val statusSummary = when {
+    uiState.isVerifyingTop15 && uiState.verifyStatusMessage.isNotBlank() -> uiState.verifyStatusMessage
+    uiState.isSpeedTesting && uiState.speedTestStatusMessage.isNotBlank() -> uiState.speedTestStatusMessage
+    isBusy -> uiState.fetchStatusMessage
+    uiState.verifyStatusMessage.isNotBlank() -> uiState.verifyStatusMessage
+    uiState.speedTestStatusMessage.isNotBlank() -> uiState.speedTestStatusMessage
+    else -> uiState.fetchStatusMessage
+  }
+
   Box(
     modifier = modifier
       .fillMaxSize()
@@ -130,29 +148,24 @@ fun ServerListScreen(
       modifier = Modifier
         .fillMaxSize()
         .widthIn(max = 760.dp)
-        .padding(horizontal = 18.dp),
+        .padding(horizontal = 16.dp),
     ) {
-      Spacer(modifier = Modifier.height(14.dp))
+      Spacer(modifier = Modifier.height(12.dp))
 
+      // Top bar: «Выбор региона», sources icon, and «Применить»
       Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
       ) {
-        Column(modifier = Modifier.weight(1f)) {
-          Text(
-            text = "Серверы",
-            style = MaterialTheme.typography.headlineMedium,
-            color = MaterialTheme.colorScheme.onBackground,
-          )
-          Text(
-            text = "VLESS/Reality • VMess • Trojan • SS • Hy2 • WG • OVPN",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-          )
-        }
+        Text(
+          text = "Выбор региона",
+          style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+          color = MaterialTheme.colorScheme.onBackground,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.weight(1f),
+        )
         IconButton(
           onClick = { showSourcesDialog = true },
           modifier = Modifier.testTag("manage_sources_button"),
@@ -163,84 +176,65 @@ fun ServerListScreen(
             tint = MaterialTheme.colorScheme.primary,
           )
         }
+        Button(
+          onClick = onApplyRegion,
+          enabled = canApply,
+          shape = RoundedCornerShape(12.dp),
+          contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+          modifier = Modifier.testTag("apply_region_button"),
+        ) {
+          Text(
+            text = "Применить",
+            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+            maxLines = 1,
+          )
+        }
       }
 
-      Spacer(modifier = Modifier.height(12.dp))
+      Spacer(modifier = Modifier.height(10.dp))
 
-      // Refresh & Live TCP ping progress panel
+      // Compact status & action bar
       Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.42f)),
       ) {
         Column(
           modifier = Modifier.padding(12.dp),
           verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-          ) {
-            Button(
-              onClick = onRefreshClick,
-              modifier = Modifier.testTag("refresh_servers_button"),
-              shape = RoundedCornerShape(12.dp),
-              colors = ButtonDefaults.buttonColors(
-                containerColor = if (isBusy) CoralAlert.copy(alpha = 0.2f) else MaterialTheme.colorScheme.primary,
-                contentColor = if (isBusy) CoralAlert else MaterialTheme.colorScheme.onPrimary,
-              ),
-            ) {
-              if (uiState.isFetching) {
-                CircularProgressIndicator(
-                  modifier = Modifier.size(16.dp),
-                  strokeWidth = 2.dp,
-                  color = CoralAlert,
-                )
-              } else {
-                Icon(
-                  imageVector = if (isBusy) Icons.Rounded.Stop else Icons.Rounded.Refresh,
-                  contentDescription = null,
-                  modifier = Modifier.size(18.dp),
-                )
-              }
-              Spacer(modifier = Modifier.width(6.dp))
-              Text(if (isBusy) "Остановить" else "Обновить списки")
-            }
+          Text(
+            text = statusSummary,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+          )
 
-            Column(modifier = Modifier.weight(1f)) {
-              Text(
-                text = uiState.fetchStatusMessage,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-              )
-            }
-          }
-
-          AnimatedVisibility(visible = isBusy && uiState.healthProgress.total > 0) {
-            val fraction = (uiState.healthProgress.checked.toFloat() / uiState.healthProgress.total.coerceAtLeast(1))
-              .coerceIn(0f, 1f)
-            LinearProgressIndicator(
-              progress = { fraction },
+          AnimatedVisibility(visible = isVpnActive) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
               modifier = Modifier
                 .fillMaxWidth()
-                .height(6.dp)
-                .clip(CircleShape)
-                .testTag("ping_progress_bar"),
-              color = EmeraldSignal,
-              trackColor = MaterialTheme.colorScheme.surface,
-            )
-          }
-
-          AnimatedVisibility(visible = uiState.errorMessage != null) {
-            Text(
-              text = uiState.errorMessage.orEmpty(),
-              style = MaterialTheme.typography.labelSmall,
-              color = CoralAlert,
-            )
+                .clip(RoundedCornerShape(8.dp))
+                .background(AmberPulse.copy(alpha = 0.12f))
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Info,
+                contentDescription = null,
+                tint = AmberPulse,
+                modifier = Modifier.size(16.dp),
+              )
+              Text(
+                text = "Отключите VPN, чтобы обновить или проверить серверы",
+                style = MaterialTheme.typography.labelSmall,
+                color = AmberPulse,
+                modifier = Modifier.weight(1f),
+              )
+            }
           }
 
           FlowRow(
@@ -248,16 +242,50 @@ fun ServerListScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
           ) {
+            Button(
+              onClick = onRefreshClick,
+              enabled = !isVpnActive || isBusy,
+              modifier = Modifier.testTag("refresh_servers_button"),
+              shape = RoundedCornerShape(10.dp),
+              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+              colors = ButtonDefaults.buttonColors(
+                containerColor = if (isBusy) CoralAlert.copy(alpha = 0.2f) else MaterialTheme.colorScheme.primary,
+                contentColor = if (isBusy) CoralAlert else MaterialTheme.colorScheme.onPrimary,
+              ),
+            ) {
+              if (uiState.isFetching) {
+                CircularProgressIndicator(
+                  modifier = Modifier.size(14.dp),
+                  strokeWidth = 2.dp,
+                  color = CoralAlert,
+                )
+              } else {
+                Icon(
+                  imageVector = if (isBusy) Icons.Rounded.Stop else Icons.Rounded.Refresh,
+                  contentDescription = null,
+                  modifier = Modifier.size(16.dp),
+                )
+              }
+              Spacer(modifier = Modifier.width(6.dp))
+              Text(
+                text = if (isBusy) "Стоп" else "Обновить списки",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+              )
+            }
+
             OutlinedButton(
               onClick = onVerifyTop15,
-              enabled = !isBusy && (visibleServers.isNotEmpty() || uiState.isVerifyingTop15),
+              enabled = uiState.isVerifyingTop15 || (!isVpnActive && !isBusy && visibleServers.isNotEmpty()),
               modifier = Modifier.testTag("verify_top15_button"),
               shape = RoundedCornerShape(10.dp),
-              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
               border = BorderStroke(
                 1.dp,
-                if (uiState.isVerifyingTop15) CoralAlert.copy(alpha = 0.6f)
-                else EmeraldSignal.copy(alpha = 0.55f),
+                when {
+                  uiState.isVerifyingTop15 -> CoralAlert.copy(alpha = 0.6f)
+                  !isVpnActive && !isBusy && visibleServers.isNotEmpty() -> EmeraldSignal.copy(alpha = 0.55f)
+                  else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
+                },
               ),
             ) {
               if (uiState.isVerifyingTop15) {
@@ -270,111 +298,110 @@ fun ServerListScreen(
                 Icon(
                   imageVector = Icons.Rounded.Verified,
                   contentDescription = null,
-                  tint = EmeraldSignal,
+                  tint = if (!isVpnActive && !isBusy && visibleServers.isNotEmpty()) {
+                    EmeraldSignal
+                  } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                  },
                   modifier = Modifier.size(16.dp),
                 )
               }
               Spacer(modifier = Modifier.width(6.dp))
               Text(
-                text = if (uiState.isVerifyingTop15) "Стоп проверку" else "Найти 100% рабочие (Топ-15)",
-                color = if (uiState.isVerifyingTop15) CoralAlert else EmeraldSignal,
+                text = if (uiState.isVerifyingTop15) "Стоп" else "Найти рабочие (Топ-15)",
+                color = when {
+                  uiState.isVerifyingTop15 -> CoralAlert
+                  !isVpnActive && !isBusy && visibleServers.isNotEmpty() -> EmeraldSignal
+                  else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                },
                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
               )
             }
 
-            OutlinedButton(
-              onClick = onRunSpeedTest,
-              enabled = !isBusy && (visibleServers.isNotEmpty() || uiState.isSpeedTesting),
-              modifier = Modifier.testTag("speed_test_top10_button"),
-              shape = RoundedCornerShape(10.dp),
-              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-              border = BorderStroke(
-                1.dp,
-                if (uiState.isSpeedTesting) CoralAlert.copy(alpha = 0.6f)
-                else ElectricCyan.copy(alpha = 0.5f),
-              ),
-            ) {
-              if (uiState.isSpeedTesting) {
-                CircularProgressIndicator(
-                  modifier = Modifier.size(14.dp),
-                  strokeWidth = 2.dp,
-                  color = CoralAlert,
-                )
-              } else {
-                Icon(
-                  imageVector = Icons.Rounded.Speed,
-                  contentDescription = null,
-                  tint = ElectricCyan,
-                  modifier = Modifier.size(16.dp),
-                )
-              }
-              Spacer(modifier = Modifier.width(6.dp))
-              Text(
-                text = if (uiState.isSpeedTesting) "Стоп тест" else "Тест скорости (Топ-10)",
-                color = if (uiState.isSpeedTesting) CoralAlert else ElectricCyan,
-                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-              )
-            }
-          }
-
-          AnimatedVisibility(visible = uiState.verifyStatusMessage.isNotBlank()) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-              Text(
-                text = uiState.verifyStatusMessage,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-              )
-              if (uiState.isVerifyingTop15 && uiState.verifyTotal > 0) {
-                LinearProgressIndicator(
-                  progress = {
-                    (uiState.verifyChecked.toFloat() / uiState.verifyTotal.coerceAtLeast(1))
-                      .coerceIn(0f, 1f)
-                  },
-                  modifier = Modifier
-                    .fillMaxWidth()
-                    .height(5.dp)
-                    .clip(CircleShape)
-                    .testTag("verify_progress_bar"),
-                  color = EmeraldSignal,
-                  trackColor = MaterialTheme.colorScheme.surface,
+            if (uiState.isSpeedTesting || visibleServers.any { it.verifyState == ServerVerifyState.VERIFIED }) {
+              OutlinedButton(
+                onClick = onRunSpeedTest,
+                enabled = uiState.isSpeedTesting || (!isVpnActive && !isBusy && visibleServers.isNotEmpty()),
+                modifier = Modifier.testTag("speed_test_top10_button"),
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                border = BorderStroke(
+                  1.dp,
+                  if (uiState.isSpeedTesting) CoralAlert.copy(alpha = 0.6f)
+                  else ElectricCyan.copy(alpha = 0.5f),
+                ),
+              ) {
+                if (uiState.isSpeedTesting) {
+                  CircularProgressIndicator(
+                    modifier = Modifier.size(14.dp),
+                    strokeWidth = 2.dp,
+                    color = CoralAlert,
+                  )
+                } else {
+                  Icon(
+                    imageVector = Icons.Rounded.Speed,
+                    contentDescription = null,
+                    tint = ElectricCyan,
+                    modifier = Modifier.size(16.dp),
+                  )
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                  text = if (uiState.isSpeedTesting) "Стоп" else "Тест скорости",
+                  color = if (uiState.isSpeedTesting) CoralAlert else ElectricCyan,
+                  style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                 )
               }
             }
           }
 
-          AnimatedVisibility(visible = uiState.speedTestStatusMessage.isNotBlank()) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-              Text(
-                text = uiState.speedTestStatusMessage,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-              )
-              if (uiState.isSpeedTesting && uiState.speedTestTotal > 0) {
-                LinearProgressIndicator(
-                  progress = {
-                    (uiState.speedTestChecked.toFloat() / uiState.speedTestTotal.coerceAtLeast(1))
-                      .coerceIn(0f, 1f)
-                  },
-                  modifier = Modifier
-                    .fillMaxWidth()
-                    .height(5.dp)
-                    .clip(CircleShape)
-                    .testTag("speed_test_progress_bar"),
-                  color = ElectricCyan,
-                  trackColor = MaterialTheme.colorScheme.surface,
-                )
-              }
+          AnimatedVisibility(visible = isAnyTaskRunning) {
+            val progressFraction = when {
+              isBusy && uiState.healthProgress.total > 0 ->
+                (uiState.healthProgress.checked.toFloat() / uiState.healthProgress.total.coerceAtLeast(1)).coerceIn(0f, 1f)
+              uiState.isVerifyingTop15 && uiState.verifyTotal > 0 ->
+                (uiState.verifyChecked.toFloat() / uiState.verifyTotal.coerceAtLeast(1)).coerceIn(0f, 1f)
+              uiState.isSpeedTesting && uiState.speedTestTotal > 0 ->
+                (uiState.speedTestChecked.toFloat() / uiState.speedTestTotal.coerceAtLeast(1)).coerceIn(0f, 1f)
+              else -> null
             }
+            if (progressFraction != null) {
+              LinearProgressIndicator(
+                progress = { progressFraction },
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .height(5.dp)
+                  .clip(CircleShape)
+                  .testTag("ping_progress_bar"),
+                color = if (uiState.isSpeedTesting) ElectricCyan else EmeraldSignal,
+                trackColor = MaterialTheme.colorScheme.surface,
+              )
+            } else {
+              LinearProgressIndicator(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .height(5.dp)
+                  .clip(CircleShape)
+                  .testTag("ping_progress_bar"),
+                color = EmeraldSignal,
+                trackColor = MaterialTheme.colorScheme.surface,
+              )
+            }
+          }
+
+          AnimatedVisibility(visible = uiState.errorMessage != null) {
+            Text(
+              text = uiState.errorMessage.orEmpty(),
+              style = MaterialTheme.typography.labelSmall,
+              color = CoralAlert,
+            )
           }
         }
       }
 
       Spacer(modifier = Modifier.height(10.dp))
 
+      // Search input
       OutlinedTextField(
         value = uiState.searchQuery,
         onValueChange = onSearchQueryChange,
@@ -387,52 +414,59 @@ fun ServerListScreen(
           Icon(imageVector = Icons.Rounded.Search, contentDescription = null)
         },
         placeholder = {
-          Text("Поиск страны, хоста или протокола…")
+          Text("Поиск страны или кода…")
         },
       )
 
-      Spacer(modifier = Modifier.height(8.dp))
+      Spacer(modifier = Modifier.height(10.dp))
 
-      LazyRow(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        modifier = Modifier.fillMaxWidth(),
+      LazyColumn(
+        modifier = Modifier
+          .weight(1f)
+          .testTag("servers_lazy_column"),
+        contentPadding = PaddingValues(bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
       ) {
-        items(ProtocolFilter.entries) { filter ->
-          val selected = uiState.selectedFilter == filter
-          FilterChip(
-            selected = selected,
-            onClick = { onSelectFilter(filter) },
-            label = { Text(filter.label) },
-            modifier = Modifier.testTag("filter_chip_${filter.name.lowercase()}"),
+        // First item: «Самый быстрый регион» (Psiphon style)
+        item(key = "auto_fastest") {
+          AutoFastestRegionRow(
+            bestServer = uiState.bestForeignServer,
+            isSelected = uiState.isAutoFastestSelected,
+            onClick = onSelectAutoFastest,
           )
         }
-      }
 
-      Spacer(modifier = Modifier.height(8.dp))
+        if (regionGroups.isEmpty()) {
+          item(key = "empty_state") {
+            EmptyServersState(
+              isBusy = isBusy,
+              isVpnActive = isVpnActive,
+              hasChecked = uiState.healthProgress.total > 0 || uiState.lastUpdatedMillis != null,
+              onRefreshClick = onRefreshClick,
+              modifier = Modifier.padding(top = 24.dp),
+            )
+          }
+        } else {
+          items(regionGroups, key = { it.countryCode }) { group ->
+            val isExpanded = group.countryCode in expandedCountries
+            val isCountrySelected = !uiState.isAutoFastestSelected &&
+              uiState.selectedServer?.countryCode.equals(group.countryCode, ignoreCase = true)
 
-      if (visibleServers.isEmpty()) {
-        EmptyServersState(
-          isBusy = isBusy,
-          hasChecked = uiState.healthProgress.total > 0 || uiState.lastUpdatedMillis != null,
-          onRefreshClick = onRefreshClick,
-          modifier = Modifier.weight(1f),
-        )
-      } else {
-        LazyColumn(
-          modifier = Modifier
-            .weight(1f)
-            .testTag("servers_lazy_column"),
-          contentPadding = PaddingValues(bottom = 16.dp),
-          verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-          items(visibleServers, key = { it.id }) { server ->
-            val isSelected = uiState.selectedServer?.id == server.id
-            ServerCard(
-              server = server,
-              isSelected = isSelected,
-              onSelect = { onSelectServer(server) },
-              onConnect = { onConnectServer(server) },
-              onPreviewConfig = { previewServer = server },
+            RegionGroupCard(
+              group = group,
+              isSelected = isCountrySelected,
+              selectedServerId = if (!uiState.isAutoFastestSelected) uiState.selectedServer?.id else null,
+              isExpanded = isExpanded,
+              onSelectGroup = { onSelectRegionGroup(group) },
+              onToggleExpand = {
+                expandedCountries = if (isExpanded) {
+                  expandedCountries - group.countryCode
+                } else {
+                  expandedCountries + group.countryCode
+                }
+              },
+              onSelectSubServer = onSelectServer,
+              onPreviewConfig = { previewServer = it },
             )
           }
         }
@@ -442,330 +476,345 @@ fun ServerListScreen(
 }
 
 @Composable
-private fun ServerCard(
-  server: VpnServer,
+private fun AutoFastestRegionRow(
+  bestServer: VpnServer?,
   isSelected: Boolean,
-  onSelect: () -> Unit,
-  onConnect: () -> Unit,
-  onPreviewConfig: () -> Unit,
+  onClick: () -> Unit,
 ) {
-  val pingMs = server.pingMs
-  val pingColor = when {
-    pingMs == null -> MaterialTheme.colorScheme.onSurfaceVariant
-    pingMs < 100L -> EmeraldSignal
-    pingMs <= 250L -> AmberPulse
-    else -> CoralAlert
-  }
-  val protoColor = when (server.protocol) {
-    VpnProtocol.VLESS -> ElectricCyan
-    VpnProtocol.HYSTERIA2 -> ChampagneAccent
-    VpnProtocol.TROJAN -> EmeraldSignal
-    VpnProtocol.VMESS -> Color(0xFF90CAF9)
-    VpnProtocol.SHADOWSOCKS -> Color(0xFFC5A3FF)
-    VpnProtocol.WIREGUARD -> Color(0xFF64DFDF)
-    VpnProtocol.OPENVPN -> AmberPulse
+  val subtitle = when {
+    bestServer == null -> "Автовыбор лучшего зарубежного узла"
+    bestServer.verifyState == ServerVerifyState.VERIFIED -> {
+      val ping = bestServer.verifiedPingMs ?: bestServer.pingMs
+      val country = GeoIpResolver.countryNameRu(bestServer.countryCode)
+      if (ping != null) "✓ $ping мс • $country" else "✓ Проверен • $country"
+    }
+    else -> {
+      val ping = bestServer.pingMs
+      val country = GeoIpResolver.countryNameRu(bestServer.countryCode)
+      if (ping != null) "$ping мс • $country" else country
+    }
   }
 
   Card(
     modifier = Modifier
       .fillMaxWidth()
-      .minimumInteractiveComponentSize()
-      .testTag("server_card_${server.id}")
+      .testTag("auto_fastest_region_row")
       .clip(MaterialTheme.shapes.medium)
-      .clickable(onClick = onSelect),
+      .clickable(onClick = onClick),
     shape = MaterialTheme.shapes.medium,
     colors = CardDefaults.cardColors(
       containerColor = if (isSelected) {
-        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.50f)
+        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.52f)
       } else {
         MaterialTheme.colorScheme.surfaceContainer
       },
     ),
     border = BorderStroke(
       width = if (isSelected) 1.5.dp else 1.dp,
-      color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.45f),
+      color = if (isSelected) {
+        MaterialTheme.colorScheme.primary
+      } else {
+        MaterialTheme.colorScheme.outline.copy(alpha = 0.42f)
+      },
     ),
   ) {
-    Column(
-      modifier = Modifier.padding(12.dp),
-      verticalArrangement = Arrangement.spacedBy(8.dp),
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 14.dp, vertical = 12.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+      Box(
+        modifier = Modifier
+          .size(38.dp)
+          .clip(CircleShape)
+          .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
+        contentAlignment = Alignment.Center,
+      ) {
+        Icon(
+          imageVector = Icons.Rounded.Public,
+          contentDescription = null,
+          tint = MaterialTheme.colorScheme.primary,
+          modifier = Modifier.size(22.dp),
+        )
+      }
+
+      Column(modifier = Modifier.weight(1f)) {
+        Text(
+          text = "Самый быстрый регион",
+          style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+          color = MaterialTheme.colorScheme.onSurface,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+          text = subtitle,
+          style = MaterialTheme.typography.labelSmall,
+          color = if (bestServer?.verifyState == ServerVerifyState.VERIFIED) {
+            EmeraldSignal
+          } else {
+            MaterialTheme.colorScheme.onSurfaceVariant
+          },
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+
+      if (isSelected) {
+        Icon(
+          imageVector = Icons.Rounded.CheckCircle,
+          contentDescription = "Выбран самый быстрый регион",
+          tint = MaterialTheme.colorScheme.primary,
+          modifier = Modifier.size(22.dp),
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun RegionGroupCard(
+  group: RegionGroup,
+  isSelected: Boolean,
+  selectedServerId: String?,
+  isExpanded: Boolean,
+  onSelectGroup: () -> Unit,
+  onToggleExpand: () -> Unit,
+  onSelectSubServer: (VpnServer) -> Unit,
+  onPreviewConfig: (VpnServer) -> Unit,
+) {
+  val bestLatency = group.bestLatencyMs
+
+  Card(
+    modifier = Modifier
+      .fillMaxWidth()
+      .testTag("region_group_${group.countryCode}"),
+    shape = MaterialTheme.shapes.medium,
+    colors = CardDefaults.cardColors(
+      containerColor = if (isSelected) {
+        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f)
+      } else {
+        MaterialTheme.colorScheme.surfaceContainer
+      },
+    ),
+    border = BorderStroke(
+      width = if (isSelected) 1.5.dp else 1.dp,
+      color = if (isSelected) {
+        MaterialTheme.colorScheme.primary
+      } else {
+        MaterialTheme.colorScheme.outline.copy(alpha = 0.38f)
+      },
+    ),
+  ) {
+    Column(modifier = Modifier.fillMaxWidth()) {
       Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+          .fillMaxWidth()
+          .clickable(onClick = onSelectGroup)
+          .padding(start = 14.dp, top = 6.dp, bottom = 6.dp, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        // Country flag + ISO code circle
         Box(
           modifier = Modifier
-            .size(44.dp)
+            .size(36.dp)
             .clip(CircleShape)
             .background(MaterialTheme.colorScheme.surface),
           contentAlignment = Alignment.Center,
         ) {
           Text(
-            text = server.countryFlag,
-            style = MaterialTheme.typography.titleLarge,
+            text = group.countryFlag,
+            style = MaterialTheme.typography.titleMedium,
           )
         }
+
         Spacer(modifier = Modifier.width(12.dp))
+
         Column(modifier = Modifier.weight(1f)) {
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-          ) {
-            Text(
-              text = server.name,
-              style = MaterialTheme.typography.titleMedium,
-              color = MaterialTheme.colorScheme.onSurface,
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis,
-              modifier = Modifier.weight(1f, fill = false),
-            )
-            if (isSelected) {
-              Icon(
-                imageVector = Icons.Rounded.CheckCircle,
-                contentDescription = "Выбрано",
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(16.dp),
-              )
-            }
-          }
           Text(
-            text = "${server.countryCode} • ${server.host}:${server.port}",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            text = group.countryNameRu,
+            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium),
+            color = MaterialTheme.colorScheme.onSurface,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
           )
-          Spacer(modifier = Modifier.height(4.dp))
-          Row(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
+          Text(
+            text = "${group.countryCode} • ${group.servers.size} ${pluralizeNodes(group.servers.size)}",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+          )
+        }
+
+        // Compact right latency / verified badge
+        if (group.hasVerified) {
+          val verifiedMs = group.bestServer.verifiedPingMs ?: bestLatency
+          Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = EmeraldSignal.copy(alpha = 0.14f),
+            border = BorderStroke(1.dp, EmeraldSignal.copy(alpha = 0.48f)),
           ) {
-            Surface(
-              shape = RoundedCornerShape(6.dp),
-              color = protoColor.copy(alpha = 0.14f),
-              border = BorderStroke(1.dp, protoColor.copy(alpha = 0.35f)),
-            ) {
-              Text(
-                text = server.protocolBadge,
-                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                color = protoColor,
-                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-              )
-            }
-            if (server.isRuRelay || server.countryCode.equals("RU", ignoreCase = true)) {
-              Surface(
-                shape = RoundedCornerShape(6.dp),
-                color = CoralAlert.copy(alpha = 0.14f),
-                border = BorderStroke(1.dp, CoralAlert.copy(alpha = 0.45f)),
-                modifier = Modifier.testTag("server_ru_relay_badge_${server.id}"),
-              ) {
-                Text(
-                  text = "РФ / Релей",
-                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                  color = CoralAlert,
-                  modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                )
-              }
-            }
-          }
-        }
-
-        Spacer(modifier = Modifier.width(8.dp))
-
-        // Verification status, TCP ping & real download speed badges
-        Column(
-          horizontalAlignment = Alignment.End,
-          verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-          when (server.verifyState) {
-            ServerVerifyState.VERIFIED -> {
-              Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = EmeraldSignal.copy(alpha = 0.16f),
-                border = BorderStroke(1.dp, EmeraldSignal.copy(alpha = 0.55f)),
-                modifier = Modifier.testTag("server_verified_badge_${server.id}"),
-              ) {
-                Text(
-                  text = "✓ Проверен (${server.verifiedPingMs ?: pingMs ?: 0} мс)",
-                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                  color = EmeraldSignal,
-                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                )
-              }
-            }
-            ServerVerifyState.CHECKING -> {
-              Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = ElectricCyan.copy(alpha = 0.14f),
-                border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.45f)),
-                modifier = Modifier.testTag("server_checking_badge_${server.id}"),
-              ) {
-                Row(
-                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                  CircularProgressIndicator(
-                    modifier = Modifier.size(10.dp),
-                    strokeWidth = 1.5.dp,
-                    color = ElectricCyan,
-                  )
-                  Text(
-                    text = "Проверка…",
-                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                    color = ElectricCyan,
-                  )
-                }
-              }
-            }
-            ServerVerifyState.TIMEOUT -> {
-              Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.12f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
-                modifier = Modifier.testTag("server_timeout_badge_${server.id}"),
-              ) {
-                Text(
-                  text = "Таймаут",
-                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                  color = MaterialTheme.colorScheme.onSurfaceVariant,
-                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                )
-              }
-            }
-            ServerVerifyState.UNCHECKED -> {
-              Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = pingColor.copy(alpha = 0.14f),
-                border = BorderStroke(1.dp, pingColor.copy(alpha = 0.45f)),
-                modifier = Modifier.testTag("server_ping_badge_${server.id}"),
-              ) {
-                Text(
-                  text = when {
-                    pingMs != null -> "TCP: $pingMs мс"
-                    server.protocol == VpnProtocol.HYSTERIA2 -> "UDP • Hy2"
-                    server.protocol == VpnProtocol.WIREGUARD -> "UDP • WG"
-                    else -> "—"
-                  },
-                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                  color = pingColor,
-                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                )
-              }
-            }
-          }
-
-          if (server.verifyState != ServerVerifyState.UNCHECKED && pingMs != null) {
             Text(
-              text = "TCP: $pingMs мс",
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              text = if (verifiedMs != null) "✓ $verifiedMs мс" else "✓ ОК",
+              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+              color = EmeraldSignal,
+              modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
             )
           }
-
-          when {
-            server.isSpeedTesting -> {
-              Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = ElectricCyan.copy(alpha = 0.14f),
-                border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.4f)),
-              ) {
-                Row(
-                  modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                  CircularProgressIndicator(
-                    modifier = Modifier.size(10.dp),
-                    strokeWidth = 1.5.dp,
-                    color = ElectricCyan,
-                  )
-                  Text(
-                    text = "Тест…",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = ElectricCyan,
-                  )
-                }
-              }
-            }
-            server.downloadMbps != null -> {
-              val mbps = server.downloadMbps
-              val speedColor = when {
-                mbps >= 20.0 -> EmeraldSignal
-                mbps >= 5.0 -> AmberPulse
-                else -> CoralAlert
-              }
-              Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = speedColor.copy(alpha = 0.14f),
-                border = BorderStroke(1.dp, speedColor.copy(alpha = 0.45f)),
-                modifier = Modifier.testTag("server_speed_badge_${server.id}"),
-              ) {
-                Text(
-                  text = String.format(Locale.US, "%.1f Мбит/с", mbps),
-                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                  color = speedColor,
-                  modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                )
-              }
-            }
-          }
-        }
-      }
-
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-      ) {
-        Surface(
-          modifier = Modifier
-            .minimumInteractiveComponentSize()
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onPreviewConfig)
-            .testTag("server_config_button_${server.id}"),
-          shape = RoundedCornerShape(10.dp),
-          color = MaterialTheme.colorScheme.surface,
-          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)),
-        ) {
-          Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-          ) {
-            Icon(
-              imageVector = Icons.Rounded.Code,
-              contentDescription = "Показать конфиг",
-              tint = MaterialTheme.colorScheme.onSurfaceVariant,
-              modifier = Modifier.size(16.dp),
-            )
-            Text(
-              text = if (server.protocol == VpnProtocol.OPENVPN) ".ovpn" else "JSON",
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-          }
+        } else if (bestLatency != null) {
+          Text(
+            text = "$bestLatency мс",
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+            color = when {
+              bestLatency < 100L -> EmeraldSignal
+              bestLatency <= 250L -> AmberPulse
+              else -> MaterialTheme.colorScheme.onSurfaceVariant
+            },
+          )
         }
 
-        Spacer(modifier = Modifier.weight(1f))
+        if (isSelected) {
+          Spacer(modifier = Modifier.width(6.dp))
+          Icon(
+            imageVector = Icons.Rounded.CheckCircle,
+            contentDescription = "Выбран регион ${group.countryNameRu}",
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(20.dp),
+          )
+        }
 
-        Button(
-          onClick = onConnect,
-          modifier = Modifier.testTag("connect_server_button_${server.id}"),
-          shape = RoundedCornerShape(10.dp),
-          contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+        IconButton(
+          onClick = onToggleExpand,
+          modifier = Modifier.testTag("expand_region_${group.countryCode}"),
         ) {
           Icon(
-            imageVector = Icons.Rounded.PowerSettingsNew,
-            contentDescription = null,
-            modifier = Modifier.size(16.dp),
+            imageVector = if (isExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+            contentDescription = if (isExpanded) "Свернуть список узлов" else "Показать узлы региона",
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
           )
-          Spacer(modifier = Modifier.width(6.dp))
-          Text("Подключить")
         }
       }
+
+      AnimatedVisibility(visible = isExpanded) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+          HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+          group.servers.forEachIndexed { index, server ->
+            val isSubSelected = selectedServerId == server.id
+            SubServerRow(
+              label = "${group.countryNameRu} #${index + 1}",
+              server = server,
+              isSelected = isSubSelected,
+              onSelect = { onSelectSubServer(server) },
+              onPreviewConfig = { onPreviewConfig(server) },
+            )
+            if (index < group.servers.lastIndex) {
+              HorizontalDivider(
+                modifier = Modifier.padding(horizontal = 14.dp),
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.14f),
+              )
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun SubServerRow(
+  label: String,
+  server: VpnServer,
+  isSelected: Boolean,
+  onSelect: () -> Unit,
+  onPreviewConfig: () -> Unit,
+) {
+  val latencyText = when {
+    server.verifiedPingMs != null -> "${server.verifiedPingMs} мс"
+    server.pingMs != null -> "${server.pingMs} мс"
+    server.protocol == VpnProtocol.HYSTERIA2 -> "UDP"
+    server.protocol == VpnProtocol.WIREGUARD -> "UDP"
+    else -> "—"
+  }
+  val speedSuffix = server.downloadMbps?.let {
+    " • " + String.format(Locale.US, "%.1f Мбит/с", it)
+  }.orEmpty()
+
+  val statusColor = when (server.verifyState) {
+    ServerVerifyState.VERIFIED -> EmeraldSignal
+    ServerVerifyState.CHECKING -> ElectricCyan
+    ServerVerifyState.TIMEOUT -> MaterialTheme.colorScheme.onSurfaceVariant
+    ServerVerifyState.UNCHECKED -> MaterialTheme.colorScheme.onSurfaceVariant
+  }
+  val statusText = when (server.verifyState) {
+    ServerVerifyState.VERIFIED -> "Проверен"
+    ServerVerifyState.CHECKING -> "Проверка…"
+    ServerVerifyState.TIMEOUT -> "Таймаут"
+    ServerVerifyState.UNCHECKED -> "TCP"
+  }
+
+  Row(
+    modifier = Modifier
+      .fillMaxWidth()
+      .background(
+        if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.10f)
+        else MaterialTheme.colorScheme.surfaceContainer,
+      )
+      .clickable(onClick = onSelect)
+      .testTag("server_card_${server.id}")
+      .padding(start = 20.dp, top = 6.dp, bottom = 6.dp, end = 4.dp),
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Column(modifier = Modifier.weight(1f)) {
+      Text(
+        text = "$label (${server.protocolBadge} • $latencyText$speedSuffix)",
+        style = MaterialTheme.typography.bodySmall.copy(
+          fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+        ),
+        color = MaterialTheme.colorScheme.onSurface,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+      Text(
+        text = "${server.host}:${server.port}",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+    }
+
+    Surface(
+      shape = RoundedCornerShape(6.dp),
+      color = statusColor.copy(alpha = 0.12f),
+    ) {
+      Text(
+        text = statusText,
+        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+        color = statusColor,
+        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+      )
+    }
+
+    if (isSelected) {
+      Spacer(modifier = Modifier.width(6.dp))
+      Icon(
+        imageVector = Icons.Rounded.CheckCircle,
+        contentDescription = "Выбран узел",
+        tint = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.size(18.dp),
+      )
+    }
+
+    IconButton(
+      onClick = onPreviewConfig,
+      modifier = Modifier.testTag("server_config_button_${server.id}"),
+    ) {
+      Icon(
+        imageVector = Icons.Rounded.Code,
+        contentDescription = "Показать конфиг",
+        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.size(18.dp),
+      )
     }
   }
 }
@@ -773,6 +822,7 @@ private fun ServerCard(
 @Composable
 private fun EmptyServersState(
   isBusy: Boolean,
+  isVpnActive: Boolean,
   hasChecked: Boolean,
   onRefreshClick: () -> Unit,
   modifier: Modifier = Modifier,
@@ -791,13 +841,13 @@ private fun EmptyServersState(
         imageVector = Icons.Rounded.Lan,
         contentDescription = null,
         tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f),
-        modifier = Modifier.size(52.dp),
+        modifier = Modifier.size(48.dp),
       )
       Text(
         text = when {
-          isBusy -> "Выполняется загрузка и проверка TCP-доступа…"
-          hasChecked -> "Под выбранный фильтр нет доступных серверов"
-          else -> "Список серверов пока пуст"
+          isBusy -> "Загрузка и проверка серверов…"
+          hasChecked -> "Под выбранный поиск нет доступных стран"
+          else -> "Список регионов пока пуст"
         },
         style = MaterialTheme.typography.titleMedium,
         color = MaterialTheme.colorScheme.onSurface,
@@ -805,15 +855,15 @@ private fun EmptyServersState(
       )
       Text(
         text = if (hasChecked) {
-          "Попробуйте выбрать «Все» или обновить списки подписок."
+          "Очистите строку поиска или обновите списки подписок."
         } else {
-          "Нажмите «Обновить списки», чтобы автоматически загрузить и пропинговать рабочие узлы."
+          "Нажмите «Обновить списки», чтобы загрузить зарубежные серверы и сгруппировать их по странам."
         },
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         textAlign = TextAlign.Center,
       )
-      if (!isBusy) {
+      if (!isBusy && !isVpnActive) {
         Button(
           onClick = onRefreshClick,
           shape = MaterialTheme.shapes.medium,
@@ -828,5 +878,16 @@ private fun EmptyServersState(
         }
       }
     }
+  }
+}
+
+private fun pluralizeNodes(count: Int): String {
+  val mod100 = count % 100
+  val mod10 = count % 10
+  return when {
+    mod100 in 11..14 -> "узлов"
+    mod10 == 1 -> "узел"
+    mod10 in 2..4 -> "узла"
+    else -> "узлов"
   }
 }

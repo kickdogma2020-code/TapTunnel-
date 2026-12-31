@@ -4,12 +4,14 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.model.LogLevel
+import com.example.servers.data.GeoIpResolver
 import com.example.servers.data.ServerHealthChecker
 import com.example.servers.data.ServerRepository
 import com.example.servers.data.SpeedTestManager
 import com.example.servers.data.SubscriptionPreferencesRepository
 import com.example.servers.model.HealthCheckProgress
 import com.example.servers.model.ProtocolFilter
+import com.example.servers.model.RegionGroup
 import com.example.servers.model.ServerListUiState
 import com.example.servers.model.ServerVerifyState
 import com.example.servers.model.VpnProtocol
@@ -121,7 +123,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
           LogLevel.INFO,
         )
 
-        val liveServers = healthChecker.checkServers(
+        val tcpAliveServers = healthChecker.checkServers(
           servers = result.servers,
           onStageMessage = { stageText ->
             _uiState.update { state -> state.copy(fetchStatusMessage = stageText) }
@@ -132,13 +134,16 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
               allCheckedServers = snapshot,
               healthProgress = progress,
               fetchStatusMessage = if (!progress.isRunning) {
-                "Готово: живых по TCP ${progress.alive} из ${progress.total}. Нажмите «Топ-15» для проверки канала."
+                "Определение стран для ${progress.alive} живых серверов…"
               } else {
                 state.fetchStatusMessage
               },
             )
           }
         }
+
+        val liveServers = GeoIpResolver.resolveUnknownCountries(tcpAliveServers)
+        val regionCount = liveServers.map { it.countryCode.uppercase() }.distinct().size
 
         _uiState.update { state ->
           val currentSelectedId = state.selectedServer?.id
@@ -148,23 +153,27 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
               SingBoxConfigBuilder.isConfigSupported(it)
           }
           val updatedSelected = when {
+            state.isAutoFastestSelected -> fallbackForeign ?: matchingSelected ?: state.selectedServer
             matchingSelected != null && !matchingSelected.isRuRelay -> matchingSelected
-            state.selectedServer != null && !state.selectedServer.isRuRelay -> state.selectedServer
             else -> fallbackForeign ?: state.selectedServer
           }
           state.copy(
             allCheckedServers = liveServers,
             selectedServer = updatedSelected,
             lastUpdatedMillis = System.currentTimeMillis(),
+            fetchStatusMessage = if (liveServers.isNotEmpty()) {
+              "Найдено ${liveServers.size} серверов в $regionCount странах. Нажмите «Найти рабочие (Топ-15)»."
+            } else {
+              "Ни один сервер не ответил по TCP за 1.2 сек."
+            },
             errorMessage = if (liveServers.isEmpty()) {
               "Ни один сервер не ответил по TCP за 1.2 сек. Проверьте сеть или источники."
             } else null,
           )
         }
 
-        val foreignCount = liveServers.count { !it.isRuRelay && !it.countryCode.equals("RU", true) }
         TunnelStateHolder.addLog(
-          "Быстрый TCP-фильтр завершён: показано ${liveServers.size} узлов (зарубежных: $foreignCount)",
+          "Быстрый TCP-фильтр + GeoIP завершены: ${liveServers.size} серверов в $regionCount странах",
           if (liveServers.isNotEmpty()) LogLevel.INFO else LogLevel.WARN,
         )
       } catch (_: CancellationException) {
@@ -198,10 +207,11 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   /**
    * Stage 2 (on-demand): strictly sequential HTTP 204 / `api.ipify.org` check for the Top-15
    * foreign sing-box nodes (1 server at a time, 5s timeout per node, 300 ms cooldown after
-   * closing each `libbox` instance). Never removes timed-out servers from the visible list.
+   * closing each `libbox` instance). Stops early as soon as [stopAtVerifiedCount] (default `5`)
+   * working servers are found. Never removes timed-out servers from the visible list.
    */
   fun verifyTop15Servers(
-    stopOnFirstVerified: Boolean = false,
+    stopAtVerifiedCount: Int = TARGET_VERIFIED_COUNT,
     onFirstVerified: ((VpnServer) -> Unit)? = null,
   ) {
     if (verifyJob?.isActive == true) {
@@ -234,6 +244,8 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
       return
     }
 
+    val targetCount = stopAtVerifiedCount.coerceAtLeast(1)
+
     verifyJob = viewModelScope.launch {
       speedTestManager.resetErrorLogBudget()
       _uiState.update {
@@ -241,12 +253,12 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
           isVerifyingTop15 = true,
           verifyChecked = 0,
           verifyTotal = candidates.size,
-          verifyStatusMessage = "Последовательная проверка канала: 0/${candidates.size}…",
+          verifyStatusMessage = "Проверка канала (цель: $targetCount рабочих): 0/${candidates.size}…",
         )
       }
 
       TunnelStateHolder.addLog(
-        "Последовательная проверка Топ-${candidates.size} (generate_204 / api.ipify.org, 5 сек/узел, пауза 300 мс)",
+        "Последовательная проверка Топ-${candidates.size} (цель: $targetCount, generate_204 / api.ipify.org, 5 сек/узел)",
         LogLevel.INFO,
       )
 
@@ -257,7 +269,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
         for ((index, candidate) in candidates.withIndex()) {
           _uiState.update { state ->
             state.copy(
-              verifyStatusMessage = "Проверка ${index + 1}/${candidates.size}: ${candidate.countryFlag} ${candidate.name}…",
+              verifyStatusMessage = "Проверка ${index + 1}/${candidates.size} (найдено $verifiedCount/$targetCount): ${candidate.countryFlag} ${GeoIpResolver.countryNameRu(candidate.countryCode)}",
               allCheckedServers = state.allCheckedServers.map { s ->
                 if (s.id == candidate.id) s.copy(verifyState = ServerVerifyState.CHECKING) else s
               },
@@ -289,7 +301,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
             }
             val currentSel = state.selectedServer
             val matchedSel = currentSel?.let { sel -> updatedList.firstOrNull { it.id == sel.id } ?: sel }
-            val promotedSel = if (passed && (matchedSel == null || matchedSel.verifyState != ServerVerifyState.VERIFIED || matchedSel.isRuRelay)) {
+            val promotedSel = if (passed && (state.isAutoFastestSelected || matchedSel == null || matchedSel.verifyState != ServerVerifyState.VERIFIED || matchedSel.isRuRelay)) {
               verifiedServerSnapshot ?: matchedSel
             } else {
               matchedSel
@@ -298,12 +310,12 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
               allCheckedServers = updatedList,
               selectedServer = promotedSel,
               verifyChecked = checkedCount,
-              verifyStatusMessage = "Проверено $checkedCount/${candidates.size}, рабочих: $verifiedCount",
+              verifyStatusMessage = "Проверено $checkedCount/${candidates.size}, рабочих: $verifiedCount/$targetCount",
             )
           }
 
           TunnelStateHolder.addLog(
-            "Канал [${checkedCount}/${candidates.size}] ${candidate.name}: " +
+            "Канал [${checkedCount}/${candidates.size}] ${GeoIpResolver.countryNameRu(candidate.countryCode)} (${candidate.name}): " +
               if (passed) "✓ Проверен ($latency мс)" else "Таймаут (оставлен в списке)",
             if (passed) LogLevel.INFO else LogLevel.WARN,
           )
@@ -313,15 +325,20 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
             val srv = verifiedServerSnapshot
             viewModelScope.launch { prefsRepository.saveSelectedServer(srv) }
             onFirstVerified?.invoke(srv)
-            if (stopOnFirstVerified) {
-              _uiState.update { state ->
-                state.copy(
-                  isVerifyingTop15 = false,
-                  verifyStatusMessage = "Найден рабочий сервер: ${srv.countryFlag} ${srv.name} ($latency мс)",
-                )
-              }
-              return@launch
+          }
+
+          if (verifiedCount >= targetCount) {
+            _uiState.update { state ->
+              state.copy(
+                isVerifyingTop15 = false,
+                verifyStatusMessage = "Готово! Найдено $verifiedCount рабочих серверов (подняты наверх списка).",
+              )
             }
+            TunnelStateHolder.addLog(
+              "Остановка проверки: достигнута цель — $verifiedCount рабочих серверов из $checkedCount проверенных",
+              LogLevel.INFO,
+            )
+            return@launch
           }
         }
 
@@ -346,7 +363,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
                 s
               }
             },
-            verifyStatusMessage = "Проверка Топ-15 остановлена (рабочих: $verifiedCount)",
+            verifyStatusMessage = "Проверка остановлена (рабочих: $verifiedCount)",
           )
         }
       }
@@ -485,14 +502,39 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   }
 
   fun selectServer(server: VpnServer) {
-    _uiState.update { it.copy(selectedServer = server) }
+    _uiState.update { it.copy(selectedServer = server, isAutoFastestSelected = false) }
     viewModelScope.launch {
       prefsRepository.saveSelectedServer(server)
     }
     TunnelStateHolder.addLog(
-      "Выбран сервер: ${server.countryFlag} ${server.name} (${server.protocolBadge}, ${server.host}:${server.port})",
+      "Выбран сервер: ${server.countryFlag} ${GeoIpResolver.countryNameRu(server.countryCode)} — ${server.name} (${server.protocolBadge})",
       LogLevel.INFO,
     )
+  }
+
+  fun selectRegionGroup(group: RegionGroup): VpnServer {
+    val best = group.bestServer
+    selectServer(best)
+    return best
+  }
+
+  fun selectAutoFastestRegion(): VpnServer? {
+    val best = _uiState.value.bestForeignServer
+    _uiState.update { it.copy(selectedServer = best, isAutoFastestSelected = true) }
+    viewModelScope.launch {
+      prefsRepository.saveSelectedServer(best)
+    }
+    if (best != null) {
+      TunnelStateHolder.addLog(
+        "Выбран «Самый быстрый регион»: ${best.countryFlag} ${GeoIpResolver.countryNameRu(best.countryCode)} (${best.verifiedPingMs ?: best.pingMs ?: "—"} мс)",
+        LogLevel.INFO,
+      )
+    }
+    return best
+  }
+
+  companion object {
+    const val TARGET_VERIFIED_COUNT = 5
   }
 
   fun addCustomSubscriptionUrl(rawUrl: String): String? {

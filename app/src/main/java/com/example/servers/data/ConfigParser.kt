@@ -30,6 +30,26 @@ object ConfigParser {
   )
 
   private val ovpnRemoteRegex = Regex("""^remote\s+([^\s]+)\s+(\d+)""", RegexOption.MULTILINE)
+  private val chineseCharRegex = Regex("""[\u4e00-\u9fff]""")
+
+  /**
+   * Returns `true` when [name] contains CJK Unified Ideographs (Chinese relay labels).
+   */
+  fun isChineseLabel(name: String): Boolean = chineseCharRegex.containsMatchIn(name)
+
+  /**
+   * Returns `true` for Cloudflare anycast IPv4 ranges `104.16.0.0/12` (`104.16.*`–`104.31.*`)
+   * and `172.64.0.0/13` (`172.64.*`–`172.71.*`).
+   */
+  fun isCloudflareIpv4(host: String): Boolean {
+    val parts = host.trim().split('.')
+    if (parts.size != 4) return false
+    val octets = parts.map { it.toIntOrNull() ?: return false }
+    if (octets.any { it !in 0..255 }) return false
+    val a = octets[0]
+    val b = octets[1]
+    return (a == 104 && b in 16..31) || (a == 172 && b in 64..71)
+  }
 
   /**
    * Parses raw subscription text (plain URI lines or Base64-encoded subscription list)
@@ -113,7 +133,7 @@ object ConfigParser {
   fun parseLine(rawLine: String, sourceLabel: String = ""): VpnServer? {
     val line = rawLine.trim()
     val lower = line.lowercase()
-    return when {
+    val parsed = when {
       lower.startsWith("vless://") -> parseVless(line, sourceLabel)
       lower.startsWith("vmess://") -> parseVmess(line, sourceLabel)
       lower.startsWith("trojan://") -> parseTrojan(line, sourceLabel)
@@ -121,7 +141,13 @@ object ConfigParser {
       lower.startsWith("hy2://") || lower.startsWith("hysteria2://") -> parseHysteria2(line, sourceLabel)
       lower.startsWith("wireguard://") || lower.startsWith("wg://") -> parseWireGuard(line, sourceLabel)
       else -> null
-    }
+    } ?: return null
+
+    // Drop Chinese CDN relays, Russian servers, and Cloudflare non-Reality dummy nodes
+    if (isChineseLabel(parsed.name)) return null
+    if (parsed.isRuRelay || parsed.countryCode.equals("RU", ignoreCase = true)) return null
+    if (!parsed.isReality && isCloudflareIpv4(parsed.host)) return null
+    return parsed
   }
 
   fun deduplicateServers(servers: List<VpnServer>): List<VpnServer> {

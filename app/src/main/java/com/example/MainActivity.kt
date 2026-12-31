@@ -181,7 +181,7 @@ fun TapTunnelApp(
         snackbarHostState.showSnackbar("Ищем рабочий сервер (5 сек/узел)…")
       }
       serverListViewModel.verifyTop15Servers(
-        stopOnFirstVerified = true,
+        stopAtVerifiedCount = 1,
         onFirstVerified = { workingServer ->
           launchSingBoxConnect(workingServer)
         },
@@ -353,12 +353,52 @@ fun TapTunnelApp(
             )
           }
           composable<RegionsRoute> {
+            val isVpnActive = tunnelState.connectionState == VpnConnectionState.CONNECTED ||
+              tunnelState.connectionState == VpnConnectionState.CONNECTING
             ServerListScreen(
               uiState = serverListState,
+              isVpnActive = isVpnActive,
               onRefreshClick = serverListViewModel::refreshAndCheckServers,
               onSelectFilter = serverListViewModel::selectFilter,
               onSearchQueryChange = serverListViewModel::updateSearchQuery,
               onSelectServer = serverListViewModel::selectServer,
+              onSelectRegionGroup = { group ->
+                serverListViewModel.selectRegionGroup(group)
+              },
+              onSelectAutoFastest = {
+                val best = serverListViewModel.selectAutoFastestRegion()
+                if (best != null) {
+                  navigateToTab(HomeRoute)
+                  requestConnectWithNotifications(best)
+                } else {
+                  scope.launch {
+                    snackbarHostState.showSnackbar("Сначала обновите список серверов")
+                  }
+                }
+              },
+              onApplyRegion = {
+                val target = if (serverListState.isAutoFastestSelected) {
+                  serverListState.bestForeignServer
+                } else {
+                  serverListState.selectedServer ?: serverListState.bestForeignServer
+                }
+                if (target != null) {
+                  navigateToTab(HomeRoute)
+                  if (SingBoxConfigBuilder.supportsSingBox(target.protocol)) {
+                    requestConnectWithNotifications(target)
+                  } else {
+                    scope.launch {
+                      snackbarHostState.showSnackbar(
+                        "OpenVPN: скопируйте .ovpn конфиг в списке узлов.",
+                      )
+                    }
+                  }
+                } else {
+                  scope.launch {
+                    snackbarHostState.showSnackbar("Сначала обновите список серверов")
+                  }
+                }
+              },
               onConnectServer = { server ->
                 serverListViewModel.selectServer(server)
                 navigateToTab(HomeRoute)
@@ -367,7 +407,7 @@ fun TapTunnelApp(
                 } else {
                   scope.launch {
                     snackbarHostState.showSnackbar(
-                      "OpenVPN: скопируйте .ovpn конфиг в карточке сервера.",
+                      "OpenVPN: скопируйте .ovpn конфиг в списке узлов.",
                     )
                   }
                 }

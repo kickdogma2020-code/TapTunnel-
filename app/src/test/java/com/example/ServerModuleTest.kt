@@ -194,11 +194,16 @@ class ServerModuleTest {
       val configText = SingBoxConfigBuilder.buildConfigJson(server)
       assertNotNull("Expected sing-box config for ${server.protocol}", configText)
       val root = Json.parseToJsonElement(configText!!).jsonObject
+      val experimental = root["experimental"]?.jsonObject
+      assertEquals("false", experimental?.get("cache_file")?.jsonObject?.get("enabled")?.jsonPrimitive?.content)
       val dnsObj = root["dns"]!!.jsonObject
       assertEquals("ipv4_only", dnsObj["strategy"]?.jsonPrimitive?.content)
       val dnsServers = dnsObj["servers"]!!.jsonArray
-      assertEquals("https", dnsServers[0].jsonObject["type"]?.jsonPrimitive?.content)
+      assertEquals("udp", dnsServers[0].jsonObject["type"]?.jsonPrimitive?.content)
+      assertEquals("53", dnsServers[0].jsonObject["server_port"]?.jsonPrimitive?.content)
+      assertEquals("proxy", dnsServers[0].jsonObject["detour"]?.jsonPrimitive?.content)
       assertEquals("udp", dnsServers[1].jsonObject["type"]?.jsonPrimitive?.content)
+      assertEquals("77.88.8.8", dnsServers[1].jsonObject["server"]?.jsonPrimitive?.content)
       val tunInbound = root["inbounds"]!!.jsonArray[0].jsonObject
       assertEquals("tun0", tunInbound["interface_name"]?.jsonPrimitive?.content)
       val tunAddresses = tunInbound["address"]!!.jsonArray.map { it.jsonPrimitive.content }
@@ -206,7 +211,11 @@ class ServerModuleTest {
       assertEquals("1400", tunInbound["mtu"]?.jsonPrimitive?.content)
       assertEquals("gvisor", tunInbound["stack"]?.jsonPrimitive?.content)
       assertNull(tunInbound["dns_mode"])
-      assertEquals("direct-dns", root["route"]!!.jsonObject["default_domain_resolver"]?.jsonPrimitive?.content)
+      val routeObj = root["route"]!!.jsonObject
+      assertEquals("direct-dns", routeObj["default_domain_resolver"]?.jsonPrimitive?.content)
+      val routeRules = routeObj["rules"]!!.jsonArray
+      assertEquals("sniff", routeRules[0].jsonObject["action"]?.jsonPrimitive?.content)
+      assertEquals("hijack-dns", routeRules[1].jsonObject["action"]?.jsonPrimitive?.content)
       assertEquals(5_000L, SpeedTestManager.PROBE_TIMEOUT_MS)
       assertEquals("https://api.ipify.org", SpeedTestManager.API_IPIFY_URL)
 
@@ -400,21 +409,52 @@ class ServerModuleTest {
   }
 
   @Test
-  fun configParser_tagsRuRelaysAndBestForeignServerNeverPicksRu() {
+  fun configParser_dropsRuChineseAndNonRealityCloudflareNodes() {
     val parsed = ConfigParser.parseSubscription(
       listOf(
         "trojan://p1@msk.example.ru:443?security=tls&sni=msk.example.ru#%F0%9F%87%B7%F0%9F%87%BA%20Moscow%20Relay",
-        "trojan://p2@de.example.net:443?security=tls&sni=de.example.net#%F0%9F%87%A9%F0%9F%87%AA%20Frankfurt",
+        "trojan://p2@hk.example.net:443?security=tls&sni=hk.example.net#%E9%A6%99%E6%B8%AF%E8%8A%82%E7%82%B9",
+        "trojan://p3@104.21.10.5:443?security=tls&sni=cdn.example.net#CF%20Trojan",
+        "vless://22222222-2222-2222-2222-222222222222@104.21.10.6:443?security=reality&sni=www.microsoft.com&pbk=pubKey&sid=abcd#DE%20Reality",
+        "trojan://p4@de.example.net:443?security=tls&sni=de.example.net#%F0%9F%87%A9%F0%9F%87%AA%20Frankfurt",
       ).joinToString("\n"),
     )
-    val ru = parsed.first { it.host == "msk.example.ru" }.copy(isAvailable = true, pingMs = 12L)
-    val de = parsed.first { it.host == "de.example.net" }.copy(isAvailable = true, pingMs = 85L)
-    assertTrue(ru.isRuRelay)
-    assertEquals(false, de.isRuRelay)
+    assertEquals(2, parsed.size)
+    assertTrue(parsed.none { it.host == "msk.example.ru" })
+    assertTrue(parsed.none { it.host == "hk.example.net" })
+    assertTrue(parsed.none { it.host == "104.21.10.5" })
+    assertTrue(parsed.any { it.host == "104.21.10.6" && it.isReality })
+    assertTrue(parsed.any { it.host == "de.example.net" })
+  }
 
-    val state = ServerListUiState(allCheckedServers = listOf(ru, de))
-    assertEquals("de.example.net", state.visibleServers.first().host)
-    assertEquals("de.example.net", state.bestForeignServer?.host)
+  @Test
+  fun serverListUiState_regionGroups_sortsByRussianNameAndPromotesVerifiedCountries() {
+    val parsed = ConfigParser.parseSubscription(
+      listOf(
+        "trojan://p1@de1.example.net:443?security=tls&sni=de1.example.net#%F0%9F%87%A9%F0%9F%87%AA%20Frankfurt%201",
+        "trojan://p2@de2.example.net:443?security=tls&sni=de2.example.net#%F0%9F%87%A9%F0%9F%87%AA%20Frankfurt%202",
+        "trojan://p3@nl1.example.net:443?security=tls&sni=nl1.example.net#%F0%9F%87%B3%F0%9F%87%B1%20Amsterdam%201",
+      ).joinToString("\n"),
+    )
+    val servers = listOf(
+      parsed[0].copy(isAvailable = true, pingMs = 40L, verifyState = ServerVerifyState.TIMEOUT),
+      parsed[1].copy(isAvailable = true, pingMs = 110L, verifyState = ServerVerifyState.VERIFIED, verifiedPingMs = 95L),
+      parsed[2].copy(isAvailable = true, pingMs = 55L, verifyState = ServerVerifyState.UNCHECKED),
+    )
+
+    val state = ServerListUiState(allCheckedServers = servers)
+    val groups = state.regionGroups
+    assertEquals(2, groups.size)
+    assertEquals("DE", groups[0].countryCode)
+    assertEquals("Германия", groups[0].countryNameRu)
+    assertTrue(groups[0].hasVerified)
+    assertEquals("de2.example.net", groups[0].bestServer.host)
+    assertEquals("NL", groups[1].countryCode)
+    assertEquals("Нидерланды", groups[1].countryNameRu)
+
+    // Russian name search filter works
+    val filtered = state.copy(searchQuery = "герман").regionGroups
+    assertEquals(listOf("DE"), filtered.map { it.countryCode })
   }
 
   @Test

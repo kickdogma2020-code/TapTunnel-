@@ -19,9 +19,12 @@ object LibboxRuntime {
     synchronized(initLock) {
       if (initialized) return
       val appContext = context.applicationContext
-      val baseDir = File(appContext.filesDir, "singbox").apply { mkdirs() }
-      val workDir = File(baseDir, "work").apply { mkdirs() }
-      val tempDir = File(appContext.cacheDir, "singbox_tmp").apply { mkdirs() }
+      val baseDir = appContext.filesDir.apply { mkdirs() }
+      val workDir = File(baseDir, "singbox_work").apply { mkdirs() }
+      val tempDir = appContext.cacheDir.apply { mkdirs() }
+      // Remove any stale cache.db that might cause cache-file lock timeouts on reconnect
+      runCatching { File(workDir, "cache.db").takeIf { it.exists() }?.delete() }
+      runCatching { File(baseDir, "cache.db").takeIf { it.exists() }?.delete() }
       val options = SetupOptions().apply {
         basePath = baseDir.absolutePath
         workingPath = workDir.absolutePath

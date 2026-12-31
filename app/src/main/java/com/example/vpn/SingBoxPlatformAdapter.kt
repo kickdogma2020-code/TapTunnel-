@@ -176,36 +176,14 @@ class SingBoxPlatformAdapter(
     }
 
     val dnsAdded = mutableListOf<String>()
-    var hasInet6Dns = false
-    val dnsServers = options.dnsServerAddress
-    while (dnsServers.hasNext()) {
-      val dns = dnsServers.next().trim()
-      if (dns.isNotBlank()) {
-        runCatching {
-          builder.addDnsServer(dns)
-          dnsAdded += dns
-          if (dns.contains(':')) hasInet6Dns = true
-        }
-      }
-    }
-    val preferredDns = configuredDnsProvider().trim().ifBlank { TunnelSettings.DEFAULT_DNS_SERVER }
-    if (dnsAdded.isEmpty()) {
+    val requiredTunDns = listOf(
+      SingBoxConfigBuilder.DEFAULT_TUN_IPV4_DNS,
+      SingBoxConfigBuilder.DEFAULT_TUN_IPV6_DNS,
+    )
+    for (dns in requiredTunDns) {
       runCatching {
-        builder.addDnsServer(preferredDns)
-        dnsAdded += preferredDns
-        if (preferredDns.contains(':')) hasInet6Dns = true
-      }
-      if (preferredDns != "1.1.1.1") {
-        runCatching {
-          builder.addDnsServer("1.1.1.1")
-          dnsAdded += "1.1.1.1"
-        }
-      }
-    }
-    if (!hasInet6Dns) {
-      runCatching {
-        builder.addDnsServer(SingBoxConfigBuilder.DEFAULT_TUN_IPV6_DNS)
-        dnsAdded += SingBoxConfigBuilder.DEFAULT_TUN_IPV6_DNS
+        builder.addDnsServer(dns)
+        dnsAdded += dns
       }
     }
 

@@ -1,5 +1,6 @@
 package com.example.servers.model
 
+import com.example.servers.data.GeoIpResolver
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -105,9 +106,24 @@ data class HealthCheckProgress(
   val isRunning: Boolean = false,
 )
 
+data class RegionGroup(
+  val countryCode: String,
+  val countryNameRu: String,
+  val countryFlag: String,
+  val servers: List<VpnServer>,
+) {
+  val bestServer: VpnServer get() = servers.first()
+  val verifiedCount: Int get() = servers.count { it.verifyState == ServerVerifyState.VERIFIED }
+  val hasVerified: Boolean get() = verifiedCount > 0
+  val hasUncheckedOrVerified: Boolean get() = servers.any { it.verifyState != ServerVerifyState.TIMEOUT }
+  val bestLatencyMs: Long?
+    get() = bestServer.verifiedPingMs ?: bestServer.pingMs
+}
+
 data class ServerListUiState(
   val allCheckedServers: List<VpnServer> = emptyList(),
   val selectedServer: VpnServer? = null,
+  val isAutoFastestSelected: Boolean = true,
   val selectedFilter: ProtocolFilter = ProtocolFilter.ALL,
   val searchQuery: String = "",
   val isFetching: Boolean = false,
@@ -134,6 +150,7 @@ data class ServerListUiState(
       val query = searchQuery.trim().lowercase()
       return allCheckedServers
         .asSequence()
+        .filter { !it.isRuRelay && !it.countryCode.equals("RU", ignoreCase = true) }
         .filter {
           it.isAvailable == true && (
             it.pingMs != null ||
@@ -146,15 +163,16 @@ data class ServerListUiState(
         .filter { server ->
           if (query.isEmpty()) true
           else {
+            val ruName = GeoIpResolver.countryNameRu(server.countryCode).lowercase()
             server.name.lowercase().contains(query) ||
+              ruName.contains(query) ||
               server.host.lowercase().contains(query) ||
               server.countryCode.lowercase().contains(query) ||
               server.protocolBadge.lowercase().contains(query)
           }
         }
         .sortedWith(
-          compareBy<VpnServer> { it.isRuRelay || it.countryCode.equals("RU", ignoreCase = true) }
-            .thenByDescending { it.verifyState == ServerVerifyState.VERIFIED }
+          compareByDescending<VpnServer> { it.verifyState == ServerVerifyState.VERIFIED }
             .thenBy {
               if (it.verifyState == ServerVerifyState.VERIFIED) it.verifiedPingMs ?: Long.MAX_VALUE
               else Long.MAX_VALUE
@@ -162,9 +180,48 @@ data class ServerListUiState(
             .thenByDescending { it.downloadMbps != null }
             .thenByDescending { it.downloadMbps ?: -1.0 }
             .thenBy { it.verifyState == ServerVerifyState.TIMEOUT }
+            .thenBy { protocolRank(it) }
             .thenBy { it.pingMs ?: Long.MAX_VALUE },
         )
         .toList()
+    }
+
+  val regionGroups: List<RegionGroup>
+    get() {
+      val grouped = visibleServers.groupBy { server ->
+        val code = server.countryCode.trim().uppercase()
+        if (code.isBlank()) "UN" else code
+      }
+      return grouped.entries.map { (code, list) ->
+        val sortedMembers = list.sortedWith(
+          compareByDescending<VpnServer> { it.verifyState == ServerVerifyState.VERIFIED }
+            .thenBy {
+              if (it.verifyState == ServerVerifyState.VERIFIED) it.verifiedPingMs ?: Long.MAX_VALUE
+              else Long.MAX_VALUE
+            }
+            .thenBy { it.verifyState == ServerVerifyState.TIMEOUT }
+            .thenBy { protocolRank(it) }
+            .thenBy { it.pingMs ?: Long.MAX_VALUE },
+        )
+        val flag = sortedMembers.firstOrNull { it.countryFlag != "🌐" }?.countryFlag
+          ?: CountryFlagResolver.codeToFlag(code)
+        RegionGroup(
+          countryCode = code,
+          countryNameRu = GeoIpResolver.countryNameRu(code),
+          countryFlag = flag,
+          servers = sortedMembers,
+        )
+      }.sortedWith(
+        compareByDescending<RegionGroup> { it.hasVerified }
+          .thenBy {
+            if (it.hasVerified) it.bestServer.verifiedPingMs ?: Long.MAX_VALUE
+            else Long.MAX_VALUE
+          }
+          .thenByDescending { it.hasUncheckedOrVerified }
+          .thenBy { it.countryCode == "UN" }
+          .thenBy { it.bestLatencyMs ?: Long.MAX_VALUE }
+          .thenBy { it.countryNameRu },
+      )
     }
 
   val bestForeignServer: VpnServer?
@@ -189,9 +246,18 @@ data class ServerListUiState(
           .thenByDescending { it.downloadMbps != null }
           .thenByDescending { it.downloadMbps ?: -1.0 }
           .thenBy { it.verifyState == ServerVerifyState.TIMEOUT }
+          .thenBy { protocolRank(it) }
           .thenBy { it.pingMs ?: Long.MAX_VALUE },
       )
       .firstOrNull()
+
+  private fun protocolRank(server: VpnServer): Int = when {
+    server.isReality -> 0
+    server.protocol == VpnProtocol.HYSTERIA2 -> 1
+    server.protocol == VpnProtocol.TROJAN -> 2
+    server.protocol == VpnProtocol.VLESS -> 3
+    else -> 4
+  }
 }
 
 object CountryFlagResolver {

@@ -35,10 +35,11 @@ object SingBoxConfigBuilder {
   const val DEFAULT_TUN_IPV4_ADDRESS = "172.19.0.1"
   const val DEFAULT_TUN_IPV4_PREFIX = 30
   const val DEFAULT_TUN_IPV4_CIDR = "172.19.0.1/30"
+  const val DEFAULT_TUN_IPV4_DNS = "172.19.0.2"
   const val DEFAULT_TUN_IPV6_ADDRESS = "fdfe:dcba:9876::1"
   const val DEFAULT_TUN_IPV6_PREFIX = 126
   const val DEFAULT_TUN_IPV6_CIDR = "fdfe:dcba:9876::1/126"
-  const val DEFAULT_TUN_IPV6_DNS = "2606:4700:4700::1111"
+  const val DEFAULT_TUN_IPV6_DNS = "fdfe:dcba:9876::2"
   const val DEFAULT_MIXED_PROXY_PORT = 2080
   const val DEFAULT_TUN_STACK = TunnelSettings.DEFAULT_TUN_STACK // "gvisor"
   const val DEFAULT_DIRECT_DNS_GLOBAL = "8.8.8.8"
@@ -126,7 +127,7 @@ object SingBoxConfigBuilder {
     val cleanDnsHost = sanitizeDnsHost(dnsServer)
     val safeMtu = tunMtu.coerceIn(MIN_TUN_MTU, MAX_TUN_MTU)
     val safeStack = if (tunStack.equals("system", ignoreCase = true)) "system" else "gvisor"
-    val directDnsServer = if (bypassRuTraffic) DEFAULT_DIRECT_DNS_RU else DEFAULT_DIRECT_DNS_GLOBAL
+    val directDnsServer = DEFAULT_DIRECT_DNS_RU
 
     val isWireGuard = server.protocol == VpnProtocol.WIREGUARD
     val proxyOutbound = buildProxyOutbound(server, tag = "proxy")
@@ -140,14 +141,19 @@ object SingBoxConfigBuilder {
         put("timestamp", true)
       }
 
+      putJsonObject("experimental") {
+        putJsonObject("cache_file") {
+          put("enabled", false)
+        }
+      }
+
       putJsonObject("dns") {
         putJsonArray("servers") {
           addJsonObject {
             put("tag", "remote-dns")
-            put("type", "https")
+            put("type", "udp")
             put("server", cleanDnsHost)
-            put("server_port", 443)
-            put("path", "/dns-query")
+            put("server_port", 53)
             put("detour", "proxy")
           }
           addJsonObject {
@@ -263,6 +269,11 @@ object SingBoxConfigBuilder {
         put("disabled", false)
         put("level", "error")
       }
+      putJsonObject("experimental") {
+        putJsonObject("cache_file") {
+          put("enabled", false)
+        }
+      }
       putJsonObject("dns") {
         putJsonArray("servers") {
           addJsonObject {
@@ -343,6 +354,11 @@ object SingBoxConfigBuilder {
       putJsonObject("log") {
         put("disabled", false)
         put("level", "error")
+      }
+      putJsonObject("experimental") {
+        putJsonObject("cache_file") {
+          put("enabled", false)
+        }
       }
       putJsonObject("dns") {
         putJsonArray("servers") {
