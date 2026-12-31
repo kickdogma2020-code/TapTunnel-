@@ -61,7 +61,7 @@ object SingBoxConfigBuilder {
     "none",
   )
 
-  private val supportedTransports = setOf("", "tcp", "raw", "ws", "websocket", "grpc", "http", "h2")
+  private val supportedTransports = setOf("", "tcp", "raw", "ws", "websocket", "grpc", "http", "h2", "httpupgrade")
   private val ipv4Regex = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
   private val hexRegex = Regex("""^[0-9a-fA-F]+$""")
 
@@ -668,6 +668,19 @@ object SingBoxConfigBuilder {
           val httpHost = p["host"].orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }
           if (httpHost.isNotEmpty()) {
             putJsonArray("host") { httpHost.forEach { add(it) } }
+          }
+          val cleanPath = p["path"].orEmpty().trim()
+          if (cleanPath.isNotEmpty()) {
+            put("path", cleanPath)
+          }
+        }
+      }
+      "httpupgrade" -> {
+        putJsonObject("transport") {
+          put("type", "httpupgrade")
+          val upgradeHost = p["host"]?.ifBlank { p["sni"] }.orEmpty().trim()
+          if (upgradeHost.isNotEmpty()) {
+            put("host", upgradeHost)
           }
           val cleanPath = p["path"].orEmpty().trim()
           if (cleanPath.isNotEmpty()) {

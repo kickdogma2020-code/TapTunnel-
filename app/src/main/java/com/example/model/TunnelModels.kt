@@ -58,8 +58,26 @@ data class TunnelUiState(
   val downloadSpeedBytesPerSec: Long = 0L,
   val pingMs: Long? = null,
   val availableRegionCodes: List<String> = emptyList(),
+  val isChannelVerified: Boolean = false,
+  val autoHopAttempt: Int = 0,
+  val autoHopMaxAttempts: Int = 8,
+  val exitIp: String? = null,
   val errorMessage: String? = null,
   val statusMessage: String = "Готов к подключению одним касанием",
+)
+
+data class AutoHopTimeoutEvent(
+  val serverId: String,
+  val attempt: Int,
+  val maxAttempts: Int,
+  val generation: Long,
+)
+
+data class ChannelVerifiedEvent(
+  val serverId: String,
+  val pingMs: Long,
+  val exitIp: String?,
+  val generation: Long,
 )
 
 object KnownRegions {

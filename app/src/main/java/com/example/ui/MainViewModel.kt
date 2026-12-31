@@ -102,7 +102,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
    * Returns a VPN permission consent [Intent] if Android OS requires approval first,
    * or null if the foreground VPN service has been started immediately.
    */
-  fun connectSingBoxOrPrepare(server: VpnServer, bypassRuTraffic: Boolean = true): Intent? {
+  fun connectSingBoxOrPrepare(
+    server: VpnServer,
+    bypassRuTraffic: Boolean = true,
+    hopAttempt: Int = 1,
+    hopMaxAttempts: Int = TapTunnelVpnService.DEFAULT_MAX_AUTO_HOP_ATTEMPTS,
+    hopGeneration: Long = 0L,
+  ): Intent? {
     val currentSettings = settings.value
     val mixedPort = SingBoxConfigBuilder.DEFAULT_MIXED_PROXY_PORT
     val configJson = SingBoxConfigBuilder.buildConfigJson(
@@ -123,7 +129,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       return prepareIntent
     }
 
-    startSingBoxService(server, configJson, bypassRuTraffic)
+    startSingBoxService(
+      server = server,
+      configJsonOverride = configJson,
+      bypassRuTraffic = bypassRuTraffic,
+      hopAttempt = hopAttempt,
+      hopMaxAttempts = hopMaxAttempts,
+      hopGeneration = hopGeneration,
+    )
     return null
   }
 
@@ -131,6 +144,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     server: VpnServer,
     configJsonOverride: String? = null,
     bypassRuTraffic: Boolean = true,
+    hopAttempt: Int = 1,
+    hopMaxAttempts: Int = TapTunnelVpnService.DEFAULT_MAX_AUTO_HOP_ATTEMPTS,
+    hopGeneration: Long = 0L,
   ) {
     val currentSettings = settings.value
     val mixedPort = SingBoxConfigBuilder.DEFAULT_MIXED_PROXY_PORT
@@ -150,6 +166,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       configJson = configJson,
       serverLabel = label,
       mixedProxyPort = mixedPort,
+      serverId = server.id,
+      hopAttempt = hopAttempt,
+      hopMaxAttempts = hopMaxAttempts,
+      hopGeneration = hopGeneration,
     )
     ContextCompat.startForegroundService(context, intent)
   }
@@ -157,6 +177,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   fun stopVpnService() {
     val context = getApplication<Application>()
     context.startService(TapTunnelVpnService.disconnectIntent(context))
+  }
+
+  fun stopVpnServiceWithError(errorMessage: String) {
+    val context = getApplication<Application>()
+    context.startService(TapTunnelVpnService.disconnectIntent(context, errorMessage = errorMessage))
   }
 
   fun selectRegion(regionCode: String) {

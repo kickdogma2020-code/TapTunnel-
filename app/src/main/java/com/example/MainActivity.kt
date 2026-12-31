@@ -36,10 +36,13 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -56,6 +59,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.model.LogLevel
 import com.example.model.VpnConnectionState
 import com.example.servers.model.VpnServer
 import com.example.servers.ui.ServerListScreen
@@ -73,6 +77,8 @@ import com.example.ui.screens.ConfigScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.LogsScreen
 import com.example.ui.theme.TapTunnelTheme
+import com.example.vpn.TapTunnelVpnService
+import com.example.vpn.TunnelStateHolder
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -115,30 +121,70 @@ fun TapTunnelApp(
   val snackbarHostState = remember { SnackbarHostState() }
   val scope = rememberCoroutineScope()
   var pendingSingBoxServer by remember { mutableStateOf<VpnServer?>(null) }
+  var pendingHopGeneration by remember { mutableLongStateOf(0L) }
+  val latestBypassRu by rememberUpdatedState(splitTunnelState.settings.bypassRuTraffic)
+
+  LaunchedEffect(Unit) {
+    launch {
+      TunnelStateHolder.channelVerifiedEvents.collect { event ->
+        serverListViewModel.markServerVerified(event.serverId, event.pingMs)
+      }
+    }
+    launch {
+      TunnelStateHolder.autoHopTimeoutEvents.collect { event ->
+        val nextServer = serverListViewModel.handleAutoHopTimeout(event.serverId, event.generation)
+        if (nextServer != null && event.attempt < event.maxAttempts) {
+          val nextAttempt = event.attempt + 1
+          TunnelStateHolder.addLog(
+            "Автоперебор ($nextAttempt/${event.maxAttempts}): переключение на ${nextServer.countryFlag} ${nextServer.name}",
+            LogLevel.INFO,
+          )
+          viewModel.startSingBoxService(
+            server = nextServer,
+            bypassRuTraffic = latestBypassRu,
+            hopAttempt = nextAttempt,
+            hopMaxAttempts = event.maxAttempts,
+            hopGeneration = event.generation,
+          )
+        } else {
+          val reason = "Не удалось подобрать живой канал (${event.attempt}/${event.maxAttempts}) — обновите список серверов"
+          TunnelStateHolder.addLog(reason, LogLevel.ERROR)
+          viewModel.stopVpnServiceWithError(reason)
+        }
+      }
+    }
+  }
 
   val vpnConsentLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.StartActivityForResult(),
   ) { result ->
     val targetServer = pendingSingBoxServer
+    val targetGeneration = pendingHopGeneration
     pendingSingBoxServer = null
+    pendingHopGeneration = 0L
     if (result.resultCode == Activity.RESULT_OK) {
       if (targetServer != null) {
         viewModel.startSingBoxService(
           server = targetServer,
-          bypassRuTraffic = splitTunnelState.settings.bypassRuTraffic,
+          bypassRuTraffic = latestBypassRu,
+          hopAttempt = 1,
+          hopMaxAttempts = TapTunnelVpnService.DEFAULT_MAX_AUTO_HOP_ATTEMPTS,
+          hopGeneration = targetGeneration,
         )
       } else {
         viewModel.startVpnService()
       }
     } else {
+      serverListViewModel.cancelAutoHop()
       scope.launch {
         snackbarHostState.showSnackbar("Разрешение на создание VPN отклонено")
       }
     }
   }
 
-  val launchSingBoxConnect: (VpnServer) -> Unit = { server ->
+  val launchSingBoxConnect: (VpnServer, Long) -> Unit = { server, generation ->
     if (!SingBoxConfigBuilder.supportsSingBox(server.protocol)) {
+      serverListViewModel.cancelAutoHop()
       scope.launch {
         snackbarHostState.showSnackbar(
           "OpenVPN не запускается через ядро sing-box. Скопируйте .ovpn конфиг в карточке сервера.",
@@ -147,10 +193,14 @@ fun TapTunnelApp(
     } else {
       val consentIntent = viewModel.connectSingBoxOrPrepare(
         server = server,
-        bypassRuTraffic = splitTunnelState.settings.bypassRuTraffic,
+        bypassRuTraffic = latestBypassRu,
+        hopAttempt = 1,
+        hopMaxAttempts = TapTunnelVpnService.DEFAULT_MAX_AUTO_HOP_ATTEMPTS,
+        hopGeneration = generation,
       )
       if (consentIntent != null) {
         pendingSingBoxServer = server
+        pendingHopGeneration = generation
         vpnConsentLauncher.launch(consentIntent)
       }
     }
@@ -160,33 +210,42 @@ fun TapTunnelApp(
     contract = ActivityResultContracts.RequestPermission(),
   ) { _ ->
     val targetServer = pendingSingBoxServer
+    val targetGen = pendingHopGeneration
     if (targetServer != null) {
       pendingSingBoxServer = null
-      launchSingBoxConnect(targetServer)
+      pendingHopGeneration = 0L
+      launchSingBoxConnect(targetServer, targetGen)
     }
   }
 
-  val requestConnectWithNotifications: (VpnServer) -> Unit = { server ->
+  val requestConnectWithNotifications: (VpnServer, String?) -> Unit = { server, preferredCountryCode ->
+    val generation = serverListViewModel.beginAutoHopSession(
+      server = server,
+      preferredCountryCode = preferredCountryCode,
+    )
     val needsNotificationPerm = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
       ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
       PackageManager.PERMISSION_GRANTED
 
     if (needsNotificationPerm) {
       pendingSingBoxServer = server
+      pendingHopGeneration = generation
       notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
     } else {
-      launchSingBoxConnect(server)
+      launchSingBoxConnect(server, generation)
     }
   }
 
-  val connectImmediately: (VpnServer) -> Unit = { server ->
-    requestConnectWithNotifications(server)
+  val connectImmediately: (VpnServer, String?) -> Unit = { server, preferredCountryCode ->
+    requestConnectWithNotifications(server, preferredCountryCode)
   }
 
   val executeConnectOrDisconnect: () -> Unit = {
     val state = tunnelState.connectionState
     if (state == VpnConnectionState.CONNECTED || state == VpnConnectionState.CONNECTING) {
       pendingSingBoxServer = null
+      pendingHopGeneration = 0L
+      serverListViewModel.cancelAutoHop()
       serverListViewModel.cancelVerifyTop15()
       viewModel.stopVpnService()
     } else {
@@ -202,9 +261,12 @@ fun TapTunnelApp(
       }
 
       if (targetServer != null) {
-        connectImmediately(targetServer)
+        val preferredCountry = if (serverListState.isAutoFastestSelected) null else targetServer.countryCode
+        connectImmediately(targetServer, preferredCountry)
       } else if (settings.customConfigJson.trim().startsWith("{")) {
         pendingSingBoxServer = null
+        pendingHopGeneration = 0L
+        serverListViewModel.cancelAutoHop()
         val consentIntent = viewModel.onSingleTapPowerButton()
         if (consentIntent != null) {
           vpnConsentLauncher.launch(consentIntent)
@@ -332,7 +394,8 @@ fun TapTunnelApp(
               onNextServer = {
                 val next = serverListViewModel.selectNextServer()
                 if (next != null && SingBoxConfigBuilder.supportsSingBox(next.protocol)) {
-                  connectImmediately(next)
+                  val preferredCountry = if (serverListState.isAutoFastestSelected) null else next.countryCode
+                  connectImmediately(next, preferredCountry)
                 } else {
                   scope.launch {
                     snackbarHostState.showSnackbar("Нет других узлов — обновите списки во вкладке «Серверы»")
@@ -357,7 +420,7 @@ fun TapTunnelApp(
                 val chosen = serverListViewModel.selectRegionGroup(group)
                 navigateToTab(HomeRoute)
                 if (SingBoxConfigBuilder.supportsSingBox(chosen.protocol)) {
-                  connectImmediately(chosen)
+                  connectImmediately(chosen, group.countryCode)
                 } else {
                   scope.launch {
                     snackbarHostState.showSnackbar("OpenVPN: скопируйте .ovpn конфиг в списке узлов.")
@@ -368,7 +431,7 @@ fun TapTunnelApp(
                 val best = serverListViewModel.selectAutoFastestRegion()
                 navigateToTab(HomeRoute)
                 if (best != null && SingBoxConfigBuilder.supportsSingBox(best.protocol)) {
-                  connectImmediately(best)
+                  connectImmediately(best, null)
                 } else {
                   scope.launch {
                     snackbarHostState.showSnackbar("Сначала обновите список серверов")
@@ -383,7 +446,8 @@ fun TapTunnelApp(
                 }
                 navigateToTab(HomeRoute)
                 if (target != null && SingBoxConfigBuilder.supportsSingBox(target.protocol)) {
-                  connectImmediately(target)
+                  val preferredCountry = if (serverListState.isAutoFastestSelected) null else target.countryCode
+                  connectImmediately(target, preferredCountry)
                 } else {
                   scope.launch {
                     snackbarHostState.showSnackbar("Сначала обновите список серверов")
@@ -394,7 +458,7 @@ fun TapTunnelApp(
                 serverListViewModel.selectServer(server)
                 navigateToTab(HomeRoute)
                 if (SingBoxConfigBuilder.supportsSingBox(server.protocol)) {
-                  connectImmediately(server)
+                  connectImmediately(server, server.countryCode)
                 } else {
                   scope.launch {
                     snackbarHostState.showSnackbar(

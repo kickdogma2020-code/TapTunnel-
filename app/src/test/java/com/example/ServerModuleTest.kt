@@ -10,7 +10,10 @@ import com.example.servers.model.HealthCheckProgress
 import com.example.servers.model.ServerListUiState
 import com.example.servers.model.ServerVerifyState
 import com.example.servers.model.VpnProtocol
+import com.example.servers.ui.ServerListViewModel
 import com.example.servers.vpn.SingBoxConfigBuilder
+import com.example.vpn.TapTunnelVpnService
+import com.example.vpn.TunnelStateHolder
 import java.util.Base64
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
@@ -526,18 +529,21 @@ class ServerModuleTest {
   }
 
   @Test
-  fun serverRepository_includesFreshRussiaAndTelegramFeedsAnd20NodeManualCheck() {
+  fun serverRepository_includesVerifiedIgareckKort0881AndTiagorrgFeeds() {
     assertEquals(15L, ServerRepository.TIMEOUT_SECONDS)
     assertEquals(500, ServerRepository.MAX_CHECK_CANDIDATES)
     assertEquals(500, ServerHealthChecker.MAX_TCP_CANDIDATES)
     val allUrls = ServerRepository.defaultFeeds.flatMap { it.urls }
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/WHITE-CIDR-RU-checked.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/Vless-Reality-White-Lists-Rus-Mobile.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/sakha1370/OpenRay@main/output/all_valid_proxies.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/zieng2/wl@main/vless.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/vless.txt"))
-    assertEquals(20, SpeedTestManager.MAX_PARALLEL_CANDIDATES)
-    assertEquals(20, ServerHealthChecker.MAX_PARALLEL_CANDIDATES)
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/BLACK_VLESS_RUS_mobile.txt"))
+    assertTrue(allUrls.contains("https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/BLACK_VLESS_RUS_mobile.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/BLACK_VLESS_RUS.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/kort0881/vpn-vless-configs-russia@main/githubmirror/clean/vless.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/kort0881/vpn-vless-configs-russia@main/githubmirror/clean/trojan.txt"))
+    assertTrue(allUrls.contains("https://tiagorrg.github.io/vless-checker/docs/keys.json"))
+    assertEquals(3_000L, TapTunnelVpnService.AUTO_HOP_PROBE_TIMEOUT_MS)
+    assertEquals(8, TapTunnelVpnService.DEFAULT_MAX_AUTO_HOP_ATTEMPTS)
+    assertEquals(8, ServerListViewModel.MAX_AUTO_HOP_ATTEMPTS)
+    assertEquals("КАНАЛ ПРОВЕРЕН • ИНТЕРНЕТ РАБОТАЕТ", TunnelStateHolder.VERIFIED_STATUS_MESSAGE)
   }
 
   @Test
@@ -569,10 +575,8 @@ class ServerModuleTest {
       },
     )
     assertEquals(0, foundAllBatches.size)
-    // Must check ONLY top 20 lowest-TCP-ping nodes in 2 batches of 10
     assertEquals(listOf(10, 10), batchSizesSeen)
     assertEquals(20, checkedHosts.size)
-    // node30 has lowest ping (10ms) and should be first
     assertEquals("node30.example.net", checkedHosts.first())
 
     val fastBatches = mutableListOf<Int>()
@@ -591,7 +595,6 @@ class ServerModuleTest {
     assertEquals(listOf(10), fastBatches)
     assertEquals(3, foundEarly.size)
 
-    // Country-specific search must probe ONLY German nodes
     val deHostsSeen = mutableListOf<String>()
     val foundDe = checker.findWorkingServersInBatches(
       servers = servers,
@@ -640,5 +643,67 @@ class ServerModuleTest {
     assertTrue(state.visibleServers.any { it.host == "manual.example.net" })
     val deGroup = state.regionGroups.first { it.countryCode == "DE" }
     assertEquals("de-fast.example.net", deGroup.bestServer.host)
+  }
+
+  @Test
+  fun configParser_extractsTiagorrgJsonAndRejectsXhttpAndSplitHttp() {
+    val jsonKeysPayload = """
+      {
+        "updated_at": "2026-01-01T00:00:00Z",
+        "keys": [
+          "vless://22222222-2222-2222-2222-222222222222@good-reality.example.net:443?security=reality&sni=www.microsoft.com&pbk=pubKey123&type=tcp#%F0%9F%87%A9%F0%9F%87%AA%20GoodTcp",
+          "vless://22222222-2222-2222-2222-222222222222@good-upgrade.example.net:443?security=tls&sni=good-upgrade.example.net&type=httpupgrade&path=%2Fup#%F0%9F%87%B3%F0%9F%87%B1%20GoodUpgrade",
+          "vless://22222222-2222-2222-2222-222222222222@bad-xhttp.example.net:443?security=reality&sni=www.microsoft.com&pbk=pubKey123&type=xhttp#BadXhttp",
+          "vless://22222222-2222-2222-2222-222222222222@bad-split.example.net:443?security=tls&sni=bad-split.example.net&type=splithttp#BadSplitHttp",
+          "vless://22222222-2222-2222-2222-222222222222@bad-kcp.example.net:443?security=none&type=kcp#BadKcp"
+        ]
+      }
+    """.trimIndent()
+
+    val parsed = ConfigParser.parseSubscription(jsonKeysPayload, sourceLabel = "Tiagorrg")
+    assertEquals(2, parsed.size)
+    assertTrue(parsed.any { it.host == "good-reality.example.net" && it.transport == "tcp" })
+    val upgradeNode = parsed.first { it.host == "good-upgrade.example.net" }
+    assertEquals("httpupgrade", upgradeNode.transport)
+    assertTrue(parsed.none { it.host == "bad-xhttp.example.net" })
+    assertTrue(parsed.none { it.host == "bad-split.example.net" })
+    assertTrue(parsed.none { it.host == "bad-kcp.example.net" })
+
+    val upgradeJson = Json.parseToJsonElement(SingBoxConfigBuilder.buildSpeedTestConfigJson(upgradeNode, 18099)!!).jsonObject
+    val transportObj = upgradeJson["outbounds"]!!.jsonArray.first().jsonObject["transport"]!!.jsonObject
+    assertEquals("httpupgrade", transportObj["type"]?.jsonPrimitive?.content)
+    assertEquals("/up", transportObj["path"]?.jsonPrimitive?.content)
+  }
+
+  @Test
+  fun autoHopCandidatePicker_skipsTimeoutAndTriedNodesAndPrefersSameCountry() {
+    val parsed = ConfigParser.parseSubscription(
+      listOf(
+        "vless://22222222-2222-2222-2222-222222222222@de-dead.example.net:443?security=reality&sni=www.microsoft.com&pbk=pubKey&type=tcp#%F0%9F%87%A9%F0%9F%87%AA%20DE1",
+        "vless://22222222-2222-2222-2222-222222222222@de-next.example.net:443?security=reality&sni=www.microsoft.com&pbk=pubKey&type=tcp#%F0%9F%87%A9%F0%9F%87%AA%20DE2",
+        "trojan://p3@nl-fast.example.net:443?security=tls&sni=nl-fast.example.net#%F0%9F%87%B3%F0%9F%87%B1%20NL1",
+      ).joinToString("\n"),
+    )
+    val servers = listOf(
+      parsed[0].copy(isAvailable = true, pingMs = 20L, verifyState = ServerVerifyState.TIMEOUT),
+      parsed[1].copy(isAvailable = true, pingMs = 95L, verifyState = ServerVerifyState.UNCHECKED),
+      parsed[2].copy(isAvailable = true, pingMs = 25L, verifyState = ServerVerifyState.UNCHECKED),
+    )
+
+    // With preferred DE, skips de-dead (TIMEOUT) and picks de-next even though nl-fast has lower ping
+    val nextSameCountry = ServerListViewModel.pickNextAutoHopCandidate(
+      servers = servers,
+      preferredCountryCode = "DE",
+      excludedIds = setOf(servers[0].id),
+    )
+    assertEquals("de-next.example.net", nextSameCountry?.host)
+
+    // Once all DE nodes are excluded/timed out, falls back to NL node
+    val fallbackForeign = ServerListViewModel.pickNextAutoHopCandidate(
+      servers = servers,
+      preferredCountryCode = "DE",
+      excludedIds = setOf(servers[0].id, servers[1].id),
+    )
+    assertEquals("nl-fast.example.net", fallbackForeign?.host)
   }
 }

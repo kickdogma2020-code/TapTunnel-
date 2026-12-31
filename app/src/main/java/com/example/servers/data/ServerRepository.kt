@@ -33,43 +33,47 @@ class ServerRepository(
 
     val defaultFeeds: List<SubscriptionFeed> = listOf(
       SubscriptionFeed(
-        id = "igareck_white_cidr",
-        label = "Igareck White-CIDR (РФ)",
+        id = "igareck_black_mobile",
+        label = "Igareck Black Mobile (РФ)",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/WHITE-CIDR-RU-checked.txt",
-          "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-CIDR-RU-checked.txt",
+          "https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/BLACK_VLESS_RUS_mobile.txt",
+          "https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/BLACK_VLESS_RUS_mobile.txt",
+          "https://raw.githack.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS_mobile.txt",
         ),
       ),
       SubscriptionFeed(
-        id = "igareck_rus_mobile",
-        label = "Igareck Reality Mobile (РФ)",
+        id = "igareck_black_all",
+        label = "Igareck Black All (РФ)",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/Vless-Reality-White-Lists-Rus-Mobile.txt",
-          "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
+          "https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/BLACK_VLESS_RUS.txt",
+          "https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/BLACK_VLESS_RUS.txt",
+          "https://raw.githack.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS.txt",
         ),
       ),
       SubscriptionFeed(
-        id = "sakha1370_openray",
-        label = "OpenRay Telegram",
+        id = "kort0881_vless",
+        label = "Kort0881 Clean VLESS",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/sakha1370/OpenRay@main/output/all_valid_proxies.txt",
-          "https://raw.githubusercontent.com/sakha1370/OpenRay/main/output/all_valid_proxies.txt",
+          "https://cdn.jsdelivr.net/gh/kort0881/vpn-vless-configs-russia@main/githubmirror/clean/vless.txt",
+          "https://raw.githack.com/kort0881/vpn-vless-configs-russia/main/githubmirror/clean/vless.txt",
+          "https://raw.githubusercontent.com/kort0881/vpn-vless-configs-russia/main/githubmirror/clean/vless.txt",
         ),
       ),
       SubscriptionFeed(
-        id = "zieng2_vless",
-        label = "Zieng2 VLESS Reality",
+        id = "kort0881_trojan",
+        label = "Kort0881 Clean Trojan",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/zieng2/wl@main/vless.txt",
-          "https://raw.githubusercontent.com/zieng2/wl/main/vless.txt",
+          "https://cdn.jsdelivr.net/gh/kort0881/vpn-vless-configs-russia@main/githubmirror/clean/trojan.txt",
+          "https://raw.githack.com/kort0881/vpn-vless-configs-russia/main/githubmirror/clean/trojan.txt",
+          "https://raw.githubusercontent.com/kort0881/vpn-vless-configs-russia/main/githubmirror/clean/trojan.txt",
         ),
       ),
       SubscriptionFeed(
-        id = "barry_far_vless",
-        label = "Barry-Far VLESS",
+        id = "tiagorrg_vless_json",
+        label = "Tiagorrg Checker (JSON)",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/vless.txt",
-          "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/vless.txt",
+          "https://tiagorrg.github.io/vless-checker/docs/keys.json",
+          "https://cdn.jsdelivr.net/gh/tiagorrg/vless-checker@main/docs/keys.json",
         ),
       ),
     )
@@ -201,7 +205,7 @@ class ServerRepository(
     val request = Request.Builder()
       .url(url)
       .header("User-Agent", "TapTunnel-Android/1.0")
-      .header("Accept", "text/plain, */*")
+      .header("Accept", "application/json, text/plain, */*")
       .get()
       .build()
 

@@ -272,24 +272,45 @@ fun HomeScreen(
 
 @Composable
 private fun StatusHeader(tunnelState: TunnelUiState) {
+  val isAutoHopping = (tunnelState.connectionState == VpnConnectionState.CONNECTED ||
+    tunnelState.connectionState == VpnConnectionState.CONNECTING) &&
+    !tunnelState.isChannelVerified &&
+    tunnelState.autoHopAttempt > 0
+
   val statusColor by animateColorAsState(
-    targetValue = when (tunnelState.connectionState) {
-      VpnConnectionState.CONNECTED -> EmeraldSignal
-      VpnConnectionState.CONNECTING -> AmberPulse
-      VpnConnectionState.DISCONNECTING -> AmberPulse
-      VpnConnectionState.ERROR -> CoralAlert
-      VpnConnectionState.DISCONNECTED -> ElectricCyan
+    targetValue = when {
+      tunnelState.connectionState == VpnConnectionState.CONNECTED && tunnelState.isChannelVerified -> EmeraldSignal
+      isAutoHopping -> AmberPulse
+      tunnelState.connectionState == VpnConnectionState.CONNECTED -> EmeraldSignal
+      tunnelState.connectionState == VpnConnectionState.CONNECTING -> AmberPulse
+      tunnelState.connectionState == VpnConnectionState.DISCONNECTING -> AmberPulse
+      tunnelState.connectionState == VpnConnectionState.ERROR -> CoralAlert
+      else -> ElectricCyan
     },
     animationSpec = tween(250),
     label = "status_color",
   )
 
-  val statusText = when (tunnelState.connectionState) {
-    VpnConnectionState.DISCONNECTED -> stringResource(R.string.status_disconnected)
-    VpnConnectionState.CONNECTING -> stringResource(R.string.status_connecting)
-    VpnConnectionState.CONNECTED -> stringResource(R.string.status_connected)
-    VpnConnectionState.DISCONNECTING -> stringResource(R.string.status_disconnecting)
-    VpnConnectionState.ERROR -> stringResource(R.string.status_error)
+  val statusText = when {
+    tunnelState.connectionState == VpnConnectionState.CONNECTED && tunnelState.isChannelVerified ->
+      "КАНАЛ ПРОВЕРЕН"
+    isAutoHopping ->
+      "ПОДБОР КАНАЛА ${tunnelState.autoHopAttempt}/${tunnelState.autoHopMaxAttempts}"
+    tunnelState.connectionState == VpnConnectionState.DISCONNECTED ->
+      stringResource(R.string.status_disconnected)
+    tunnelState.connectionState == VpnConnectionState.CONNECTING ->
+      stringResource(R.string.status_connecting)
+    tunnelState.connectionState == VpnConnectionState.CONNECTED ->
+      stringResource(R.string.status_connected)
+    tunnelState.connectionState == VpnConnectionState.DISCONNECTING ->
+      stringResource(R.string.status_disconnecting)
+    else -> stringResource(R.string.status_error)
+  }
+
+  val messageColor = when {
+    tunnelState.connectionState == VpnConnectionState.CONNECTED && tunnelState.isChannelVerified -> EmeraldSignal
+    isAutoHopping -> AmberPulse
+    else -> MaterialTheme.colorScheme.onSurfaceVariant
   }
 
   Column(
@@ -351,12 +372,26 @@ private fun StatusHeader(tunnelState: TunnelUiState) {
     Spacer(modifier = Modifier.height(6.dp))
     Text(
       text = tunnelState.statusMessage,
-      style = MaterialTheme.typography.bodyMedium,
-      color = MaterialTheme.colorScheme.onSurfaceVariant,
+      style = if (tunnelState.isChannelVerified) {
+        MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
+      } else {
+        MaterialTheme.typography.bodyMedium
+      },
+      color = messageColor,
       textAlign = TextAlign.Center,
       maxLines = 2,
       overflow = TextOverflow.Ellipsis,
+      modifier = Modifier.testTag("vpn_status_message"),
     )
+    if (tunnelState.isChannelVerified && !tunnelState.exitIp.isNullOrBlank()) {
+      Spacer(modifier = Modifier.height(2.dp))
+      Text(
+        text = "Внешний IP: ${tunnelState.exitIp}",
+        style = MaterialTheme.typography.labelSmall,
+        color = EmeraldSignal.copy(alpha = 0.9f),
+        textAlign = TextAlign.Center,
+      )
+    }
   }
 }
 

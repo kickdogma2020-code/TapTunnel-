@@ -5,18 +5,21 @@ import com.example.servers.model.VpnProtocol
 import com.example.servers.model.VpnServer
 import java.net.URLDecoder
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 
 object ConfigParser {
   private val json = Json {
     ignoreUnknownKeys = true
     isLenient = true
   }
+
+  private val allowedSingBoxTransports = setOf("tcp", "ws", "grpc", "http", "httpupgrade")
 
   private val supportedPrefixes = listOf(
     "vless://",
@@ -52,22 +55,57 @@ object ConfigParser {
   }
 
   /**
-   * Parses raw subscription text (plain URI lines or Base64-encoded subscription list)
+   * Parses raw subscription text (plain URI lines, JSON payload like `keys.json`, or Base64-encoded list)
    * and returns deduplicated [VpnServer] entries keyed by host:port.
    */
   fun parseSubscription(rawContent: String, sourceLabel: String = ""): List<VpnServer> {
     val trimmed = rawContent.trim()
     if (trimmed.isEmpty()) return emptyList()
 
-    val decodedText = maybeDecodeBase64Subscription(trimmed)
-    val parsed = decodedText
-      .lineSequence()
+    val candidateLines: Sequence<String> = if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      extractUrisFromJson(trimmed).asSequence()
+    } else {
+      maybeDecodeBase64Subscription(trimmed).lineSequence()
+    }
+
+    val parsed = candidateLines
       .map { it.trim() }
       .filter { it.isNotEmpty() && !it.startsWith("#") && !it.startsWith("//") }
       .mapNotNull { line -> parseLine(line, sourceLabel) }
       .toList()
 
     return deduplicateServers(parsed)
+  }
+
+  private fun extractUrisFromJson(jsonText: String): List<String> {
+    val root = runCatching { json.parseToJsonElement(jsonText) }.getOrNull()
+    if (root == null) {
+      return Regex("""(?:vless|vmess|trojan|ss|hy2|hysteria2|wireguard|wg)://[^\s"']+""", RegexOption.IGNORE_CASE)
+        .findAll(jsonText)
+        .map { it.value }
+        .toList()
+    }
+
+    val extracted = mutableListOf<String>()
+    fun walk(element: JsonElement) {
+      when (element) {
+        is JsonPrimitive -> {
+          if (element.isString) {
+            val content = element.content.trim()
+            if (content.isNotEmpty()) {
+              content.lineSequence()
+                .map { it.trim() }
+                .filter { line -> supportedPrefixes.any { prefix -> line.startsWith(prefix, ignoreCase = true) } }
+                .forEach { extracted.add(it) }
+            }
+          }
+        }
+        is JsonArray -> element.forEach(::walk)
+        is JsonObject -> element.values.forEach(::walk)
+      }
+    }
+    walk(root)
+    return extracted
   }
 
   /**
@@ -165,13 +203,24 @@ object ConfigParser {
     return byEndpoint.values.toList()
   }
 
+  private fun normalizeAndValidateTransport(rawTransport: String?): String? {
+    val normalized = when (val lower = rawTransport?.trim()?.lowercase().orEmpty()) {
+      "", "raw" -> "tcp"
+      "websocket" -> "ws"
+      "h2" -> "http"
+      else -> lower
+    }
+    if (normalized == "xhttp" || normalized == "splithttp") return null
+    return normalized.takeIf { it in allowedSingBoxTransports }
+  }
+
   private fun parseVless(uri: String, sourceLabel: String): VpnServer? {
     val parts = splitUriComponents(uri.removePrefix("vless://").removePrefix("VLESS://")) ?: return null
     val uuid = parts.userInfo.trim()
     if (uuid.isEmpty() || parts.host.isEmpty() || parts.port !in 1..65535) return null
 
     val query = parts.query
-    val transport = (query["type"] ?: query["net"] ?: "tcp").lowercase()
+    val transport = normalizeAndValidateTransport(query["type"] ?: query["net"]) ?: return null
     val security = (query["security"] ?: "none").lowercase()
     if (security == "reality" && query["pbk"].isNullOrBlank()) return null
     val displayName = parts.fragment.ifBlank { "${parts.host}:${parts.port}" }
@@ -209,7 +258,7 @@ object ConfigParser {
     val uuid = obj.stringValue("id")?.trim().orEmpty()
     if (host.isEmpty() || uuid.isEmpty() || port !in 1..65535) return null
 
-    val transport = (obj.stringValue("net") ?: "tcp").lowercase()
+    val transport = normalizeAndValidateTransport(obj.stringValue("net")) ?: return null
     val tlsValue = obj.stringValue("tls")?.lowercase().orEmpty()
     val security = if (tlsValue == "tls" || tlsValue == "true" || tlsValue == "1") "tls" else "none"
     val rawName = obj.stringValue("ps")?.trim().orEmpty()
@@ -252,8 +301,9 @@ object ConfigParser {
     if (password.isEmpty() || parts.host.isEmpty() || parts.port !in 1..65535) return null
 
     val query = parts.query
-    val transport = (query["type"] ?: query["net"] ?: "tcp").lowercase()
+    val transport = normalizeAndValidateTransport(query["type"] ?: query["net"]) ?: return null
     val security = (query["security"] ?: "tls").lowercase()
+    if (security == "reality" && query["pbk"].isNullOrBlank()) return null
     val displayName = parts.fragment.ifBlank { "${parts.host}:${parts.port}" }
     val (countryCode, flag) = CountryFlagResolver.resolve(displayName)
 
