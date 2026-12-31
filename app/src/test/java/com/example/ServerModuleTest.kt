@@ -2,6 +2,7 @@ package com.example
 
 import com.example.servers.data.ConfigParser
 import com.example.servers.data.ServerHealthChecker
+import com.example.servers.data.ServerRepository
 import com.example.servers.data.SpeedTestManager
 import com.example.servers.model.HealthCheckProgress
 import com.example.servers.model.ServerListUiState
@@ -198,7 +199,7 @@ class ServerModuleTest {
       assertEquals("tun0", tunInbound["interface_name"]?.jsonPrimitive?.content)
       assertEquals("1400", tunInbound["mtu"]?.jsonPrimitive?.content)
       assertEquals("gvisor", tunInbound["stack"]?.jsonPrimitive?.content)
-      assertEquals("hijack", tunInbound["dns_mode"]?.jsonPrimitive?.content)
+      assertNull(tunInbound["dns_mode"])
       assertEquals("direct-dns", root["route"]!!.jsonObject["default_domain_resolver"]?.jsonPrimitive?.content)
 
       if (server.protocol == VpnProtocol.WIREGUARD) {
@@ -334,7 +335,9 @@ class ServerModuleTest {
     assertEquals("xtls-rprx-vision", realityOut["flow"]?.jsonPrimitive?.content)
     val realityTls = realityOut["tls"]!!.jsonObject
     assertEquals("chrome", realityTls["utls"]!!.jsonObject["fingerprint"]?.jsonPrimitive?.content)
-    assertEquals("", realityTls["reality"]!!.jsonObject["short_id"]?.jsonPrimitive?.content)
+    assertNull(realityTls["reality"]!!.jsonObject["short_id"])
+    assertNull(realityJson["route"]!!.jsonObject["auto_detect_interface"])
+    assertNull(realityJson["route"]!!.jsonObject["rules"])
 
     val wsJson = Json.parseToJsonElement(SingBoxConfigBuilder.buildSpeedTestConfigJson(parsed[1], 18091)!!).jsonObject
     val wsOut = wsJson["outbounds"]!!.jsonArray.first().jsonObject
@@ -398,5 +401,46 @@ class ServerModuleTest {
     val state = ServerListUiState(allCheckedServers = listOf(ru, de))
     assertEquals("de.example.net", state.visibleServers.first().host)
     assertEquals("de.example.net", state.bestForeignServer?.host)
+  }
+
+  @Test
+  fun healthChecker_singleProbe_streamsWorkingServersImmediatelyAndLogsFirstError() = runTest {
+    val servers = ConfigParser.parseSubscription(
+      listOf(
+        "trojan://p1@first.example.net:443?security=tls&sni=first.example.net#First",
+        "trojan://p2@alive.example.net:443?security=tls&sni=alive.example.net#Alive",
+        "trojan://p3@third.example.net:443?security=tls&sni=third.example.net#Third",
+      ).joinToString("\n"),
+    )
+    val logErrorFlags = mutableListOf<Boolean>()
+    val liveEmissions = mutableListOf<List<String>>()
+    val checker = ServerHealthChecker(
+      singleProbe = { server, _, logErrors ->
+        logErrorFlags += logErrors
+        if (server.host == "alive.example.net") 77L else null
+      },
+    )
+
+    checker.checkServers(servers) { progress, snapshot ->
+      if (progress.isRunning && snapshot.isNotEmpty()) {
+        liveEmissions += snapshot.map { it.host }
+      }
+    }
+
+    assertEquals(listOf(true, false, false), logErrorFlags)
+    assertTrue("Expected working server to appear in UI immediately before completion", liveEmissions.isNotEmpty())
+    assertEquals(listOf("alive.example.net"), liveEmissions.first())
+  }
+
+  @Test
+  fun serverRepository_includesJsDelivrVlessRealityHy2FeedsAnd15sTimeout() {
+    assertEquals(15L, ServerRepository.TIMEOUT_SECONDS)
+    assertEquals(150, ServerRepository.MAX_CHECK_CANDIDATES)
+    val allUrls = ServerRepository.defaultFeeds.flatMap { it.urls }
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/vless.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/Epodonios/v2ray-configs@main/Splitted-By-Protocol/vless.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/yebekhe/TVC@main/subscriptions/xray/normal/vless"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/yebekhe/TVC@main/subscriptions/xray/normal/reality"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/yebekhe/TVC@main/subscriptions/xray/normal/hy2"))
   }
 }

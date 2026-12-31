@@ -15,11 +15,16 @@ import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 
 /**
- * Converts a parsed [VpnServer] into a valid `sing-box` 1.14 JSON configuration
+ * Converts a parsed [VpnServer] into a strict `sing-box` 1.14.10 JSON configuration
  * ready for `libbox` (`CommandServer.startOrReloadService(...)`).
  *
- * OpenVPN profiles are handled separately via [extractOpenVpnProfile] since
- * `sing-box` does not natively support OpenVPN client tunnels.
+ * Key 1.14 rules enforced:
+ * - `tun` inbound uses `"address": ["172.19.0.1/30"]` (never legacy `inet4_address`).
+ * - Empty string parameters (`flow`, `short_id`, `path`, `host`, `service_name`, etc.)
+ *   are completely omitted from the JSON object rather than emitted as `""`.
+ * - Headless HTTP 204 / speed test configs use ONLY a single `mixed` inbound on
+ *   `127.0.0.1:<freePort>` and one outbound (no `tun`, no complex `route.rules`,
+ *   no `auto_detect_interface` that can fail on unprivileged Android sockets).
  */
 object SingBoxConfigBuilder {
   private val prettyJson = Json { prettyPrint = true }
@@ -56,7 +61,7 @@ object SingBoxConfigBuilder {
 
   /**
    * Pre-validates scraped server entries so broken/unsupported URIs are skipped before
-   * starting `libbox` (`SOCKS server general failure` prevention).
+   * starting `libbox`.
    */
   fun isConfigSupported(server: VpnServer): Boolean {
     if (!supportsSingBox(server.protocol)) return false
@@ -171,7 +176,6 @@ object SingBoxConfigBuilder {
           put("auto_route", true)
           put("strict_route", true)
           put("stack", safeStack)
-          put("dns_mode", "hijack")
         }
         addJsonObject {
           put("type", "mixed")
@@ -229,9 +233,9 @@ object SingBoxConfigBuilder {
   }
 
   /**
-   * Builds a minimal headless `sing-box` 1.14 JSON config with ONLY a local `mixed`
-   * SOCKS5/HTTP inbound (no `tun` interface) for running real download speed tests
-   * or single-server HTTP 204 health checks without activating Android's system VPN.
+   * Builds a minimal headless `sing-box` 1.14.10 JSON config with ONLY one local `mixed`
+   * inbound (`127.0.0.1:<localProxyPort>`) and ONE proxy outbound (or WireGuard endpoint).
+   * No `tun` inbound, no `auto_detect_interface`, and no complex `route.rules`.
    */
   fun buildSpeedTestConfigJson(
     server: VpnServer,
@@ -249,7 +253,7 @@ object SingBoxConfigBuilder {
     val config = buildJsonObject {
       putJsonObject("log") {
         put("disabled", false)
-        put("level", "warn")
+        put("level", "error")
       }
       putJsonObject("dns") {
         putJsonArray("servers") {
@@ -266,7 +270,7 @@ object SingBoxConfigBuilder {
       putJsonArray("inbounds") {
         addJsonObject {
           put("type", "mixed")
-          put("tag", "mixed-speedtest")
+          put("tag", "mixed-in")
           put("listen", "127.0.0.1")
           put("listen_port", localProxyPort)
         }
@@ -280,14 +284,9 @@ object SingBoxConfigBuilder {
         if (proxyOutbound != null) {
           add(proxyOutbound)
         }
-        addJsonObject {
-          put("type", "direct")
-          put("tag", "direct")
-        }
       }
       putJsonObject("route") {
         put("default_domain_resolver", "direct-dns")
-        put("auto_detect_interface", true)
         put("final", "proxy")
       }
     }
@@ -296,9 +295,8 @@ object SingBoxConfigBuilder {
   }
 
   /**
-   * Builds ONE headless `sing-box` 1.14 config that exposes a dedicated local `mixed` port
-   * for each candidate server in [targets], routing `in_<key>` directly to `srv_<key>`.
-   * Allows fast parallel HTTP 204 health checks without spawning dozens of `CommandServer`s.
+   * Builds a headless `sing-box` 1.14 config that exposes a dedicated local `mixed` port
+   * for each candidate server in [targets], routing `in_<index>` directly to `srv_<index>`.
    */
   fun buildBatchProbeConfigJson(
     targets: List<Pair<VpnServer, Int>>,
@@ -335,7 +333,7 @@ object SingBoxConfigBuilder {
 
     val config = buildJsonObject {
       putJsonObject("log") {
-        put("disabled", true)
+        put("disabled", false)
         put("level", "error")
       }
       putJsonObject("dns") {
@@ -377,7 +375,6 @@ object SingBoxConfigBuilder {
       }
       putJsonObject("route") {
         put("default_domain_resolver", "direct-dns")
-        put("auto_detect_interface", true)
         put("final", "direct")
         putJsonArray("rules") {
           rules.forEach { (inTag, outTag) ->
@@ -424,7 +421,7 @@ object SingBoxConfigBuilder {
     return buildJsonObject {
       put("type", "vless")
       put("tag", tag)
-      put("server", server.host)
+      put("server", server.host.trim())
       put("server_port", server.port)
       put("uuid", p["uuid"].orEmpty().trim())
       if (sanitizedFlow.isNotEmpty()) {
@@ -445,7 +442,7 @@ object SingBoxConfigBuilder {
     return buildJsonObject {
       put("type", "vmess")
       put("tag", tag)
-      put("server", server.host)
+      put("server", server.host.trim())
       put("server_port", server.port)
       put("uuid", p["uuid"].orEmpty().trim())
       put("security", safeCipher)
@@ -461,7 +458,7 @@ object SingBoxConfigBuilder {
     return buildJsonObject {
       put("type", "trojan")
       put("tag", tag)
-      put("server", server.host)
+      put("server", server.host.trim())
       put("server_port", server.port)
       put("password", p["password"].orEmpty())
       putTlsObject(server, defaultEnabled = true)
@@ -475,7 +472,7 @@ object SingBoxConfigBuilder {
     return buildJsonObject {
       put("type", "shadowsocks")
       put("tag", tag)
-      put("server", server.host)
+      put("server", server.host.trim())
       put("server_port", server.port)
       put("method", method)
       put("password", p["password"].orEmpty())
@@ -487,12 +484,12 @@ object SingBoxConfigBuilder {
     val obfsType = p["obfs"].orEmpty().trim().lowercase()
     val obfsPassword = p["obfs-password"].orEmpty()
     val insecure = p["insecure"] == "1" || p["insecure"].equals("true", true) || p["allowinsecure"] == "1"
-    val sni = p["sni"]?.ifBlank { p["peer"] }?.ifBlank { server.host } ?: server.host
+    val sni = p["sni"]?.ifBlank { p["peer"] }?.ifBlank { server.host }?.trim().orEmpty()
 
     return buildJsonObject {
       put("type", "hysteria2")
       put("tag", tag)
-      put("server", server.host)
+      put("server", server.host.trim())
       put("server_port", server.port)
       put("password", p["password"].orEmpty())
       if (obfsType == "salamander" && obfsPassword.isNotBlank()) {
@@ -503,7 +500,7 @@ object SingBoxConfigBuilder {
       }
       putJsonObject("tls") {
         put("enabled", true)
-        put("server_name", sni)
+        if (sni.isNotEmpty()) put("server_name", sni)
         if (insecure) put("insecure", true)
         val alpn = p["alpn"].orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }
         if (alpn.isNotEmpty()) {
@@ -540,7 +537,7 @@ object SingBoxConfigBuilder {
       put("mtu", mtu)
       putJsonArray("peers") {
         addJsonObject {
-          put("address", server.host)
+          put("address", server.host.trim())
           put("port", server.port)
           put("public_key", publicKey)
           p["presharedkey"]?.takeIf { it.isNotBlank() }?.let { put("pre_shared_key", it.trim()) }
@@ -562,14 +559,16 @@ object SingBoxConfigBuilder {
     val isReality = server.isReality
     val rawSni = p["sni"]?.ifBlank { p["peer"] }?.ifBlank {
       if (!isReality) p["host"] else ""
-    }?.ifBlank { server.host } ?: server.host
+    }?.ifBlank { server.host }.orEmpty()
     val sni = rawSni.trim()
     val fp = sanitizeFingerprint(p["fp"].orEmpty())
     val insecure = p["allowinsecure"] == "1" || p["insecure"] == "1" || p["insecure"].equals("true", true)
 
     putJsonObject("tls") {
       put("enabled", true)
-      put("server_name", sni)
+      if (sni.isNotEmpty()) {
+        put("server_name", sni)
+      }
       if (!isReality && insecure) put("insecure", true)
 
       if (!isReality) {
@@ -589,15 +588,16 @@ object SingBoxConfigBuilder {
       if (isReality) {
         val pbk = p["pbk"].orEmpty().trim()
         val rawSid = p["sid"].orEmpty().trim()
-        val safeSid = if (rawSid.isNotEmpty() && rawSid.length <= 16 && rawSid.length % 2 == 0 && hexRegex.matches(rawSid)) {
-          rawSid
-        } else {
-          ""
-        }
+        val validSid = rawSid.isNotEmpty() &&
+          rawSid.length <= 16 &&
+          rawSid.length % 2 == 0 &&
+          hexRegex.matches(rawSid)
         putJsonObject("reality") {
           put("enabled", true)
           put("public_key", pbk)
-          put("short_id", safeSid)
+          if (validSid) {
+            put("short_id", rawSid)
+          }
         }
       }
     }
@@ -607,13 +607,15 @@ object SingBoxConfigBuilder {
     val p = server.params
     when (server.transport.trim().lowercase()) {
       "ws", "websocket" -> {
-        val rawPath = p["path"]?.ifBlank { "/" } ?: "/"
-        val (cleanPath, maxEarlyData) = parseWsEarlyData(rawPath)
+        val rawPath = p["path"].orEmpty().trim()
+        val (cleanPath, maxEarlyData) = if (rawPath.isNotEmpty()) parseWsEarlyData(rawPath) else ("" to null)
         putJsonObject("transport") {
           put("type", "ws")
-          put("path", cleanPath)
+          if (cleanPath.isNotEmpty()) {
+            put("path", cleanPath)
+          }
           val wsHost = p["host"]?.ifBlank { p["sni"] }.orEmpty().trim()
-          if (wsHost.isNotBlank()) {
+          if (wsHost.isNotEmpty()) {
             putJsonObject("headers") {
               put("Host", wsHost)
             }
@@ -628,7 +630,9 @@ object SingBoxConfigBuilder {
         val serviceName = p["servicename"]?.ifBlank { p["path"] }.orEmpty().trim()
         putJsonObject("transport") {
           put("type", "grpc")
-          put("service_name", serviceName)
+          if (serviceName.isNotEmpty()) {
+            put("service_name", serviceName)
+          }
         }
       }
       "http", "h2" -> {
@@ -638,7 +642,10 @@ object SingBoxConfigBuilder {
           if (httpHost.isNotEmpty()) {
             putJsonArray("host") { httpHost.forEach { add(it) } }
           }
-          p["path"]?.takeIf { it.isNotBlank() }?.let { put("path", it) }
+          val cleanPath = p["path"].orEmpty().trim()
+          if (cleanPath.isNotEmpty()) {
+            put("path", cleanPath)
+          }
         }
       }
     }
@@ -648,7 +655,7 @@ object SingBoxConfigBuilder {
     val edMatch = Regex("""[?&]ed=(\d+)""").find(rawPath)
     val maxEarlyData = edMatch?.groupValues?.get(1)?.toIntOrNull()
     val cleaned = if (edMatch != null) {
-      rawPath.substringBefore("?ed=").substringBefore("&ed=").ifBlank { "/" }
+      rawPath.substringBefore("?ed=").substringBefore("&ed=").trim()
     } else {
       rawPath
     }

@@ -15,33 +15,30 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 /**
- * Probes a batch of VPN servers and returns a map of `server.id -> realHttp204LatencyMs`
- * ONLY for servers that genuinely completed an HTTPS request to
- * `https://www.gstatic.com/generate_204` and returned HTTP `204`.
+ * Probes a single VPN server via headless `libbox` and returns latency in ms
+ * ONLY if `HEAD https://www.gstatic.com/generate_204` genuinely returned HTTP `204`.
  */
-fun interface BatchServerProbe {
-  suspend fun probeBatch(servers: List<VpnServer>, timeoutMs: Int): Map<String, Long>
+fun interface SingleServerHttp204Probe {
+  suspend fun probe(server: VpnServer, timeoutMs: Int, logErrors: Boolean): Long?
 }
 
 class ServerHealthChecker(
   private val maxConcurrency: Int = DEFAULT_CONCURRENCY,
   private val timeoutMs: Int = DEFAULT_TIMEOUT_MS,
-  private val batchSize: Int = DEFAULT_BATCH_SIZE,
   private val probe: ((host: String, port: Int, timeoutMs: Int) -> Long?)? = null,
-  private val batchProbe: BatchServerProbe? = null,
+  private val singleProbe: SingleServerHttp204Probe? = null,
 ) {
 
   companion object {
-    const val DEFAULT_CONCURRENCY = 16
-    const val DEFAULT_BATCH_SIZE = 16
+    const val DEFAULT_CONCURRENCY = 12
     const val DEFAULT_TIMEOUT_MS = 3000
     const val GENERATE_204_URL = "https://www.gstatic.com/generate_204"
   }
 
   /**
-   * Verifies real end-to-end tunnel connectivity (strict HTTP 204 via headless `libbox` when
-   * [batchProbe] is supplied), emits incremental progress and live-sorted available servers via
-   * [onProgress], and returns available servers sorted with foreign nodes ahead of RU relays.
+   * Verifies real end-to-end tunnel connectivity (strict HTTP 204 via minimal headless
+   * `libbox` `mixed` inbound when [singleProbe] is provided) and streams EVERY working server
+   * immediately to [onProgress] as soon as it responds with HTTP `204`.
    */
   suspend fun checkServers(
     servers: List<VpnServer>,
@@ -55,13 +52,10 @@ class ServerHealthChecker(
 
     onProgress(HealthCheckProgress(0, total, 0, isRunning = true), emptyList())
 
-    val finalSorted: List<VpnServer> = if (batchProbe != null) {
-      runBatchedProbe(servers, batchProbe, onProgress)
-    } else if (probe != null) {
-      runPerServerProbe(servers, probe, onProgress)
-    } else {
-      // No probe configured: mark unchecked as unavailable rather than trusting fake TCP pings
-      servers.map { it.copy(pingMs = null, isAvailable = false) }.filter { it.isAvailable == true }
+    val finalSorted: List<VpnServer> = when {
+      singleProbe != null -> runLiveStreamingProbe(servers, singleProbe, onProgress)
+      probe != null -> runPerServerProbe(servers, probe, onProgress)
+      else -> emptyList()
     }
 
     onProgress(
@@ -77,9 +71,9 @@ class ServerHealthChecker(
     finalSorted
   }
 
-  private suspend fun runBatchedProbe(
+  private suspend fun runLiveStreamingProbe(
     servers: List<VpnServer>,
-    probeRunner: BatchServerProbe,
+    probeRunner: SingleServerHttp204Probe,
     onProgress: (HealthCheckProgress, List<VpnServer>) -> Unit,
   ): List<VpnServer> {
     val total = servers.size
@@ -87,42 +81,29 @@ class ServerHealthChecker(
     var checkedCount = 0
     var aliveCount = 0
 
-    // Prioritize foreign sing-box compatible servers first so working nodes appear immediately
-    val ordered = servers.sortedWith(
-      compareBy<VpnServer> { it.isRuRelay || it.countryCode.equals("RU", ignoreCase = true) }
-        .thenByDescending { SingBoxConfigBuilder.isConfigSupported(it) },
-    )
-
-    val batches = ordered.chunked(batchSize.coerceIn(1, 24))
-    for (batch in batches) {
-      val supported = batch.filter { SingBoxConfigBuilder.isConfigSupported(it) }
-      val unsupported = batch.filterNot { SingBoxConfigBuilder.isConfigSupported(it) }
-
-      for (srv in unsupported) {
-        checkedResults += srv.copy(pingMs = null, isAvailable = false)
-        checkedCount++
+    for ((index, server) in servers.withIndex()) {
+      val supported = SingBoxConfigBuilder.isConfigSupported(server)
+      val ping = if (supported) {
+        withContext(Dispatchers.IO) {
+          // Force detailed error + JSON snippet logging on the very first server
+          probeRunner.probe(server, timeoutMs, logErrors = index == 0)
+        }
+      } else {
+        null
       }
 
-      if (supported.isNotEmpty()) {
-        val latencies = withContext(Dispatchers.IO) {
-          probeRunner.probeBatch(supported, timeoutMs)
-        }
-        for (srv in supported) {
-          val latency = latencies[srv.id]
-          if (latency != null) {
-            aliveCount++
-            checkedResults += srv.copy(pingMs = latency, isAvailable = true)
-          } else {
-            checkedResults += srv.copy(pingMs = null, isAvailable = false)
-          }
-          checkedCount++
-        }
+      val updated = server.copy(pingMs = ping, isAvailable = ping != null)
+      checkedResults += updated
+      checkedCount++
+      if (ping != null) {
+        aliveCount++
       }
 
+      // Stream working HTTP 204 servers immediately into UI; update progress every check
       val snapshot = sortAlive(checkedResults)
       onProgress(
         HealthCheckProgress(
-          checked = checkedCount.coerceAtMost(total),
+          checked = checkedCount,
           total = total,
           alive = aliveCount,
           isRunning = checkedCount < total,

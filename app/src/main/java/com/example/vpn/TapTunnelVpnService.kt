@@ -221,7 +221,16 @@ class TapTunnelVpnService : VpnService() {
 
     try {
       LibboxRuntime.ensureInitialized(applicationContext)
-      Libbox.checkConfig(configJson)
+      try {
+        Libbox.checkConfig(configJson)
+      } catch (cfgErr: Exception) {
+        val msg = "libbox.checkConfig: ${cfgErr.javaClass.simpleName}: ${cfgErr.message}"
+        TunnelStateHolder.addLog(
+          "$msg\nJSON: ${configJson.replace("\n", " ").take(280)}",
+          LogLevel.ERROR,
+        )
+        throw cfgErr
+      }
 
       val adapter = SingBoxPlatformAdapter(
         vpnService = this,
@@ -259,7 +268,7 @@ class TapTunnelVpnService : VpnService() {
       startSingBoxStatsLoop()
       startPingLoop(mixedPort)
     } catch (e: Exception) {
-      val errorMsg = e.message?.takeIf { it.isNotBlank() } ?: "Не удалось запустить ядро sing-box"
+      val errorMsg = "${e.javaClass.simpleName}: ${e.message?.takeIf { it.isNotBlank() } ?: "Не удалось запустить ядро sing-box"}"
       TunnelStateHolder.addLog("Ошибка запуска sing-box: $errorMsg", LogLevel.ERROR)
       cleanupResourcesSync()
       TunnelStateHolder.setError(errorMsg)

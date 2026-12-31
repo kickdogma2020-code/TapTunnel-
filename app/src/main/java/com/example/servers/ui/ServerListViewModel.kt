@@ -28,7 +28,9 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   private val repository = ServerRepository()
   private val speedTestManager = SpeedTestManager(application)
   private val healthChecker = ServerHealthChecker(
-    batchProbe = { batch, timeout -> speedTestManager.probeHttp204Batch(batch, timeout) },
+    singleProbe = { server, timeout, logErrors ->
+      speedTestManager.probeHttp204Single(server, timeout, logErrors)
+    },
   )
   private val prefsRepository = SubscriptionPreferencesRepository(application)
 
@@ -72,10 +74,15 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
       }
 
       try {
+        speedTestManager.resetErrorLogBudget()
         val result = repository.fetchAllServers(
           customUrls = customUrls,
           includeOpenVpn = includeOpenVpn,
         )
+
+        result.errors.forEach { err ->
+          TunnelStateHolder.addLog("Источник не загружен: $err", LogLevel.WARN)
+        }
 
         if (result.servers.isEmpty()) {
           val reason = result.errors.firstOrNull() ?: "Не удалось загрузить ни одного списка"
@@ -89,23 +96,24 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
               healthProgress = HealthCheckProgress(),
             )
           }
-          TunnelStateHolder.addLog("Автообновление: $reason", LogLevel.WARN)
+          TunnelStateHolder.addLog("Автообновление: $reason", LogLevel.ERROR)
           return@launch
         }
 
+        val ruNote = if (result.filteredRuCount > 0) " (отсеяно РФ: ${result.filteredRuCount})" else ""
         _uiState.update {
           it.copy(
             isFetching = false,
-            totalParsedCount = result.servers.size,
+            totalParsedCount = result.totalParsedBeforeFilter,
             succeededSources = result.succeededSources,
             totalSources = result.totalSources,
-            fetchStatusMessage = "Загружено ${result.servers.size} узлов (${result.succeededSources}/${result.totalSources} источников). Проверка HTTP 204 через libbox…",
+            fetchStatusMessage = "Выбрано ${result.servers.size} из ${result.totalParsedBeforeFilter} узлов$ruNote • источники ${result.succeededSources}/${result.totalSources}. Проверка HTTP 204…",
             healthProgress = HealthCheckProgress(0, result.servers.size, 0, isRunning = true),
           )
         }
 
         TunnelStateHolder.addLog(
-          "Подписки загружены: ${result.servers.size} уникальных серверов (${result.succeededSources}/${result.totalSources} источников)",
+          "Подписки: ${result.succeededSources}/${result.totalSources} источников, спарсено ${result.totalParsedBeforeFilter} (отсеяно РФ: ${result.filteredRuCount}), к проверке ${result.servers.size} случайных",
           LogLevel.INFO,
         )
 
