@@ -123,8 +123,8 @@ class ServerHealthChecker(
       .filter { normalizedCountry == null || it.countryCode.equals(normalizedCountry, ignoreCase = true) }
       .sortedWith(
         compareBy<VpnServer> { it.verifyState == ServerVerifyState.TIMEOUT }
-          .thenBy { it.pingMs ?: Long.MAX_VALUE }
-          .thenBy { protocolPriority(it) },
+          .thenBy { protocolPriority(it) }
+          .thenBy { it.pingMs ?: Long.MAX_VALUE },
       )
       .take(maxCandidates.coerceAtLeast(1))
       .toList()
@@ -344,6 +344,7 @@ class ServerHealthChecker(
   private fun protocolPriority(server: VpnServer): Int = when {
     server.isReality -> 0
     server.protocol == VpnProtocol.HYSTERIA2 -> 1
+    ConfigParser.isPlainWsTls(server) -> 5
     server.protocol == VpnProtocol.TROJAN -> 2
     server.protocol == VpnProtocol.VLESS -> 3
     else -> 4

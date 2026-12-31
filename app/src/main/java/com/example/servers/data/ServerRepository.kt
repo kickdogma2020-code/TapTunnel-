@@ -51,21 +51,35 @@ class ServerRepository(
         ),
       ),
       SubscriptionFeed(
-        id = "kort0881_vless",
-        label = "Kort0881 Clean VLESS",
+        id = "avencores_1",
+        label = "AvenCores Reality #1",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/kort0881/vpn-vless-configs-russia@main/githubmirror/clean/vless.txt",
-          "https://raw.githack.com/kort0881/vpn-vless-configs-russia/main/githubmirror/clean/vless.txt",
-          "https://raw.githubusercontent.com/kort0881/vpn-vless-configs-russia/main/githubmirror/clean/vless.txt",
+          "https://cdn.jsdelivr.net/gh/AvenCores/goida-vpn-configs@main/githubmirror/1.txt",
+          "https://raw.githubusercontent.com/AvenCores/goida-vpn-configs/main/githubmirror/1.txt",
         ),
       ),
       SubscriptionFeed(
-        id = "kort0881_trojan",
-        label = "Kort0881 Clean Trojan",
+        id = "avencores_2",
+        label = "AvenCores Reality #2",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/kort0881/vpn-vless-configs-russia@main/githubmirror/clean/trojan.txt",
-          "https://raw.githack.com/kort0881/vpn-vless-configs-russia/main/githubmirror/clean/trojan.txt",
-          "https://raw.githubusercontent.com/kort0881/vpn-vless-configs-russia/main/githubmirror/clean/trojan.txt",
+          "https://cdn.jsdelivr.net/gh/AvenCores/goida-vpn-configs@main/githubmirror/2.txt",
+          "https://raw.githubusercontent.com/AvenCores/goida-vpn-configs/main/githubmirror/2.txt",
+        ),
+      ),
+      SubscriptionFeed(
+        id = "zieng2_vless",
+        label = "Zieng2 VLESS Pool",
+        urls = listOf(
+          "https://cdn.jsdelivr.net/gh/zieng2/wl@main/vless.txt",
+          "https://raw.githubusercontent.com/zieng2/wl/main/vless.txt",
+        ),
+      ),
+      SubscriptionFeed(
+        id = "barryfar_vless",
+        label = "Barry-Far VLESS Pool",
+        urls = listOf(
+          "https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/vless.txt",
+          "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/vless.txt",
         ),
       ),
       SubscriptionFeed(
@@ -150,8 +164,13 @@ class ServerRepository(
     val nonRu = deduped.filterNot { it.isRuRelay || it.countryCode.equals("RU", ignoreCase = true) }
     val filteredRuCount = deduped.size - nonRu.size
 
-    // Prioritize Reality, Hysteria2, and Trojan before falling back to other protocols
-    val sampled = selectPriorityShuffledCandidates(nonRu, maxCandidates)
+    val prioritized = ConfigParser.prioritizeAndFilterByCountry(
+      nonRu,
+      hideWsTlsWhenCountryHasReality = true,
+    )
+
+    // Prioritize Reality and Hysteria2, and push/hide plain WS+TLS without Reality
+    val sampled = selectPriorityShuffledCandidates(prioritized, maxCandidates)
 
     FetchResult(
       servers = sampled,
@@ -163,17 +182,26 @@ class ServerRepository(
     )
   }
 
-  private fun selectPriorityShuffledCandidates(servers: List<VpnServer>, limit: Int): List<VpnServer> {
-    val supported = servers.filter { SingBoxConfigBuilder.isConfigSupported(it) }
+  internal fun selectPriorityShuffledCandidates(servers: List<VpnServer>, limit: Int): List<VpnServer> {
+    val supported = ConfigParser.prioritizeAndFilterByCountry(
+      servers.filter { SingBoxConfigBuilder.isConfigSupported(it) },
+      hideWsTlsWhenCountryHasReality = true,
+    )
 
     val reality = supported.filter { it.isReality }.shuffled()
     val hysteria2 = supported.filter { it.protocol == VpnProtocol.HYSTERIA2 }.shuffled()
-    val trojan = supported.filter { it.protocol == VpnProtocol.TROJAN && !it.isReality }.shuffled()
-    val others = supported.filter {
-      !it.isReality && it.protocol != VpnProtocol.HYSTERIA2 && it.protocol != VpnProtocol.TROJAN
+    val nonWsTrojan = supported.filter {
+      it.protocol == VpnProtocol.TROJAN && !it.isReality && !ConfigParser.isPlainWsTls(it)
     }.shuffled()
+    val nonWsOthers = supported.filter {
+      !it.isReality &&
+        it.protocol != VpnProtocol.HYSTERIA2 &&
+        it.protocol != VpnProtocol.TROJAN &&
+        !ConfigParser.isPlainWsTls(it)
+    }.shuffled()
+    val plainWsTlsFallback = supported.filter { ConfigParser.isPlainWsTls(it) }.shuffled()
 
-    val priorityPool = (reality + hysteria2 + trojan + others)
+    val priorityPool = (reality + hysteria2 + nonWsTrojan + nonWsOthers + plainWsTlsFallback)
       .distinctBy { it.id }
 
     return if (priorityPool.size <= limit) priorityPool else priorityPool.take(limit)

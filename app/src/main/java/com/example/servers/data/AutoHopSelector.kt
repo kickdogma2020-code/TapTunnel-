@@ -1,6 +1,7 @@
 package com.example.servers.data
 
 import com.example.servers.model.ServerVerifyState
+import com.example.servers.model.VpnProtocol
 import com.example.servers.model.VpnServer
 import com.example.servers.vpn.SingBoxConfigBuilder
 
@@ -35,6 +36,8 @@ object AutoHopSelector {
 
     val comparator = compareByDescending<VpnServer> { it.verifyState == ServerVerifyState.VERIFIED }
       .thenByDescending { it.isReality }
+      .thenByDescending { it.protocol == VpnProtocol.HYSTERIA2 }
+      .thenBy { ConfigParser.isPlainWsTls(it) }
       .thenBy { it.verifiedPingMs ?: it.pingMs ?: Long.MAX_VALUE }
 
     return cleanPool.sortedWith(comparator).firstOrNull()

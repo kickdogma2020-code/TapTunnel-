@@ -532,7 +532,7 @@ class ServerModuleTest {
   }
 
   @Test
-  fun serverRepository_includesVerifiedIgareckKort0881AndTiagorrgFeeds() {
+  fun serverRepository_includesVerifiedIgareckAvenCoresZieng2BarryFarAndTiagorrgFeeds() {
     assertEquals(15L, ServerRepository.TIMEOUT_SECONDS)
     assertEquals(500, ServerRepository.MAX_CHECK_CANDIDATES)
     assertEquals(500, ServerHealthChecker.MAX_TCP_CANDIDATES)
@@ -540,8 +540,11 @@ class ServerModuleTest {
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/BLACK_VLESS_RUS_mobile.txt"))
     assertTrue(allUrls.contains("https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/BLACK_VLESS_RUS_mobile.txt"))
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/BLACK_VLESS_RUS.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/kort0881/vpn-vless-configs-russia@main/githubmirror/clean/vless.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/kort0881/vpn-vless-configs-russia@main/githubmirror/clean/trojan.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/AvenCores/goida-vpn-configs@main/githubmirror/1.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/AvenCores/goida-vpn-configs@main/githubmirror/2.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/zieng2/wl@main/vless.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/vless.txt"))
+    assertTrue(allUrls.none { it.contains("kort0881", ignoreCase = true) })
     assertTrue(allUrls.contains("https://tiagorrg.github.io/vless-checker/docs/keys.json"))
     assertEquals(5_000L, TapTunnelVpnService.AUTO_HOP_PROBE_TIMEOUT_MS)
     assertEquals(60_000L, TapTunnelVpnService.WATCHDOG_INTERVAL_MS)
@@ -761,5 +764,46 @@ class ServerModuleTest {
     )
     assertEquals(false, disconnectedSnap.isConnected)
     assertEquals("Отключено", disconnectedSnap.statusSubtitle)
+  }
+
+  @Test
+  fun configParserAndRepository_prioritizeRealityAndHysteria2AndHideOrDemoteWsTls() {
+    val raw = listOf(
+      // US has ws+tls, hy2, and reality -> ws+tls hidden because US has Reality; Reality first, then Hy2
+      "vless://22222222-2222-2222-2222-222222222222@us-ws.example.net:443?security=tls&sni=us-ws.example.net&type=ws&path=%2Fws#%F0%9F%87%BA%F0%9F%87%B8%20US%20WS",
+      "hy2://pass@us-hy2.example.net:8443?sni=us-hy2.example.net#%F0%9F%87%BA%F0%9F%87%B8%20US%20Hy2",
+      "vless://22222222-2222-2222-2222-222222222222@us-reality.example.net:443?security=reality&sni=www.microsoft.com&pbk=pubKey&type=tcp#%F0%9F%87%BA%F0%9F%87%B8%20US%20Reality",
+      // JP has ws+tls, trojan tcp+tls, and hy2 (NO Reality) -> Hy2 first, Trojan second, ws+tls last
+      "vless://22222222-2222-2222-2222-222222222222@jp-ws.example.net:443?security=tls&sni=jp-ws.example.net&type=ws&path=%2Fws#%F0%9F%87%AF%F0%9F%87%B5%20JP%20WS",
+      "trojan://pass@jp-tr.example.net:443?security=tls&sni=jp-tr.example.net&type=tcp#%F0%9F%87%AF%F0%9F%87%B5%20JP%20Trojan",
+      "hy2://pass@jp-hy2.example.net:8443?sni=jp-hy2.example.net#%F0%9F%87%AF%F0%9F%87%B5%20JP%20Hy2",
+    ).joinToString("\n")
+
+    val parsed = ConfigParser.parseSubscription(raw)
+    assertTrue(parsed.none { it.host == "us-ws.example.net" })
+
+    val usHosts = parsed.filter { it.countryCode == "US" }.map { it.host }
+    assertEquals(listOf("us-reality.example.net", "us-hy2.example.net"), usHosts)
+
+    val jpHosts = parsed.filter { it.countryCode == "JP" }.map { it.host }
+    assertEquals(listOf("jp-hy2.example.net", "jp-tr.example.net", "jp-ws.example.net"), jpHosts)
+
+    // Repository candidate selection prioritizes Reality & Hy2 above plain WS+TLS
+    val repoPool = ServerRepository().selectPriorityShuffledCandidates(parsed, limit = 3)
+    assertEquals(3, repoPool.size)
+    assertEquals("us-reality.example.net", repoPool[0].host)
+    assertTrue(repoPool[1].protocol == VpnProtocol.HYSTERIA2 && repoPool[2].protocol == VpnProtocol.HYSTERIA2)
+
+    // RegionGroup picks JP Hy2 as bestServer even when JP WS+TLS has lower TCP ping
+    val checked = parsed.map { server ->
+      when (server.host) {
+        "jp-ws.example.net" -> server.copy(isAvailable = true, pingMs = 18L)
+        "jp-tr.example.net" -> server.copy(isAvailable = true, pingMs = 60L)
+        else -> server.copy(isAvailable = true, pingMs = null)
+      }
+    }
+    val jpGroup = ServerListUiState(allCheckedServers = checked).regionGroups.first { it.countryCode == "JP" }
+    assertEquals("jp-hy2.example.net", jpGroup.bestServer.host)
+    assertEquals("jp-ws.example.net", jpGroup.servers.last().host)
   }
 }

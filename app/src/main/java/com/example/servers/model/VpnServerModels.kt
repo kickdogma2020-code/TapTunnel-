@@ -1,5 +1,6 @@
 package com.example.servers.model
 
+import com.example.servers.data.ConfigParser
 import com.example.servers.data.GeoIpResolver
 import kotlinx.serialization.Serializable
 
@@ -203,8 +204,8 @@ data class ServerListUiState(
               else Long.MAX_VALUE
             }
             .thenBy { it.verifyState == ServerVerifyState.TIMEOUT }
-            .thenBy { it.pingMs ?: Long.MAX_VALUE }
-            .thenBy { protocolRank(it) },
+            .thenBy { protocolRank(it) }
+            .thenBy { it.pingMs ?: Long.MAX_VALUE },
         )
         val flag = sortedMembers.firstOrNull { it.countryFlag != "🌐" }?.countryFlag
           ?: CountryFlagResolver.codeToFlag(code)
@@ -266,6 +267,7 @@ data class ServerListUiState(
   private fun protocolRank(server: VpnServer): Int = when {
     server.isReality -> 0
     server.protocol == VpnProtocol.HYSTERIA2 -> 1
+    ConfigParser.isPlainWsTls(server) -> 5
     server.protocol == VpnProtocol.TROJAN -> 2
     server.protocol == VpnProtocol.VLESS -> 3
     else -> 4

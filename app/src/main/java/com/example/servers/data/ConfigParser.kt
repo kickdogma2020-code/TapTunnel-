@@ -74,7 +74,8 @@ object ConfigParser {
       .mapNotNull { line -> parseLine(line, sourceLabel) }
       .toList()
 
-    return deduplicateServers(parsed)
+    val deduped = deduplicateServers(parsed)
+    return prioritizeAndFilterByCountry(deduped, hideWsTlsWhenCountryHasReality = true)
   }
 
   private fun extractUrisFromJson(jsonText: String): List<String> {
@@ -201,6 +202,57 @@ object ConfigParser {
       }
     }
     return byEndpoint.values.toList()
+  }
+
+  fun isPlainWsTls(server: VpnServer): Boolean =
+    !server.isReality &&
+      server.protocol != VpnProtocol.HYSTERIA2 &&
+      server.transport.equals("ws", ignoreCase = true) &&
+      server.security.equals("tls", ignoreCase = true)
+
+  fun protocolDisguiseRank(server: VpnServer): Int = when {
+    server.isReality -> 0
+    server.protocol == VpnProtocol.HYSTERIA2 -> 1
+    isPlainWsTls(server) -> 3
+    else -> 2
+  }
+
+  /**
+   * Within each country, puts `Reality` and `Hysteria2` nodes strictly at the top and
+   * pushes plain `ws + tls` nodes (without Reality) to the bottom — or hides plain `ws + tls`
+   * completely when that known country already has at least one `Reality` node.
+   */
+  fun prioritizeAndFilterByCountry(
+    servers: List<VpnServer>,
+    hideWsTlsWhenCountryHasReality: Boolean = true,
+  ): List<VpnServer> {
+    if (servers.isEmpty()) return servers
+
+    val countriesWithReality = if (hideWsTlsWhenCountryHasReality) {
+      servers
+        .asSequence()
+        .filter { it.isReality }
+        .map { it.countryCode.trim().uppercase().ifBlank { "UN" } }
+        .filter { it != "UN" }
+        .toSet()
+    } else {
+      emptySet()
+    }
+
+    val groupedByCountry = LinkedHashMap<String, MutableList<VpnServer>>()
+    for (server in servers) {
+      val code = server.countryCode.trim().uppercase().ifBlank { "UN" }
+      if (hideWsTlsWhenCountryHasReality && code in countriesWithReality && isPlainWsTls(server)) {
+        continue
+      }
+      groupedByCountry.getOrPut(code) { mutableListOf() }.add(server)
+    }
+
+    val result = ArrayList<VpnServer>(servers.size)
+    for (countryServers in groupedByCountry.values) {
+      result.addAll(countryServers.sortedBy { protocolDisguiseRank(it) })
+    }
+    return result
   }
 
   private fun normalizeAndValidateTransport(rawTransport: String?): String? {
