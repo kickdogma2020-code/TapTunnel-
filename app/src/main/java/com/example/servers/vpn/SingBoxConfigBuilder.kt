@@ -41,9 +41,10 @@ object SingBoxConfigBuilder {
   const val DEFAULT_TUN_IPV6_CIDR = "fdfe:dcba:9876::1/126"
   const val DEFAULT_TUN_IPV6_DNS = "fdfe:dcba:9876::2"
   const val DEFAULT_MIXED_PROXY_PORT = 2080
-  const val DEFAULT_TUN_STACK = TunnelSettings.DEFAULT_TUN_STACK // "gvisor"
+  const val DEFAULT_TUN_STACK = TunnelSettings.DEFAULT_TUN_STACK // "mixed"
   const val DEFAULT_DIRECT_DNS_GLOBAL = "8.8.8.8"
   const val DEFAULT_DIRECT_DNS_RU = "77.88.8.8"
+  const val DEFAULT_DOH_PATH = "/dns-query"
 
   private val validUtlsFingerprints = setOf(
     "chrome", "firefox", "edge", "safari", "360", "qq", "ios", "android", "random", "randomized",
@@ -121,12 +122,14 @@ object SingBoxConfigBuilder {
     dnsServer: String = TunnelSettings.DEFAULT_DNS_SERVER,
     bypassRuTraffic: Boolean = true,
     tunStack: String = DEFAULT_TUN_STACK,
+    debugLogging: Boolean = false,
+    useTcpRemoteDnsFallback: Boolean = false,
   ): String? {
     if (!isConfigSupported(server)) return null
 
     val cleanDnsHost = sanitizeDnsHost(dnsServer)
     val safeMtu = tunMtu.coerceIn(MIN_TUN_MTU, MAX_TUN_MTU)
-    val safeStack = if (tunStack.equals("system", ignoreCase = true)) "system" else "gvisor"
+    val safeStack = sanitizeTunStack(tunStack)
     val directDnsServer = DEFAULT_DIRECT_DNS_RU
 
     val isWireGuard = server.protocol == VpnProtocol.WIREGUARD
@@ -137,7 +140,7 @@ object SingBoxConfigBuilder {
     val config = buildJsonObject {
       putJsonObject("log") {
         put("disabled", false)
-        put("level", "info")
+        put("level", if (debugLogging) "info" else "warn")
         put("timestamp", true)
       }
 
@@ -151,9 +154,16 @@ object SingBoxConfigBuilder {
         putJsonArray("servers") {
           addJsonObject {
             put("tag", "remote-dns")
-            put("type", "udp")
-            put("server", cleanDnsHost)
-            put("server_port", 53)
+            if (useTcpRemoteDnsFallback) {
+              put("type", "tcp")
+              put("server", cleanDnsHost)
+              put("server_port", 53)
+            } else {
+              put("type", "https")
+              put("server", cleanDnsHost)
+              put("server_port", 443)
+              put("path", DEFAULT_DOH_PATH)
+            }
             put("detour", "proxy")
           }
           addJsonObject {
@@ -320,6 +330,34 @@ object SingBoxConfigBuilder {
   fun buildBatchProbeConfigJson(
     targets: List<Pair<VpnServer, Int>>,
     dnsServer: String = DEFAULT_DIRECT_DNS_GLOBAL,
+    debugLogging: Boolean = false,
+  ): String? = buildBatchProbeConfigInternal(
+    targets = targets,
+    dnsServer = dnsServer,
+    inboundType = "mixed",
+    debugLogging = debugLogging,
+  )
+
+  /**
+   * Builds a headless `sing-box` 1.14.10 config exposing one dedicated local `socks` inbound
+   * (`127.0.0.1:<freePort>`) per candidate outbound, with `cache_file.enabled = false` and no `tun`.
+   */
+  fun buildBatchSocksProbeConfigJson(
+    targets: List<Pair<VpnServer, Int>>,
+    dnsServer: String = DEFAULT_DIRECT_DNS_GLOBAL,
+    debugLogging: Boolean = false,
+  ): String? = buildBatchProbeConfigInternal(
+    targets = targets,
+    dnsServer = dnsServer,
+    inboundType = "socks",
+    debugLogging = debugLogging,
+  )
+
+  private fun buildBatchProbeConfigInternal(
+    targets: List<Pair<VpnServer, Int>>,
+    dnsServer: String,
+    inboundType: String,
+    debugLogging: Boolean,
   ): String? {
     val validTargets = targets.filter { (server, port) ->
       port in 1..65535 && isConfigSupported(server)
@@ -353,7 +391,8 @@ object SingBoxConfigBuilder {
     val config = buildJsonObject {
       putJsonObject("log") {
         put("disabled", false)
-        put("level", "error")
+        put("level", if (debugLogging) "info" else "warn")
+        put("timestamp", true)
       }
       putJsonObject("experimental") {
         putJsonObject("cache_file") {
@@ -377,7 +416,7 @@ object SingBoxConfigBuilder {
           val inTag = "in_$index"
           if (rules.any { it.first == inTag }) {
             addJsonObject {
-              put("type", "mixed")
+              put("type", inboundType)
               put("tag", inTag)
               put("listen", "127.0.0.1")
               put("listen_port", port)
@@ -713,6 +752,11 @@ object SingBoxConfigBuilder {
       lower.startsWith("random") -> "randomized"
       else -> "chrome"
     }
+  }
+
+  fun sanitizeTunStack(raw: String): String = when (raw.trim().lowercase()) {
+    "mixed", "system", "gvisor" -> raw.trim().lowercase()
+    else -> DEFAULT_TUN_STACK
   }
 
   private fun sanitizeDnsHost(raw: String): String =

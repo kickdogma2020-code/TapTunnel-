@@ -123,6 +123,8 @@ class ServerHealthChecker(
       .filter { normalizedCountry == null || it.countryCode.equals(normalizedCountry, ignoreCase = true) }
       .sortedWith(
         compareBy<VpnServer> { it.verifyState == ServerVerifyState.TIMEOUT }
+          .thenBy { it.isConfirmedRuExit }
+          .thenBy { it.isSuspiciousLowPing }
           .thenBy { protocolPriority(it) }
           .thenBy { it.pingMs ?: Long.MAX_VALUE },
       )
@@ -302,10 +304,9 @@ class ServerHealthChecker(
           }
         }
         val checked = checkedCounter.incrementAndGet()
-        val validPing = ping?.takeIf { it >= 18L }
-        val updated = if (validPing != null) {
+        val updated = if (ping != null) {
           server.copy(
-            pingMs = validPing,
+            pingMs = ping,
             isAvailable = true,
             verifyState = ServerVerifyState.UNCHECKED,
           )
@@ -412,14 +413,16 @@ class ServerHealthChecker(
   private fun sortAliveByTcpPing(items: List<VpnServer>): List<VpnServer> =
     items
       .filter {
-        it.isAvailable == true && (it.pingMs == null || it.pingMs >= 18L) && (
+        it.isAvailable == true && (
           it.pingMs != null ||
             it.protocol == VpnProtocol.HYSTERIA2 ||
-            it.protocol == VpnProtocol.WIREGUARD
+            it.protocol == VpnProtocol.WIREGUARD ||
+            it.isManualSource
           )
       }
       .sortedWith(
-        compareBy<VpnServer> { it.isRuRelay || it.countryCode.equals("RU", ignoreCase = true) || (it.pingMs != null && it.pingMs < 18L) }
+        compareBy<VpnServer> { it.isRuRelay || it.countryCode.equals("RU", ignoreCase = true) || it.isConfirmedRuExit }
+          .thenBy { it.isSuspiciousLowPing }
           .thenBy { it.pingMs ?: Long.MAX_VALUE }
           .thenBy { protocolPriority(it) },
       )

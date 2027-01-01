@@ -33,7 +33,9 @@ object AutoHopSelector {
     server.isReality || server.protocol == VpnProtocol.HYSTERIA2
 
   private fun isExcluded(server: VpnServer, excludedKeys: Set<String>): Boolean =
-    server.id in excludedKeys || (server.endpointKey.isNotBlank() && server.endpointKey in excludedKeys)
+    server.id in excludedKeys ||
+      (server.uniqueConnectionKey.isNotBlank() && server.uniqueConnectionKey in excludedKeys) ||
+      (server.endpointKey.isNotBlank() && server.endpointKey in excludedKeys)
 
   private fun protocolRank(server: VpnServer): Int = when {
     server.isReality -> 0
@@ -49,11 +51,13 @@ object AutoHopSelector {
    * Keeps #1, #2, #3... numbering deterministic even when nodes transition to [ServerVerifyState.TIMEOUT].
    */
   val countryStableComparator: Comparator<VpnServer> =
-    compareByDescending<VpnServer> { it.verifyState == ServerVerifyState.VERIFIED }
+    compareByDescending<VpnServer> { it.verifyState == ServerVerifyState.VERIFIED && !it.isConfirmedRuExit }
+      .thenBy { it.isConfirmedRuExit }
       .thenBy {
         if (it.verifyState == ServerVerifyState.VERIFIED) it.verifiedPingMs ?: Long.MAX_VALUE
         else Long.MAX_VALUE
       }
+      .thenBy { it.isSuspiciousLowPing }
       .thenBy { protocolRank(it) }
       .thenBy { it.pingMs ?: Long.MAX_VALUE }
       .thenBy { it.id }
@@ -63,6 +67,7 @@ object AutoHopSelector {
     strictCountryCode: String?,
     excludedIds: Set<String>,
     isAutoFastest: Boolean = normalizeCountryCode(strictCountryCode) == null,
+    cooldownPenalty: (VpnServer) -> Int = { NodeCooldownStore.instance().sortPenalty(it.uniqueConnectionKey) },
   ): VpnServer? {
     val strictCountry = normalizeCountryCode(strictCountryCode)
     if (!isAutoFastest && strictCountry == null) return null
@@ -74,11 +79,15 @@ object AutoHopSelector {
         server.verifyState != ServerVerifyState.TIMEOUT &&
         SingBoxConfigBuilder.isConfigSupported(server) &&
         (!isAutoFastest || isAutoFastestPreferredProtocol(server)) &&
-        (isAutoFastest || server.countryCode.equals(strictCountry, ignoreCase = true))
+        (isAutoFastest || server.effectiveCountryCode.equals(strictCountry, ignoreCase = true) ||
+          server.countryCode.equals(strictCountry, ignoreCase = true))
     }
     if (cleanPool.isEmpty()) return null
 
-    val comparator = compareByDescending<VpnServer> { it.verifyState == ServerVerifyState.VERIFIED }
+    val comparator = compareBy<VpnServer> { cooldownPenalty(it) }
+      .thenBy { isAutoFastest && it.isConfirmedRuExit }
+      .thenByDescending { it.verifyState == ServerVerifyState.VERIFIED && !it.isConfirmedRuExit }
+      .thenBy { it.isSuspiciousLowPing }
       .thenByDescending { it.isReality }
       .thenByDescending { it.protocol == VpnProtocol.HYSTERIA2 }
       .thenBy { ConfigParser.isPlainWsTls(it) }

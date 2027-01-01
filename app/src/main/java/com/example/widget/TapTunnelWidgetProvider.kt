@@ -13,6 +13,8 @@ import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.model.VpnConnectionState
+import com.example.servers.data.GeoIpResolver
+import com.example.vpn.ConnectionController
 import com.example.vpn.TapTunnelVpnService
 import com.example.vpn.TunnelStateHolder
 
@@ -44,7 +46,7 @@ class TapTunnelWidgetProvider : AppWidgetProvider() {
       (liveState == VpnConnectionState.DISCONNECTED && (stored.isConnected || stored.isConnecting))
 
     if (isCurrentlyActive) {
-      context.startService(TapTunnelVpnService.disconnectIntent(context))
+      ConnectionController.disconnect(context)
       return
     }
 
@@ -144,9 +146,12 @@ class TapTunnelWidgetProvider : AppWidgetProvider() {
           isVerified = live.isChannelVerified,
           autoHopAttempt = live.autoHopAttempt,
           autoHopMaxAttempts = live.autoHopMaxAttempts,
-          flag = TunnelStateHolder.activeFlag.ifBlank { stored.flag },
-          countryLabel = TunnelStateHolder.activeCountryNameRu.ifBlank { stored.countryLabel },
+          flag = live.resolvedCountryFlag ?: TunnelStateHolder.activeFlag.ifBlank { stored.flag },
+          countryLabel = live.resolvedCountryCode?.let { GeoIpResolver.countryNameRu(it) }
+            ?: TunnelStateHolder.activeCountryNameRu.ifBlank { stored.countryLabel },
           exitIp = live.exitIp,
+          phaseLabel = live.phaseLabel,
+          resolvedCountryCode = live.resolvedCountryCode,
         )
       } else {
         stored

@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.system.OsConstants
 import com.example.model.LogLevel
+import com.example.model.LogSource
 import com.example.model.TunnelSettings
 import com.example.servers.vpn.SingBoxConfigBuilder
 import com.example.splittunnel.SplitTunnelMode
@@ -52,6 +53,7 @@ class SingBoxPlatformAdapter(
   private val onSplitTunnelSettingsProvider: () -> SplitTunnelSettings = { SplitTunnelSettings() },
   private val configuredDnsProvider: () -> String = { TunnelSettings.DEFAULT_DNS_SERVER },
   private val configuredMtuProvider: () -> Int = { SingBoxConfigBuilder.DEFAULT_TUN_MTU },
+  private val attemptIdProvider: () -> Long = { TunnelStateHolder.currentAttemptId },
 ) : PlatformInterface, CommandServerHandler {
 
   private val connectivityManager: ConnectivityManager =
@@ -266,8 +268,10 @@ class SingBoxPlatformAdapter(
       ?: throw IllegalStateException("Не удалось создать TUN-интерфейс (VpnService.Builder.establish вернул null)")
 
     TunnelStateHolder.addLog(
-      "tun0 открыт (fd=${pfd.fd}, MTU=$requestedMtu, маршруты=0.0.0.0/0,::/0, DNS=${dnsAdded.joinToString()})",
+      "TUN-интерфейс открыт (fd=${pfd.fd}, MTU=$requestedMtu, маршруты=0.0.0.0/0,::/0, DNS=${dnsAdded.joinToString()})",
       LogLevel.INFO,
+      source = LogSource.APP,
+      attemptId = attemptIdProvider(),
     )
     onTunOpened(pfd)
     return pfd.fd
@@ -436,7 +440,12 @@ class SingBoxPlatformAdapter(
   override fun readWIFIState(): WIFIState? = null
 
   override fun registerMyInterface(name: String) {
-    TunnelStateHolder.addLog("TUN-интерфейс зарегистрирован: $name", LogLevel.INFO)
+    TunnelStateHolder.addLog(
+      "TUN-интерфейс зарегистрирован: $name",
+      LogLevel.INFO,
+      source = LogSource.SING_BOX,
+      attemptId = attemptIdProvider(),
+    )
   }
 
   override fun sendNotification(notification: Notification) {
@@ -515,13 +524,20 @@ class SingBoxPlatformAdapter(
 
   override fun writeDebugMessage(message: String?) {
     if (!message.isNullOrBlank()) {
+      val trimmed = message.trim()
       val level = when {
-        message.contains("ERROR", ignoreCase = true) ||
-          message.contains("FATAL", ignoreCase = true) -> LogLevel.ERROR
-        message.contains("WARN", ignoreCase = true) -> LogLevel.WARN
+        trimmed.contains("ERROR", ignoreCase = true) ||
+          trimmed.contains("FATAL", ignoreCase = true) -> LogLevel.ERROR
+        trimmed.contains("WARN", ignoreCase = true) -> LogLevel.WARN
         else -> LogLevel.INFO
       }
-      TunnelStateHolder.addLog(message, level)
+      TunnelStateHolder.addLog(
+        message = trimmed,
+        level = level,
+        source = LogSource.SING_BOX,
+        attemptId = attemptIdProvider(),
+        category = TunnelStateHolder.categorizeCoreError(trimmed),
+      )
     }
   }
 

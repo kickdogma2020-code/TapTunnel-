@@ -5,8 +5,10 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.model.LogLevel
 import com.example.servers.data.AutoHopSelector
+import com.example.servers.data.CachedFeedEntry
 import com.example.servers.data.ConfigParser
 import com.example.servers.data.GeoIpResolver
+import com.example.servers.data.NodeCooldownStore
 import com.example.servers.data.ServerHealthChecker
 import com.example.servers.data.ServerRepository
 import com.example.servers.data.SpeedTestManager
@@ -53,15 +55,18 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   private var manualExcludedHopIds: Set<String> = emptySet()
   private var cachedDiscoveredUrls: List<String> = emptyList()
   private var lastDiscoveryUpdatedMillis: Long? = null
+  private var feedCacheMap: Map<String, CachedFeedEntry> = emptyMap()
 
   val sessionFailedServerIds: MutableSet<String>
     get() = TunnelStateHolder.sessionFailedServerIds
 
   init {
+    NodeCooldownStore.init(application)
     viewModelScope.launch {
       prefsRepository.prefsFlow.collect { prefs ->
         cachedDiscoveredUrls = prefs.discoveredUrls
         lastDiscoveryUpdatedMillis = prefs.discoveryLastUpdatedMillis
+        feedCacheMap = prefs.feedCacheMap
         val manualParsed = parseManualLinks(prefs.manualLinks)
         if (!hasHydratedFromPrefs) {
           hasHydratedFromPrefs = true
@@ -195,7 +200,26 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
           TunnelStateHolder.addLog("Источник не загружен: $err", LogLevel.WARN)
         }
 
-        if (result.servers.isEmpty()) {
+        val mergedCacheMap = ServerRepository.mergePerSourceCache(
+          previous = feedCacheMap,
+          outcomes = result.feedOutcomes,
+        )
+        feedCacheMap = mergedCacheMap
+        viewModelScope.launch {
+          prefsRepository.saveFeedCacheMap(mergedCacheMap)
+        }
+
+        val retainedFromFailedFeeds = result.feedOutcomes
+          .filter { it.servers.isEmpty() }
+          .flatMap { outcome -> mergedCacheMap[outcome.feedId]?.servers.orEmpty() }
+        val retainedCount = retainedFromFailedFeeds.size
+        val candidatesToCheck = if (retainedFromFailedFeeds.isNotEmpty()) {
+          ConfigParser.deduplicateServers(result.servers + retainedFromFailedFeeds)
+        } else {
+          result.servers
+        }
+
+        if (candidatesToCheck.isEmpty()) {
           val reason = result.errors.firstOrNull() ?: "Не удалось загрузить ни одного списка"
           _uiState.update {
             it.copy(
@@ -212,24 +236,25 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
         }
 
         val ruNote = if (result.filteredRuCount > 0) " (отсеяно РФ: ${result.filteredRuCount})" else ""
+        val cacheNote = if (retainedCount > 0) " • кэш сбойных источников: +$retainedCount" else ""
         _uiState.update {
           it.copy(
             isFetching = false,
             totalParsedCount = result.totalParsedBeforeFilter,
             succeededSources = result.succeededSources,
             totalSources = result.totalSources,
-            fetchStatusMessage = "TCP-фильтр: проверка ${result.servers.size} узлов$ruNote • источники ${result.succeededSources}/${result.totalSources}",
-            healthProgress = HealthCheckProgress(0, result.servers.size, 0, isRunning = true),
+            fetchStatusMessage = "TCP-фильтр: проверка ${candidatesToCheck.size} узлов$ruNote$cacheNote • источники ${result.succeededSources}/${result.totalSources}",
+            healthProgress = HealthCheckProgress(0, candidatesToCheck.size, 0, isRunning = true),
           )
         }
 
         TunnelStateHolder.addLog(
-          "Подписки: ${result.succeededSources}/${result.totalSources} источников, спарсено ${result.totalParsedBeforeFilter} (отсеяно РФ: ${result.filteredRuCount}), отобрано ${result.servers.size} приоритетных (Reality/Hy2/Trojan)",
+          "Подписки: ${result.succeededSources}/${result.totalSources} источников, спарсено ${result.totalParsedBeforeFilter} (отсеяно РФ: ${result.filteredRuCount}), отобрано ${candidatesToCheck.size}$cacheNote",
           LogLevel.INFO,
         )
 
         val tcpAliveServers = healthChecker.checkServers(
-          servers = result.servers,
+          servers = candidatesToCheck,
           onStageMessage = { stageText ->
             _uiState.update { state -> state.copy(fetchStatusMessage = stageText) }
           },
@@ -1054,12 +1079,12 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   private fun syncWidgetWithCurrentSelection(state: ServerListUiState) {
     val sel = state.selectedServer
     val flag = when {
-      sel != null -> sel.countryFlag
+      sel != null -> sel.effectiveCountryFlag
       state.isAutoFastestSelected -> "⚡"
       else -> "🌐"
     }
     val label = when {
-      sel != null -> GeoIpResolver.countryNameRu(sel.countryCode)
+      sel != null -> GeoIpResolver.countryNameRu(sel.effectiveCountryCode)
       state.isAutoFastestSelected -> "Самый быстрый"
       else -> "TapTunnel"
     }
@@ -1070,14 +1095,37 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
       isVerified = tunnel.isChannelVerified,
       autoHopAttempt = tunnel.autoHopAttempt,
       autoHopMaxAttempts = tunnel.autoHopMaxAttempts,
-      flag = flag,
-      countryLabel = label,
+      flag = tunnel.resolvedCountryFlag ?: flag,
+      countryLabel = tunnel.resolvedCountryCode?.let { GeoIpResolver.countryNameRu(it) } ?: label,
       exitIp = tunnel.exitIp,
+      phaseLabel = tunnel.phaseLabel,
+      resolvedCountryCode = tunnel.resolvedCountryCode,
     )
     val app = getApplication<Application>()
     WidgetStateStore.save(app, snapshot)
     TapTunnelWidgetProvider.updateAllWidgets(app)
     TapTunnelTileService.requestTileRefresh(app)
+  }
+
+  fun clearFeedCache() {
+    feedCacheMap = emptyMap()
+    TunnelStateHolder.clearSessionFailedServers()
+    viewModelScope.launch {
+      prefsRepository.clearFeedCache()
+      val manualParsed = parseManualLinks(_uiState.value.manualLinks)
+      _uiState.update { state ->
+        state.copy(
+          allCheckedServers = manualParsed,
+          selectedServer = manualParsed.firstOrNull(),
+          lastUpdatedMillis = null,
+          fetchStatusMessage = "Кэш подписок очищен (ручные/импортированные ключи сохранены: ${manualParsed.size})",
+        )
+      }
+      val snapshot = _uiState.value
+      syncTunnelCandidatePool(snapshot)
+      syncWidgetWithCurrentSelection(snapshot)
+      TunnelStateHolder.addLog("Кэш подписок сброшен вручную", LogLevel.INFO)
+    }
   }
 
   private fun persistServerCache(servers: List<VpnServer>) {
@@ -1296,10 +1344,10 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
     manualServers: List<VpnServer>,
   ): List<VpnServer> {
     if (manualServers.isEmpty()) return base
-    val existingByEndpoint = base.associateBy { it.endpointKey }
+    val existingByKey = base.associateBy { it.uniqueConnectionKey }
     val combined = base.toMutableList()
     for (manual in manualServers) {
-      val existing = existingByEndpoint[manual.endpointKey]
+      val existing = existingByKey[manual.uniqueConnectionKey]
       if (existing == null) {
         combined.add(0, manual)
       }

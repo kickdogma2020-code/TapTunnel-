@@ -54,18 +54,20 @@ fun StatsBottomSheet(
   onDismiss: () -> Unit,
 ) {
   val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-  val isConnected = tunnelState.connectionState == VpnConnectionState.CONNECTED
-  val isConnecting = tunnelState.connectionState == VpnConnectionState.CONNECTING
+  val isConnected = tunnelState.connectionState == VpnConnectionState.CONNECTED && tunnelState.isChannelVerified
+  val isConnecting = tunnelState.connectionState == VpnConnectionState.CONNECTING ||
+    (tunnelState.connectionState == VpnConnectionState.CONNECTED && !tunnelState.isChannelVerified)
 
   val statusColor = when {
     isConnected -> EmeraldSignal
     isConnecting -> AmberPulse
+    tunnelState.connectionState == VpnConnectionState.ERROR -> CoralAlert
     else -> MaterialTheme.colorScheme.onSurfaceVariant
   }
   val statusLabel = when {
-    isConnected && tunnelState.isChannelVerified -> "Канал проверен"
-    isConnected -> "Подключено"
-    isConnecting -> "Подключение…"
+    isConnected -> "Канал проверен"
+    isConnecting -> tunnelState.phaseLabel.ifBlank { "Проверка узла…" }
+    tunnelState.connectionState == VpnConnectionState.ERROR -> "Ошибка"
     else -> "Отключено"
   }
 
@@ -107,6 +109,11 @@ fun StatsBottomSheet(
           Text(
             text = buildString {
               append(regionDisplay)
+              tunnelState.resolvedCountryCode?.takeIf { it.isNotBlank() }?.let {
+                append(" (")
+                append(it)
+                append(")")
+              }
               tunnelState.exitIp?.takeIf { it.isNotBlank() }?.let {
                 append(" • ")
                 append(it)

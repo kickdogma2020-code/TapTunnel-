@@ -18,6 +18,13 @@ import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
+data class FeedFetchOutcome(
+  val feedId: String,
+  val label: String,
+  val servers: List<VpnServer>,
+  val error: String?,
+)
+
 data class FetchResult(
   val servers: List<VpnServer>,
   val totalParsedBeforeFilter: Int = servers.size,
@@ -25,6 +32,7 @@ data class FetchResult(
   val succeededSources: Int,
   val totalSources: Int,
   val errors: List<String>,
+  val feedOutcomes: List<FeedFetchOutcome> = emptyList(),
 )
 
 class ServerRepository(
@@ -181,6 +189,31 @@ class ServerRepository(
       return "https://cdn.jsdelivr.net/gh/$user/$repo@$branch/$path"
     }
 
+    /**
+     * Merges fresh per-source outcomes with the previous per-source cache.
+     * Any source that returned non-empty servers replaces its own cache entry;
+     * any source that failed or returned empty retains its previous cached servers intact.
+     */
+    fun mergePerSourceCache(
+      previous: Map<String, CachedFeedEntry>,
+      outcomes: List<FeedFetchOutcome>,
+      nowMillis: Long = System.currentTimeMillis(),
+    ): Map<String, CachedFeedEntry> {
+      val next = LinkedHashMap<String, CachedFeedEntry>(previous)
+      for (outcome in outcomes) {
+        if (outcome.servers.isNotEmpty()) {
+          next[outcome.feedId] = CachedFeedEntry(
+            feedId = outcome.feedId,
+            label = outcome.label,
+            updatedMillis = nowMillis,
+            servers = outcome.servers.distinctBy { it.uniqueConnectionKey },
+          )
+        }
+        // On failure/empty result, intentionally retain previous[outcome.feedId]
+      }
+      return next
+    }
+
     fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
       .connectTimeout(TIMEOUT_SECONDS, TimeUnit.SECONDS)
       .readTimeout(TIMEOUT_SECONDS, TimeUnit.SECONDS)
@@ -305,6 +338,7 @@ class ServerRepository(
       succeededSources = succeeded,
       totalSources = allFeeds.size,
       errors = errors,
+      feedOutcomes = outcomes,
     )
   }
 
@@ -333,7 +367,7 @@ class ServerRepository(
     return if (priorityPool.size <= limit) priorityPool else priorityPool.take(limit)
   }
 
-  private suspend fun fetchFeedWithFallback(feed: SubscriptionFeed): FeedOutcome {
+  private suspend fun fetchFeedWithFallback(feed: SubscriptionFeed): FeedFetchOutcome {
     var lastError: String? = null
     for (url in feed.urls) {
       try {
@@ -344,7 +378,12 @@ class ServerRepository(
           ConfigParser.parseSubscription(body, sourceLabel = feed.label)
         }
         if (parsed.isNotEmpty()) {
-          return FeedOutcome(servers = parsed, error = null)
+          return FeedFetchOutcome(
+            feedId = feed.id,
+            label = feed.label,
+            servers = parsed,
+            error = null,
+          )
         } else {
           lastError = "${feed.label}: пустой список ($url)"
         }
@@ -352,7 +391,12 @@ class ServerRepository(
         lastError = "${feed.label}: ${e.javaClass.simpleName}: ${e.message ?: "ошибка сети"}"
       }
     }
-    return FeedOutcome(servers = emptyList(), error = lastError)
+    return FeedFetchOutcome(
+      feedId = feed.id,
+      label = feed.label,
+      servers = emptyList(),
+      error = lastError,
+    )
   }
 
   private suspend fun downloadText(
@@ -374,9 +418,4 @@ class ServerRepository(
       body.string()
     }
   }
-
-  private data class FeedOutcome(
-    val servers: List<VpnServer>,
-    val error: String?,
-  )
 }

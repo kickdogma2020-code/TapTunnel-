@@ -14,11 +14,20 @@ import com.example.servers.vpn.SingBoxConfigBuilder
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 private val Context.subscriptionDataStore: DataStore<Preferences> by preferencesDataStore(
   name = "taptunnel_subscriptions"
+)
+
+@Serializable
+data class CachedFeedEntry(
+  val feedId: String,
+  val label: String,
+  val updatedMillis: Long,
+  val servers: List<VpnServer>,
 )
 
 data class SubscriptionPrefs(
@@ -34,6 +43,7 @@ data class SubscriptionPrefs(
   val lastUpdatedMillis: Long? = null,
   val discoveredUrls: List<String> = emptyList(),
   val discoveryLastUpdatedMillis: Long? = null,
+  val feedCacheMap: Map<String, CachedFeedEntry> = emptyMap(),
 )
 
 class SubscriptionPreferencesRepository(private val context: Context) {
@@ -53,6 +63,7 @@ class SubscriptionPreferencesRepository(private val context: Context) {
     val LAST_UPDATED_MILLIS = longPreferencesKey("servers_last_updated_millis")
     val DISCOVERED_URLS = stringPreferencesKey("github_discovered_feed_urls_json")
     val DISCOVERY_LAST_UPDATED_MILLIS = longPreferencesKey("github_discovery_last_updated_millis")
+    val FEED_CACHE_MAP = stringPreferencesKey("per_source_feed_cache_map_json")
   }
 
   val prefsFlow: Flow<SubscriptionPrefs> = context.subscriptionDataStore.data.map { prefs ->
@@ -75,6 +86,9 @@ class SubscriptionPreferencesRepository(private val context: Context) {
     val discovered = prefs[Keys.DISCOVERED_URLS]
       ?.let { raw -> runCatching { json.decodeFromString<List<String>>(raw) }.getOrNull() }
       .orEmpty()
+    val feedCache = prefs[Keys.FEED_CACHE_MAP]
+      ?.let { raw -> runCatching { json.decodeFromString<Map<String, CachedFeedEntry>>(raw) }.getOrNull() }
+      .orEmpty()
     SubscriptionPrefs(
       customUrls = urls,
       manualLinks = manualLinks,
@@ -88,6 +102,7 @@ class SubscriptionPreferencesRepository(private val context: Context) {
       lastUpdatedMillis = prefs[Keys.LAST_UPDATED_MILLIS],
       discoveredUrls = discovered,
       discoveryLastUpdatedMillis = prefs[Keys.DISCOVERY_LAST_UPDATED_MILLIS],
+      feedCacheMap = feedCache,
     )
   }
 
@@ -232,8 +247,33 @@ class SubscriptionPreferencesRepository(private val context: Context) {
     }
   }
 
+  suspend fun saveFeedCacheMap(cacheMap: Map<String, CachedFeedEntry>) {
+    val trimmed = cacheMap.mapValues { (_, entry) ->
+      entry.copy(
+        servers = entry.servers
+          .filter { SingBoxConfigBuilder.isConfigSupported(it) }
+          .distinctBy { it.uniqueConnectionKey }
+          .take(MAX_PERSISTED_PER_FEED),
+      )
+    }
+    context.subscriptionDataStore.edit { prefs ->
+      prefs[Keys.FEED_CACHE_MAP] = json.encodeToString(trimmed)
+    }
+  }
+
+  suspend fun clearFeedCache() {
+    context.subscriptionDataStore.edit { prefs ->
+      prefs.remove(Keys.FEED_CACHE_MAP)
+      prefs.remove(Keys.CACHED_SERVERS)
+      prefs.remove(Keys.VERIFIED_SERVERS)
+      prefs.remove(Keys.LAST_WORKING_SERVER)
+      prefs.remove(Keys.LAST_UPDATED_MILLIS)
+    }
+  }
+
   companion object {
     const val MAX_PERSISTED_VERIFIED = 60
     const val MAX_PERSISTED_CACHED = 120
+    const val MAX_PERSISTED_PER_FEED = 80
   }
 }

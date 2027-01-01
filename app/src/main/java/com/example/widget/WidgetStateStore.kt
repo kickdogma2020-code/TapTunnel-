@@ -91,21 +91,26 @@ object WidgetStateStore {
     countryLabel: String,
     exitIp: String?,
     timestampMillis: Long = System.currentTimeMillis(),
+    phaseLabel: String = "",
+    resolvedCountryCode: String? = null,
   ): WidgetStateSnapshot {
-    val connected = connectionState == VpnConnectionState.CONNECTED
+    val connected = connectionState == VpnConnectionState.CONNECTED && isVerified
     val connecting = connectionState == VpnConnectionState.CONNECTING ||
-      connectionState == VpnConnectionState.DISCONNECTING
+      connectionState == VpnConnectionState.DISCONNECTING ||
+      (connectionState == VpnConnectionState.CONNECTED && !isVerified)
     val isError = connectionState == VpnConnectionState.ERROR
     val cleanIp = exitIp?.trim().orEmpty()
     val safeFlag = flag.ifBlank { "⚡" }
     val safeLabel = countryLabel.ifBlank { "Самый быстрый" }
+    val phaseText = phaseLabel.trim().ifBlank { "Проверка узла…" }
     val subtitle = when {
-      connected && cleanIp.isNotEmpty() -> cleanIp
-      connected && isVerified -> "Интернет работает"
-      connected && autoHopAttempt > 0 -> "Подбор $autoHopAttempt/$autoHopMaxAttempts"
-      connected -> "Защищено"
-      connecting && autoHopAttempt > 0 -> "Подбор $autoHopAttempt/$autoHopMaxAttempts"
-      connecting -> "Подключение…"
+      connected && cleanIp.isNotEmpty() -> {
+        val codeSuffix = resolvedCountryCode?.trim()?.uppercase()?.takeIf { it.length == 2 }?.let { " $it" }.orEmpty()
+        "$cleanIp$codeSuffix"
+      }
+      connected -> "Интернет работает"
+      connecting && autoHopAttempt > 0 -> "$phaseText ($autoHopAttempt/$autoHopMaxAttempts)"
+      connecting -> phaseText
       isError -> "Ошибка канала"
       else -> "Отключено"
     }
@@ -121,6 +126,7 @@ object WidgetStateStore {
       connecting = connecting,
       isError = isError,
       cleanIp = cleanIp,
+      phaseLabel = phaseLabel,
     )
     return WidgetStateSnapshot(
       isConnected = connected,
@@ -148,7 +154,7 @@ object WidgetStateStore {
     timeText: String,
   ): String = when {
     connected -> "• VPN • $timeText"
-    connecting -> "• Подкл • $timeText"
+    connecting -> "• Поиск • $timeText"
     isError -> "• Ошибка • $timeText"
     else -> "• Выкл • $timeText"
   }
@@ -158,10 +164,13 @@ object WidgetStateStore {
     connecting: Boolean,
     isError: Boolean,
     cleanIp: String,
+    phaseLabel: String = "",
   ): String = when {
-    (connected || connecting) && cleanIp.isNotEmpty() -> cleanIp
+    connected && cleanIp.isNotEmpty() -> cleanIp
     connected -> "Подключено"
-    connecting -> "Подбор…"
+    connecting && phaseLabel.startsWith("Поиск") -> "Поиск…"
+    connecting && phaseLabel.startsWith("Проверка") -> "Проверка…"
+    connecting -> "Подкл…"
     isError -> "Ошибка"
     else -> "Отключено"
   }

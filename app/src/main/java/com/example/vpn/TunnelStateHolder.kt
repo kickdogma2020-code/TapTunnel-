@@ -5,9 +5,11 @@ import com.example.model.AutoHopTimeoutEvent
 import com.example.model.ChannelVerifiedEvent
 import com.example.model.DiagnosticLogEntry
 import com.example.model.LogLevel
+import com.example.model.LogSource
 import com.example.model.TunnelUiState
 import com.example.model.VpnConnectionState
 import com.example.servers.data.GeoIpResolver
+import com.example.servers.model.CountryFlagResolver
 import com.example.servers.model.ServerVerifyState
 import com.example.servers.model.VpnServer
 import java.util.Collections
@@ -23,8 +25,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
 object TunnelStateHolder {
-  private const val MAX_LOGS = 250
+  const val MAX_LOGS = 800
   const val VERIFIED_STATUS_MESSAGE = "КАНАЛ ПРОВЕРЕН • ИНТЕРНЕТ РАБОТАЕТ"
+
+  const val CATEGORY_TCP = "TCP timeout / refused"
+  const val CATEGORY_TLS_REALITY = "REALITY / TLS error"
+  const val CATEGORY_DNS = "Ошибка DNS"
+  const val CATEGORY_CONFIG = "Ошибка JSON-конфига"
+  const val CATEGORY_CANCELLED = "Отмена по новому attemptId"
 
   private val logIdGen = AtomicLong(1L)
   private val generationCounter = AtomicLong(0L)
@@ -54,6 +62,9 @@ object TunnelStateHolder {
   val currentGeneration: Long
     get() = generationCounter.get()
 
+  val currentAttemptId: Long
+    get() = generationCounter.get()
+
   val activeFlag: String
     get() = activeFlagValue
 
@@ -62,7 +73,33 @@ object TunnelStateHolder {
 
   fun nextGeneration(): Long = generationCounter.incrementAndGet()
 
+  fun nextAttemptId(): Long = generationCounter.incrementAndGet()
+
   fun isActiveGeneration(generation: Long): Boolean = generationCounter.get() == generation
+
+  fun isActiveAttempt(attemptId: Long): Boolean = generationCounter.get() == attemptId
+
+  fun categorizeCoreError(raw: String): String? {
+    val lower = raw.lowercase()
+    return when {
+      lower.contains("cancel") || lower.contains("attemptid") -> CATEGORY_CANCELLED
+      lower.contains("reality") || lower.contains("tls") || lower.contains("handshake") ||
+        lower.contains("certificate") || lower.contains("x509") || lower.contains("bad record mac") ||
+        lower.contains("eof") || lower.contains("short_id") || lower.contains("public_key") ->
+        CATEGORY_TLS_REALITY
+      lower.contains("checkconfig") || lower.contains("decode config") || lower.contains("json") ||
+        lower.contains("invalid option") || lower.contains("unknown field") || lower.contains("missing") ->
+        CATEGORY_CONFIG
+      lower.contains("dns") || lower.contains("lookup") || lower.contains("no such host") ||
+        lower.contains("nxdomain") || lower.contains("resolve") ->
+        CATEGORY_DNS
+      lower.contains("timeout") || lower.contains("deadline exceeded") ||
+        lower.contains("connection refused") || lower.contains("reset by peer") ||
+        lower.contains("unreachable") || lower.contains("dial tcp") || lower.contains("i/o timeout") ->
+        CATEGORY_TCP
+      else -> null
+    }
+  }
 
   fun setCandidatePool(
     servers: List<VpnServer>,
@@ -89,6 +126,9 @@ object TunnelStateHolder {
     if (server.id.isNotBlank()) {
       sessionFailedServerIds.add(server.id)
     }
+    if (server.uniqueConnectionKey.isNotBlank()) {
+      sessionFailedServerIds.add(server.uniqueConnectionKey)
+    }
     if (server.endpointKey.isNotBlank()) {
       sessionFailedServerIds.add(server.endpointKey)
     }
@@ -98,6 +138,9 @@ object TunnelStateHolder {
     if (serverId.isBlank()) return
     sessionFailedServerIds.add(serverId)
     candidatePoolRef.get().firstOrNull { it.id == serverId }?.let { srv ->
+      if (srv.uniqueConnectionKey.isNotBlank()) {
+        sessionFailedServerIds.add(srv.uniqueConnectionKey)
+      }
       if (srv.endpointKey.isNotBlank()) {
         sessionFailedServerIds.add(srv.endpointKey)
       }
@@ -109,7 +152,9 @@ object TunnelStateHolder {
   }
 
   fun isSessionFailed(server: VpnServer): Boolean = synchronized(sessionFailedServerIds) {
-    server.id in sessionFailedServerIds || server.endpointKey in sessionFailedServerIds
+    server.id in sessionFailedServerIds ||
+      server.uniqueConnectionKey in sessionFailedServerIds ||
+      server.endpointKey in sessionFailedServerIds
   }
 
   fun clearSessionFailedServers() {
@@ -130,7 +175,7 @@ object TunnelStateHolder {
     }
   }
 
-  fun markPoolServerVerified(serverId: String, pingMs: Long) {
+  fun markPoolServerVerified(serverId: String, pingMs: Long, exitIp: String? = null, countryCode: String? = null) {
     if (serverId.isBlank()) return
     candidatePoolRef.updateAndGet { pool ->
       pool.map { srv ->
@@ -139,6 +184,8 @@ object TunnelStateHolder {
             isAvailable = true,
             verifyState = ServerVerifyState.VERIFIED,
             verifiedPingMs = pingMs,
+            resolvedExitIp = exitIp ?: srv.resolvedExitIp,
+            resolvedCountryCode = countryCode ?: srv.resolvedCountryCode,
           )
         } else {
           srv
@@ -157,8 +204,47 @@ object TunnelStateHolder {
       activeFlagValue = "⚡"
       activeCountryNameRuValue = "Самый быстрый"
     } else {
-      activeFlagValue = server.countryFlag.ifBlank { "🌐" }
-      activeCountryNameRuValue = GeoIpResolver.countryNameRu(server.countryCode)
+      activeFlagValue = server.effectiveCountryFlag.ifBlank { "🌐" }
+      activeCountryNameRuValue = GeoIpResolver.countryNameRu(server.effectiveCountryCode)
+    }
+  }
+
+  fun setSearching(
+    regionCode: String,
+    checked: Int,
+    total: Int,
+    attemptId: Long,
+  ) {
+    if (!isActiveAttempt(attemptId)) return
+    val status = if (total > 0) {
+      "Поиск узла… проверено $checked/$total"
+    } else {
+      "Поиск узла…"
+    }
+    _state.update {
+      it.copy(
+        connectionState = VpnConnectionState.CONNECTING,
+        attemptId = attemptId,
+        phaseLabel = "Поиск узла…",
+        connectedSinceMillis = null,
+        elapsedSeconds = 0L,
+        activeRegionCode = regionCode,
+        bytesSent = 0L,
+        bytesReceived = 0L,
+        uploadSpeedBytesPerSec = 0L,
+        downloadSpeedBytesPerSec = 0L,
+        pingMs = null,
+        isChannelVerified = false,
+        probeChecked = checked,
+        probeTotal = total,
+        autoHopAttempt = checked,
+        autoHopMaxAttempts = total.coerceAtLeast(1),
+        exitIp = null,
+        resolvedCountryCode = null,
+        resolvedCountryFlag = null,
+        errorMessage = null,
+        statusMessage = status,
+      )
     }
   }
 
@@ -166,15 +252,19 @@ object TunnelStateHolder {
     regionCode: String,
     autoHopAttempt: Int = 0,
     autoHopMaxAttempts: Int = 8,
+    attemptId: Long = currentAttemptId,
   ) {
+    if (attemptId > 0L && !isActiveAttempt(attemptId)) return
     val msg = if (autoHopAttempt > 0) {
-      "Подключение... подбор живого канала (попытка $autoHopAttempt/$autoHopMaxAttempts)"
+      "Подключение… ($autoHopAttempt/$autoHopMaxAttempts)"
     } else {
-      "Инициализация ядра sing-box…"
+      "Подключение…"
     }
     _state.update {
       it.copy(
         connectionState = VpnConnectionState.CONNECTING,
+        attemptId = attemptId,
+        phaseLabel = "Подключение…",
         connectedSinceMillis = if (autoHopAttempt > 1) it.connectedSinceMillis else null,
         elapsedSeconds = if (autoHopAttempt > 1) it.elapsedSeconds else 0L,
         activeRegionCode = regionCode,
@@ -188,28 +278,33 @@ object TunnelStateHolder {
         isChannelVerified = false,
         autoHopAttempt = autoHopAttempt,
         autoHopMaxAttempts = autoHopMaxAttempts,
-        exitIp = null,
         errorMessage = null,
         statusMessage = msg,
       )
     }
   }
 
-  fun setConnected(
+  /**
+   * Called once `CommandServer.startOrReloadService` succeeds — keeps state as [VpnConnectionState.CONNECTING]
+   * until real-tunnel `generate_204` verification succeeds! Never emits `CONNECTED` prematurely.
+   */
+  fun setVerifying(
     regionCode: String,
     autoHopAttempt: Int = 0,
     autoHopMaxAttempts: Int = 8,
+    attemptId: Long = currentAttemptId,
   ) {
-    val now = System.currentTimeMillis()
+    if (attemptId > 0L && !isActiveAttempt(attemptId)) return
     val msg = if (autoHopAttempt > 0) {
-      "Подключение... подбор живого канала (попытка $autoHopAttempt/$autoHopMaxAttempts)"
+      "Проверка узла… ($autoHopAttempt/$autoHopMaxAttempts)"
     } else {
-      "Проверка живого канала…"
+      "Проверка узла…"
     }
     _state.update {
       it.copy(
-        connectionState = VpnConnectionState.CONNECTED,
-        connectedSinceMillis = it.connectedSinceMillis ?: now,
+        connectionState = VpnConnectionState.CONNECTING,
+        attemptId = attemptId,
+        phaseLabel = "Проверка узла…",
         activeRegionCode = regionCode.ifBlank { it.activeRegionCode },
         isChannelVerified = false,
         autoHopAttempt = autoHopAttempt,
@@ -220,20 +315,49 @@ object TunnelStateHolder {
     }
   }
 
+  /**
+   * Backwards-compatible alias that intentionally stays in `CONNECTING` ("Проверка узла…")
+   * so callers cannot accidentally show `CONNECTED` before `generate_204` passes.
+   */
+  fun setConnected(
+    regionCode: String,
+    autoHopAttempt: Int = 0,
+    autoHopMaxAttempts: Int = 8,
+  ) {
+    setVerifying(
+      regionCode = regionCode,
+      autoHopAttempt = autoHopAttempt,
+      autoHopMaxAttempts = autoHopMaxAttempts,
+      attemptId = currentAttemptId,
+    )
+  }
+
   fun setChannelVerified(
     serverId: String,
     pingMs: Long,
     exitIp: String?,
     generation: Long,
+    countryCode: String? = null,
   ) {
     if (!isActiveGeneration(generation)) return
-    markPoolServerVerified(serverId, pingMs)
+    val cleanCode = countryCode?.trim()?.uppercase()?.takeIf { it.length == 2 }
+    val flag = cleanCode?.let { CountryFlagResolver.codeToFlag(it) }
+    if (cleanCode != null) {
+      setActiveRegionDisplay(flag ?: activeFlagValue, GeoIpResolver.countryNameRu(cleanCode))
+    }
+    markPoolServerVerified(serverId, pingMs, exitIp = exitIp, countryCode = cleanCode)
+    val now = System.currentTimeMillis()
     _state.update {
       it.copy(
         connectionState = VpnConnectionState.CONNECTED,
+        attemptId = generation,
+        phaseLabel = "Канал проверен",
+        connectedSinceMillis = it.connectedSinceMillis ?: now,
         isChannelVerified = true,
         pingMs = pingMs,
-        exitIp = exitIp ?: it.exitIp,
+        exitIp = exitIp?.takeIf { ip -> ip.isNotBlank() } ?: it.exitIp,
+        resolvedCountryCode = cleanCode ?: it.resolvedCountryCode,
+        resolvedCountryFlag = flag ?: it.resolvedCountryFlag,
         errorMessage = null,
         statusMessage = VERIFIED_STATUS_MESSAGE,
       )
@@ -253,6 +377,23 @@ object TunnelStateHolder {
   fun updateExitIp(exitIp: String, generation: Long) {
     if (!isActiveGeneration(generation)) return
     _state.update { it.copy(exitIp = exitIp) }
+  }
+
+  fun updateExitGeo(exitIp: String?, countryCode: String?, attemptId: Long) {
+    if (!isActiveAttempt(attemptId)) return
+    val cleanIp = exitIp?.trim()?.takeIf { it.isNotEmpty() }
+    val cleanCode = countryCode?.trim()?.uppercase()?.takeIf { it.length == 2 }
+    val flag = cleanCode?.let { CountryFlagResolver.codeToFlag(it) }
+    if (cleanCode != null) {
+      setActiveRegionDisplay(flag ?: activeFlagValue, GeoIpResolver.countryNameRu(cleanCode))
+    }
+    _state.update {
+      it.copy(
+        exitIp = cleanIp ?: it.exitIp,
+        resolvedCountryCode = cleanCode ?: it.resolvedCountryCode,
+        resolvedCountryFlag = flag ?: it.resolvedCountryFlag,
+      )
+    }
   }
 
   fun emitAutoHopTimeout(
@@ -299,6 +440,7 @@ object TunnelStateHolder {
     _state.update {
       it.copy(
         connectionState = VpnConnectionState.DISCONNECTING,
+        phaseLabel = "Отключение…",
         uploadSpeedBytesPerSec = 0L,
         downloadSpeedBytesPerSec = 0L,
         isChannelVerified = false,
@@ -311,6 +453,7 @@ object TunnelStateHolder {
     _state.update {
       it.copy(
         connectionState = VpnConnectionState.DISCONNECTED,
+        phaseLabel = "",
         connectedSinceMillis = null,
         elapsedSeconds = 0L,
         socksProxyPort = 0,
@@ -320,24 +463,34 @@ object TunnelStateHolder {
         pingMs = null,
         isChannelVerified = false,
         autoHopAttempt = 0,
+        probeChecked = 0,
+        probeTotal = 0,
         exitIp = null,
+        resolvedCountryCode = null,
+        resolvedCountryFlag = null,
         errorMessage = null,
         statusMessage = message,
       )
     }
   }
 
-  fun setError(message: String) {
+  fun setError(message: String, attemptId: Long? = null) {
+    if (attemptId != null && attemptId > 0L && !isActiveAttempt(attemptId)) return
     _state.update {
       it.copy(
         connectionState = VpnConnectionState.ERROR,
+        phaseLabel = "Ошибка",
         connectedSinceMillis = null,
         uploadSpeedBytesPerSec = 0L,
         downloadSpeedBytesPerSec = 0L,
         pingMs = null,
         isChannelVerified = false,
         autoHopAttempt = 0,
+        probeChecked = 0,
+        probeTotal = 0,
         exitIp = null,
+        resolvedCountryCode = null,
+        resolvedCountryFlag = null,
         errorMessage = message,
         statusMessage = message,
       )
@@ -383,12 +536,26 @@ object TunnelStateHolder {
     _state.update { it.copy(pingMs = pingMs) }
   }
 
-  fun addLog(message: String, level: LogLevel = LogLevel.INFO) {
+  fun addLog(
+    message: String,
+    level: LogLevel = LogLevel.INFO,
+    source: LogSource = LogSource.APP,
+    attemptId: Long? = null,
+    category: String? = null,
+  ) {
+    val resolvedCategory = category ?: if (level != LogLevel.INFO || source == LogSource.SING_BOX) {
+      categorizeCoreError(message)
+    } else {
+      null
+    }
     val entry = DiagnosticLogEntry(
       id = logIdGen.getAndIncrement(),
       timestampMillis = System.currentTimeMillis(),
       level = level,
       message = message,
+      source = source,
+      attemptId = attemptId,
+      category = resolvedCategory,
     )
     _logs.update { current ->
       val next = current + entry

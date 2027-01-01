@@ -1,9 +1,16 @@
 package com.example
 
+import com.example.model.LogLevel
+import com.example.model.LogSource
 import com.example.model.VpnConnectionState
 import com.example.servers.data.AutoHopSelector
+import com.example.servers.data.CachedFeedEntry
 import com.example.servers.data.ConfigParser
+import com.example.servers.data.FastNodeProber
+import com.example.servers.data.FeedFetchOutcome
 import com.example.servers.data.GeoIpResolver
+import com.example.servers.data.InMemoryCooldownPersistence
+import com.example.servers.data.NodeCooldownTracker
 import com.example.servers.data.ServerHealthChecker
 import com.example.servers.data.ServerRepository
 import com.example.servers.data.SpeedTestManager
@@ -44,8 +51,10 @@ class ServerModuleTest {
 
     val rawLines = listOf(
       "vless://22222222-2222-2222-2222-222222222222@nl.example.net:443?encryption=none&security=reality&sni=www.microsoft.com&fp=chrome&pbk=pubKey123&sid=abcd&type=tcp&flow=xtls-rprx-vision#%F0%9F%87%B3%F0%9F%87%B1%20Amsterdam%20Reality",
-      // Duplicate host:port with different protocol -> should be deduplicated
-      "trojan://dupPass@nl.example.net:443?security=tls&sni=nl.example.net#Duplicate",
+      // Same host:port with DIFFERENT protocol/key -> preserved under uniqueConnectionKey
+      "trojan://dupPass@nl.example.net:443?security=tls&sni=nl.example.net#DifferentKey",
+      // Exact duplicate protocol+host+port+keyId -> deduplicated
+      "trojan://dupPass@nl.example.net:443?security=tls&sni=nl.example.net#ExactDup",
       "vmess://${b64(vmessJson)}",
       "trojan://trojanPass@fi.example.net:443?security=tls&sni=fi.example.net&type=grpc&serviceName=grpcSvc#Finland%20Trojan",
       "ss://$ssUserInfo@sg.example.net:8388#Singapore%20SS",
@@ -55,7 +64,7 @@ class ServerModuleTest {
     ).joinToString("\n")
 
     val parsed = ConfigParser.parseSubscription(rawLines, sourceLabel = "TestFeed")
-    assertEquals(7, parsed.size)
+    assertEquals(8, parsed.size)
 
     val vless = parsed.first { it.protocol == VpnProtocol.VLESS }
     assertEquals("nl.example.net", vless.host)
@@ -68,9 +77,11 @@ class ServerModuleTest {
     assertEquals("ws", vmess.transport)
     assertEquals("DE", vmess.countryCode)
 
-    val trojan = parsed.first { it.protocol == VpnProtocol.TROJAN }
-    assertEquals("fi.example.net", trojan.host)
-    assertEquals("grpc", trojan.transport)
+    val trojanServers = parsed.filter { it.protocol == VpnProtocol.TROJAN }
+    assertEquals(2, trojanServers.size)
+    assertTrue(trojanServers.any { it.host == "nl.example.net" && it.port == 443 })
+    val fiTrojan = trojanServers.first { it.host == "fi.example.net" }
+    assertEquals("grpc", fiTrojan.transport)
 
     val ssServers = parsed.filter { it.protocol == VpnProtocol.SHADOWSOCKS }
     assertEquals(2, ssServers.size)
@@ -206,8 +217,9 @@ class ServerModuleTest {
       val dnsObj = root["dns"]!!.jsonObject
       assertEquals("ipv4_only", dnsObj["strategy"]?.jsonPrimitive?.content)
       val dnsServers = dnsObj["servers"]!!.jsonArray
-      assertEquals("udp", dnsServers[0].jsonObject["type"]?.jsonPrimitive?.content)
-      assertEquals("53", dnsServers[0].jsonObject["server_port"]?.jsonPrimitive?.content)
+      assertEquals("https", dnsServers[0].jsonObject["type"]?.jsonPrimitive?.content)
+      assertEquals("443", dnsServers[0].jsonObject["server_port"]?.jsonPrimitive?.content)
+      assertEquals("/dns-query", dnsServers[0].jsonObject["path"]?.jsonPrimitive?.content)
       assertEquals("proxy", dnsServers[0].jsonObject["detour"]?.jsonPrimitive?.content)
       assertEquals("udp", dnsServers[1].jsonObject["type"]?.jsonPrimitive?.content)
       assertEquals("77.88.8.8", dnsServers[1].jsonObject["server"]?.jsonPrimitive?.content)
@@ -216,7 +228,7 @@ class ServerModuleTest {
       val tunAddresses = tunInbound["address"]!!.jsonArray.map { it.jsonPrimitive.content }
       assertEquals(listOf("172.19.0.1/30", "fdfe:dcba:9876::1/126"), tunAddresses)
       assertEquals("1400", tunInbound["mtu"]?.jsonPrimitive?.content)
-      assertEquals("gvisor", tunInbound["stack"]?.jsonPrimitive?.content)
+      assertEquals("mixed", tunInbound["stack"]?.jsonPrimitive?.content)
       assertNull(tunInbound["dns_mode"])
       val routeObj = root["route"]!!.jsonObject
       assertEquals("direct-dns", routeObj["default_domain_resolver"]?.jsonPrimitive?.content)
@@ -265,7 +277,7 @@ class ServerModuleTest {
     ).joinToString("\n")
     val parsed = ConfigParser.parseSubscription(raw)
     val servers = listOf(
-      parsed[0].copy(isAvailable = true, pingMs = 15L, downloadMbps = null),
+      parsed[0].copy(isAvailable = true, pingMs = 25L, downloadMbps = null),
       parsed[1].copy(isAvailable = true, pingMs = 50L, downloadMbps = 12.4),
       parsed[2].copy(isAvailable = true, pingMs = 95L, downloadMbps = 68.7),
       parsed[3].copy(isAvailable = true, pingMs = 80L, downloadMbps = null),
@@ -576,7 +588,7 @@ class ServerModuleTest {
       parsedRepos,
     )
 
-    assertEquals(5_000L, TapTunnelVpnService.AUTO_HOP_PROBE_TIMEOUT_MS)
+    assertEquals(3_800L, TapTunnelVpnService.AUTO_HOP_PROBE_TIMEOUT_MS)
     assertEquals(60_000L, TapTunnelVpnService.WATCHDOG_INTERVAL_MS)
     assertEquals(2, TapTunnelVpnService.WATCHDOG_FAILURE_THRESHOLD)
     assertEquals(15, TapTunnelVpnService.DEFAULT_MAX_AUTO_HOP_ATTEMPTS)
@@ -809,7 +821,7 @@ class ServerModuleTest {
     val dePool = (1..18).map { i ->
       ConfigParser.parseSubscription(
         "trojan://p$i@de-$i.example.net:443?security=tls&sni=de-$i.example.net#%F0%9F%87%A9%F0%9F%87%AA%20DE$i",
-      ).first().copy(isAvailable = true, pingMs = i * 10L)
+      ).first().copy(isAvailable = true, pingMs = (i + 1) * 10L)
     } + listOf(servers[3], servers[1])
     val deStep = AutoHopSelector.pickNextStepInSelectedRegion(
       visibleServers = dePool,
@@ -971,5 +983,159 @@ class ServerModuleTest {
         nowMillis = now,
       ),
     )
+  }
+
+  @Test
+  fun singBoxConfigBuilder_buildBatchSocksProbeConfigJson_usesSocksAndDisabledCache() {
+    val servers = ConfigParser.parseSubscription(
+      listOf(
+        "vless://11111111-1111-1111-1111-111111111111@nl.example.net:443?security=reality&sni=www.microsoft.com&pbk=pk1&type=tcp#NL",
+        "hy2://pw@de.example.net:8443?sni=de.example.net#DE",
+      ).joinToString("\n"),
+    )
+    val jsonText = SingBoxConfigBuilder.buildBatchSocksProbeConfigJson(
+      targets = listOf(servers[0] to 31001, servers[1] to 31002),
+      debugLogging = true,
+    )
+    assertNotNull(jsonText)
+    val root = Json.parseToJsonElement(jsonText!!).jsonObject
+    assertEquals("false", root["experimental"]?.jsonObject?.get("cache_file")?.jsonObject?.get("enabled")?.jsonPrimitive?.content)
+    assertEquals("info", root["log"]?.jsonObject?.get("level")?.jsonPrimitive?.content)
+    val inbounds = root["inbounds"]!!.jsonArray
+    assertEquals(2, inbounds.size)
+    assertEquals("socks", inbounds[0].jsonObject["type"]?.jsonPrimitive?.content)
+    assertEquals("31001", inbounds[0].jsonObject["listen_port"]?.jsonPrimitive?.content)
+    assertEquals("socks", inbounds[1].jsonObject["type"]?.jsonPrimitive?.content)
+    assertEquals("31002", inbounds[1].jsonObject["listen_port"]?.jsonPrimitive?.content)
+  }
+
+  @Test
+  fun healthChecker_deprioritizesLowPingNonManualInsteadOfDeleting() = runTest {
+    val servers = ConfigParser.parseSubscription(
+      listOf(
+        "trojan://p1@relay.example.net:443#Relay",
+        "trojan://p2@normal.example.net:443#Normal",
+      ).joinToString("\n"),
+      sourceLabel = "Feed",
+    )
+    val checker = ServerHealthChecker(
+      maxConcurrency = 2,
+      timeoutMs = 2000,
+      probe = { host, _, _ -> if (host == "relay.example.net") 6L else 85L },
+    )
+    val alive = checker.checkServers(servers) { _, _ -> }
+    assertEquals(2, alive.size)
+    assertEquals("normal.example.net", alive[0].host)
+    assertEquals("relay.example.net", alive[1].host)
+    assertTrue(alive[1].isSuspiciousLowPing)
+  }
+
+  @Test
+  fun nodeCooldownTracker_blocksAfterTwoFailuresAndResetsOnSuccessOrExpiry() {
+    var clock = 1_000_000L
+    val tracker = NodeCooldownTracker(
+      persistence = InMemoryCooldownPersistence(),
+      failureThreshold = 2,
+      cooldownDurationMs = 45L * 60L * 1000L,
+    )
+    val key = "vless|1.2.3.4|443|uuid1"
+    tracker.recordFailure(key, nowMillis = clock)
+    assertEquals(false, tracker.isInCooldown(key, nowMillis = clock))
+    assertEquals(1, tracker.sortPenalty(key, nowMillis = clock))
+
+    tracker.recordFailure(key, nowMillis = clock)
+    assertTrue(tracker.isInCooldown(key, nowMillis = clock))
+    assertEquals(2, tracker.sortPenalty(key, nowMillis = clock))
+
+    // Still cooled down at +44 min
+    clock += 44L * 60L * 1000L
+    assertTrue(tracker.isInCooldown(key, nowMillis = clock))
+
+    // Expires at +45 min
+    clock += 2L * 60L * 1000L
+    assertEquals(false, tracker.isInCooldown(key, nowMillis = clock))
+
+    // Reset on success
+    tracker.recordFailure(key, nowMillis = clock)
+    tracker.recordFailure(key, nowMillis = clock)
+    assertTrue(tracker.isInCooldown(key, nowMillis = clock))
+    tracker.recordSuccess(key)
+    assertEquals(false, tracker.isInCooldown(key, nowMillis = clock))
+    assertEquals(0, tracker.sortPenalty(key, nowMillis = clock))
+  }
+
+  @Test
+  fun serverRepository_mergePerSourceCache_retainsPreviousFeedOnFailure() {
+    val srvA = ConfigParser.parseSubscription("trojan://a@a.example.net:443#A").first()
+    val srvB = ConfigParser.parseSubscription("trojan://b@b.example.net:443#B").first()
+    val srvBNew = ConfigParser.parseSubscription("trojan://b2@b2.example.net:443#B2").first()
+
+    val previous = mapOf(
+      "feed_a" to CachedFeedEntry("feed_a", "Feed A", 100L, listOf(srvA)),
+      "feed_b" to CachedFeedEntry("feed_b", "Feed B", 100L, listOf(srvB)),
+    )
+    val outcomes = listOf(
+      FeedFetchOutcome("feed_a", "Feed A", emptyList(), "HTTP 502"),
+      FeedFetchOutcome("feed_b", "Feed B", listOf(srvBNew), null),
+    )
+
+    val merged = ServerRepository.mergePerSourceCache(previous, outcomes, nowMillis = 200L)
+    assertEquals(listOf("a.example.net"), merged["feed_a"]?.servers?.map { it.host })
+    assertEquals(listOf("b2.example.net"), merged["feed_b"]?.servers?.map { it.host })
+    assertEquals(100L, merged["feed_a"]?.updatedMillis)
+    assertEquals(200L, merged["feed_b"]?.updatedMillis)
+  }
+
+  @Test
+  fun tunnelStateHolder_truthfulStateAndLogsAndFastNodeProberGeoParsing() {
+    val att = TunnelStateHolder.nextAttemptId()
+    TunnelStateHolder.setVerifying("🇩🇪 DE", autoHopAttempt = 1, autoHopMaxAttempts = 10, attemptId = att)
+    assertEquals(VpnConnectionState.CONNECTING, TunnelStateHolder.state.value.connectionState)
+    assertEquals(false, TunnelStateHolder.state.value.isChannelVerified)
+    assertEquals("Проверка узла…", TunnelStateHolder.state.value.phaseLabel)
+
+    val unverifiedWidget = WidgetStateStore.fromTunnelState(
+      connectionState = VpnConnectionState.CONNECTED,
+      isVerified = false,
+      autoHopAttempt = 1,
+      autoHopMaxAttempts = 10,
+      flag = "🇩🇪",
+      countryLabel = "Германия",
+      exitIp = null,
+      phaseLabel = "Проверка узла…",
+    )
+    assertEquals(false, unverifiedWidget.isConnected)
+    assertTrue(unverifiedWidget.isConnecting)
+    assertEquals("Проверка…", unverifiedWidget.ipDisplayText)
+
+    TunnelStateHolder.setChannelVerified(
+      serverId = "srv1",
+      pingMs = 77L,
+      exitIp = "198.51.100.7",
+      generation = att,
+      countryCode = "NL",
+    )
+    assertEquals(VpnConnectionState.CONNECTED, TunnelStateHolder.state.value.connectionState)
+    assertTrue(TunnelStateHolder.state.value.isChannelVerified)
+    assertEquals("NL", TunnelStateHolder.state.value.resolvedCountryCode)
+
+    assertEquals(800, TunnelStateHolder.MAX_LOGS)
+    assertEquals(TunnelStateHolder.CATEGORY_TLS_REALITY, TunnelStateHolder.categorizeCoreError("reality handshake failed: EOF"))
+    assertEquals(TunnelStateHolder.CATEGORY_DNS, TunnelStateHolder.categorizeCoreError("dns lookup no such host"))
+    assertEquals(TunnelStateHolder.CATEGORY_TCP, TunnelStateHolder.categorizeCoreError("dial tcp i/o timeout"))
+    assertEquals(TunnelStateHolder.CATEGORY_CONFIG, TunnelStateHolder.categorizeCoreError("checkConfig unknown field foo"))
+
+    val traceGeo = FastNodeProber.parseCloudflareTrace("fl=123\nip=203.0.113.42\nloc=de\nts=1.0")
+    assertEquals("203.0.113.42", traceGeo.exitIp)
+    assertEquals("DE", traceGeo.countryCode)
+
+    val ipApiGeo = FastNodeProber.parseIpApiJson("""{"status":"success","countryCode":"nl","query":"198.51.100.99"}""")
+    assertEquals("198.51.100.99", ipApiGeo.exitIp)
+    assertEquals("NL", ipApiGeo.countryCode)
+
+    TunnelStateHolder.clearLogs()
+    TunnelStateHolder.addLog("warn line", LogLevel.WARN, source = LogSource.SING_BOX, attemptId = att)
+    assertEquals(LogSource.SING_BOX, TunnelStateHolder.logs.value.last().source)
+    assertEquals(att, TunnelStateHolder.logs.value.last().attemptId)
   }
 }

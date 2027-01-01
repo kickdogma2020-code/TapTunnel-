@@ -26,6 +26,7 @@ class TunnelSettingsRepository(private val context: Context) {
     val MTU = intPreferencesKey("mtu")
     val DNS_SERVER = stringPreferencesKey("dns_server")
     val TUN_STACK = stringPreferencesKey("tun_stack")
+    val DEBUG_LOGGING_ENABLED = booleanPreferencesKey("debug_logging_enabled")
   }
 
   val settingsFlow: Flow<TunnelSettings> = context.tunnelDataStore.data.map { prefs ->
@@ -38,10 +39,9 @@ class TunnelSettingsRepository(private val context: Context) {
     }
 
     val storedStack = prefs[Keys.TUN_STACK]?.lowercase().orEmpty()
-    val safeStack = if (storedStack == "system" || storedStack == "gvisor") {
-      storedStack
-    } else {
-      TunnelSettings.DEFAULT_TUN_STACK
+    val safeStack = when (storedStack) {
+      "mixed", "system", "gvisor" -> storedStack
+      else -> TunnelSettings.DEFAULT_TUN_STACK
     }
 
     TunnelSettings(
@@ -52,6 +52,7 @@ class TunnelSettingsRepository(private val context: Context) {
       dnsServer = prefs[Keys.DNS_SERVER]?.ifBlank { TunnelSettings.DEFAULT_DNS_SERVER }
         ?: TunnelSettings.DEFAULT_DNS_SERVER,
       tunStack = safeStack,
+      debugLoggingEnabled = prefs[Keys.DEBUG_LOGGING_ENABLED] ?: false,
     )
   }
 
@@ -62,7 +63,10 @@ class TunnelSettingsRepository(private val context: Context) {
   }
 
   suspend fun updateSettings(settings: TunnelSettings) {
-    val safeStack = if (settings.tunStack.equals("system", ignoreCase = true)) "system" else "gvisor"
+    val safeStack = when (settings.tunStack.trim().lowercase()) {
+      "mixed", "system", "gvisor" -> settings.tunStack.trim().lowercase()
+      else -> TunnelSettings.DEFAULT_TUN_STACK
+    }
     context.tunnelDataStore.edit { prefs ->
       prefs[Keys.SELECTED_REGION] = settings.selectedRegionCode.trim().uppercase()
       prefs[Keys.CUSTOM_CONFIG_JSON] = settings.customConfigJson.trim()
@@ -70,6 +74,7 @@ class TunnelSettingsRepository(private val context: Context) {
       prefs[Keys.MTU] = settings.mtu.coerceIn(TunnelSettings.MIN_MTU, TunnelSettings.MAX_MTU)
       prefs[Keys.DNS_SERVER] = settings.dnsServer.trim().ifBlank { TunnelSettings.DEFAULT_DNS_SERVER }
       prefs[Keys.TUN_STACK] = safeStack
+      prefs[Keys.DEBUG_LOGGING_ENABLED] = settings.debugLoggingEnabled
     }
   }
 }

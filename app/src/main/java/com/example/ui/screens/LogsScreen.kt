@@ -48,10 +48,14 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.DiagnosticLogEntry
 import com.example.model.LogLevel
+import com.example.model.LogSource
 import com.example.ui.components.Formatters
 import com.example.ui.theme.AmberPulse
 import com.example.ui.theme.CoralAlert
 import com.example.ui.theme.ElectricCyan
+import com.example.ui.theme.EmeraldSignal
+
+private enum class LogFilter { ALL, ERRORS, SING_BOX }
 
 @Composable
 fun LogsScreen(
@@ -61,12 +65,16 @@ fun LogsScreen(
   modifier: Modifier = Modifier,
   onBack: (() -> Unit)? = null,
 ) {
-  var onlyIssues by remember { mutableStateOf(false) }
+  var selectedFilter by remember { mutableStateOf(LogFilter.ALL) }
   @Suppress("DEPRECATION")
   val clipboardManager = LocalClipboardManager.current
 
-  val visibleLogs = remember(logs, onlyIssues) {
-    val base = if (onlyIssues) logs.filter { it.level != LogLevel.INFO } else logs
+  val visibleLogs = remember(logs, selectedFilter) {
+    val base = when (selectedFilter) {
+      LogFilter.ALL -> logs
+      LogFilter.ERRORS -> logs.filter { it.level != LogLevel.INFO }
+      LogFilter.SING_BOX -> logs.filter { it.source == LogSource.SING_BOX }
+    }
     base.asReversed()
   }
 
@@ -123,7 +131,10 @@ fun LogsScreen(
           IconButton(
             onClick = {
               val text = logs.joinToString("\n") {
-                "[${Formatters.formatLogTime(it.timestampMillis)}] [${it.level.name}] ${it.message}"
+                val src = if (it.source == LogSource.SING_BOX) " [SING_BOX]" else ""
+                val att = it.attemptId?.let { id -> " [#$id]" }.orEmpty()
+                val cat = it.category?.let { c -> " [$c]" }.orEmpty()
+                "[${Formatters.formatLogTime(it.timestampMillis)}] [${it.level.name}]$src$att$cat ${it.message}"
               }
               clipboardManager.setText(AnnotatedString(text))
               onShowMessage("Журнал скопирован (${logs.size})")
@@ -152,16 +163,22 @@ fun LogsScreen(
       Spacer(modifier = Modifier.height(10.dp))
       Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         FilterChip(
-          selected = !onlyIssues,
-          onClick = { onlyIssues = false },
+          selected = selectedFilter == LogFilter.ALL,
+          onClick = { selectedFilter = LogFilter.ALL },
           label = { Text(stringResource(R.string.logs_filter_all)) },
           modifier = Modifier.testTag("logs_filter_all"),
         )
         FilterChip(
-          selected = onlyIssues,
-          onClick = { onlyIssues = true },
+          selected = selectedFilter == LogFilter.ERRORS,
+          onClick = { selectedFilter = LogFilter.ERRORS },
           label = { Text(stringResource(R.string.logs_filter_issues)) },
           modifier = Modifier.testTag("logs_filter_issues"),
+        )
+        FilterChip(
+          selected = selectedFilter == LogFilter.SING_BOX,
+          onClick = { selectedFilter = LogFilter.SING_BOX },
+          label = { Text(stringResource(R.string.logs_filter_singbox)) },
+          modifier = Modifier.testTag("logs_filter_singbox"),
         )
       }
 
@@ -226,7 +243,7 @@ private fun LogEntryRow(entry: DiagnosticLogEntry) {
     ) {
       Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
       ) {
         Text(
           text = Formatters.formatLogTime(entry.timestampMillis),
@@ -246,6 +263,39 @@ private fun LogEntryRow(entry: DiagnosticLogEntry) {
             text = levelLabel,
             style = MaterialTheme.typography.labelSmall,
             color = badgeColor,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+          )
+        }
+        if (entry.source == LogSource.SING_BOX) {
+          Surface(
+            shape = MaterialTheme.shapes.small,
+            color = EmeraldSignal.copy(alpha = 0.16f),
+          ) {
+            Text(
+              text = "SING_BOX",
+              style = MaterialTheme.typography.labelSmall,
+              color = EmeraldSignal,
+              modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+            )
+          }
+        }
+        entry.attemptId?.takeIf { it > 0L }?.let { id ->
+          Text(
+            text = "#$id",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+      }
+      entry.category?.takeIf { it.isNotBlank() }?.let { cat ->
+        Surface(
+          shape = MaterialTheme.shapes.small,
+          color = AmberPulse.copy(alpha = 0.14f),
+        ) {
+          Text(
+            text = cat,
+            style = MaterialTheme.typography.labelSmall,
+            color = AmberPulse,
             modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
           )
         }

@@ -41,7 +41,8 @@
     <string name="logs_subtitle">Диагностика sing-box (libbox) и интерфейса tun0</string>
     <string name="logs_empty">Нажмите «Старт» на главном экране, чтобы запустить поток диагностики.</string>
     <string name="logs_filter_all">Все события</string>
-    <string name="logs_filter_issues">Предупреждения</string>
+    <string name="logs_filter_issues">Ошибки</string>
+    <string name="logs_filter_singbox">sing-box</string>
     <string name="logs_copy">Копировать</string>
     <string name="logs_clear">Очистить</string>
 

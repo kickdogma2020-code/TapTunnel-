@@ -75,6 +75,7 @@ fun ConnectionSettingsScreen(
   var customJson by remember(settings) { mutableStateOf(settings.customConfigJson) }
   var tunStack by remember(settings) { mutableStateOf(settings.tunStack) }
   var splitBypassSelf by remember(settings) { mutableStateOf(settings.splitTunnelBypassSelf) }
+  var debugLogging by remember(settings) { mutableStateOf(settings.debugLoggingEnabled) }
   var mtuText by remember(settings) { mutableStateOf(settings.mtu.toString()) }
   var dnsServer by remember(settings) { mutableStateOf(settings.dnsServer) }
 
@@ -82,6 +83,7 @@ fun ConnectionSettingsScreen(
     customJson = settings.customConfigJson
     tunStack = settings.tunStack
     splitBypassSelf = settings.splitTunnelBypassSelf
+    debugLogging = settings.debugLoggingEnabled
     mtuText = settings.mtu.toString()
     dnsServer = settings.dnsServer
   }
@@ -176,16 +178,22 @@ fun ConnectionSettingsScreen(
           )
           Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(
-              selected = tunStack.equals("gvisor", ignoreCase = true),
-              onClick = { tunStack = "gvisor" },
-              label = { Text("gVisor (рекомендуется)") },
-              modifier = Modifier.testTag("stack_chip_gvisor"),
+              selected = tunStack.equals("mixed", ignoreCase = true),
+              onClick = { tunStack = "mixed" },
+              label = { Text("Mixed (рекомендуется)") },
+              modifier = Modifier.testTag("stack_chip_mixed"),
             )
             FilterChip(
               selected = tunStack.equals("system", ignoreCase = true),
               onClick = { tunStack = "system" },
               label = { Text("System") },
               modifier = Modifier.testTag("stack_chip_system"),
+            )
+            FilterChip(
+              selected = tunStack.equals("gvisor", ignoreCase = true),
+              onClick = { tunStack = "gvisor" },
+              label = { Text("gVisor") },
+              modifier = Modifier.testTag("stack_chip_gvisor"),
             )
           }
 
@@ -250,6 +258,30 @@ fun ConnectionSettingsScreen(
               )
             }
             Switch(checked = splitBypassSelf, onCheckedChange = { splitBypassSelf = it })
+          }
+
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+              Text(
+                text = "Подробные логи sing-box (info)",
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              Text(
+                text = "По умолчанию включён уровень warn; info полезен для отладки DNS и REALITY",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Switch(
+              checked = debugLogging,
+              onCheckedChange = { debugLogging = it },
+              modifier = Modifier.testTag("debug_logging_switch"),
+            )
           }
 
           val socksLabel = if (tunnelState.socksProxyPort > 0) tunnelState.socksProxyPort.toString() else "2080 (авто)"
@@ -342,7 +374,7 @@ fun ConnectionSettingsScreen(
         OutlinedButton(
           onClick = {
             onResetSettings()
-            onShowMessage("Настройки по умолчанию восстановлены (MTU 1400, gVisor)")
+            onShowMessage("Настройки по умолчанию восстановлены (MTU 1400, Mixed)")
           },
           modifier = Modifier
             .weight(1f)
@@ -372,6 +404,7 @@ fun ConnectionSettingsScreen(
                 mtu = parsedMtu,
                 dnsServer = dnsServer.trim().ifBlank { TunnelSettings.DEFAULT_DNS_SERVER },
                 tunStack = tunStack,
+                debugLoggingEnabled = debugLogging,
               ),
             )
             onShowMessage(savedMessage)

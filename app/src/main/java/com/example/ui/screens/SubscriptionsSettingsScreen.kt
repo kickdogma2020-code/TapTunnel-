@@ -67,6 +67,7 @@ fun SubscriptionsSettingsScreen(
   onShowMessage: (String) -> Unit,
   modifier: Modifier = Modifier,
   onImportTxtContent: (String) -> String = { "" },
+  onClearCache: () -> Unit = {},
 ) {
   val context = LocalContext.current
   var newSubUrl by remember { mutableStateOf("") }
@@ -184,6 +185,20 @@ fun SubscriptionsSettingsScreen(
             Icon(imageVector = Icons.Rounded.FileOpen, contentDescription = null)
             Spacer(modifier = Modifier.width(8.dp))
             Text("Импорт из файла (.txt)")
+          }
+          OutlinedButton(
+            onClick = {
+              onClearCache()
+              onShowMessage("Кэш подписок очищен (ручные ключи сохранены)")
+            },
+            shape = MaterialTheme.shapes.medium,
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("clear_feed_cache_button"),
+          ) {
+            Icon(imageVector = Icons.Rounded.DeleteOutline, contentDescription = null)
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("Очистить кэш подписок")
           }
         }
       }

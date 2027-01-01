@@ -13,6 +13,7 @@ import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.model.VpnConnectionState
+import com.example.vpn.ConnectionController
 import com.example.vpn.TapTunnelVpnService
 import com.example.vpn.TunnelStateHolder
 
@@ -37,7 +38,7 @@ class TapTunnelTileService : TileService() {
       (liveState == VpnConnectionState.DISCONNECTED && (stored.isConnected || stored.isConnecting))
 
     if (isCurrentlyActive) {
-      applicationContext.startService(TapTunnelVpnService.disconnectIntent(applicationContext))
+      ConnectionController.disconnect(applicationContext)
       refreshTile()
       return
     }

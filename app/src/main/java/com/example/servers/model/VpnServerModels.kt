@@ -58,9 +58,39 @@ data class VpnServer(
   val isAvailable: Boolean? = null,
   val isRuRelay: Boolean = false,
   val sourceLabel: String = "",
+  val resolvedCountryCode: String? = null,
+  val resolvedExitIp: String? = null,
 ) {
   val endpointKey: String
     get() = "${host.trim().lowercase()}:$port"
+
+  val keyIdentifier: String
+    get() = params["uuid"]?.trim()?.takeIf { it.isNotEmpty() }
+      ?: params["password"]?.trim()?.takeIf { it.isNotEmpty() }
+      ?: params["publickey"]?.trim()?.takeIf { it.isNotEmpty() }
+      ?: params["privatekey"]?.trim()?.takeIf { it.isNotEmpty() }
+      ?: rawConfig.trim()
+
+  val uniqueConnectionKey: String
+    get() = "${protocol.shortTag}|${host.trim().lowercase()}|$port|$keyIdentifier"
+
+  val isManualSource: Boolean
+    get() = sourceLabel == "Вручную"
+
+  val isSuspiciousLowPing: Boolean
+    get() = !isManualSource && pingMs != null && pingMs < 18L
+
+  val isConfirmedRuExit: Boolean
+    get() = resolvedCountryCode.equals("RU", ignoreCase = true)
+
+  val effectiveCountryCode: String
+    get() = resolvedCountryCode?.trim()?.uppercase()?.takeIf { it.length == 2 }
+      ?: countryCode.trim().uppercase().ifBlank { "UN" }
+
+  val effectiveCountryFlag: String
+    get() = resolvedCountryCode?.trim()?.uppercase()?.takeIf { it.length == 2 }
+      ?.let { CountryFlagResolver.codeToFlag(it) }
+      ?: countryFlag
 
   val isReality: Boolean
     get() = security.equals("reality", ignoreCase = true)
@@ -177,7 +207,8 @@ data class ServerListUiState(
           }
         }
         .sortedWith(
-          compareByDescending<VpnServer> { it.verifyState == ServerVerifyState.VERIFIED }
+          compareByDescending<VpnServer> { it.verifyState == ServerVerifyState.VERIFIED && !it.isConfirmedRuExit }
+            .thenBy { it.isConfirmedRuExit }
             .thenBy {
               if (it.verifyState == ServerVerifyState.VERIFIED) it.verifiedPingMs ?: Long.MAX_VALUE
               else Long.MAX_VALUE
@@ -185,6 +216,7 @@ data class ServerListUiState(
             .thenByDescending { it.downloadMbps != null }
             .thenByDescending { it.downloadMbps ?: -1.0 }
             .thenBy { it.verifyState == ServerVerifyState.TIMEOUT }
+            .thenBy { it.isSuspiciousLowPing }
             .thenBy { it.pingMs ?: Long.MAX_VALUE }
             .thenBy { protocolRank(it) },
         )
@@ -244,7 +276,8 @@ data class ServerListUiState(
       .filter { !it.isRuRelay && !it.countryCode.equals("RU", ignoreCase = true) }
       .filter { it.protocol != VpnProtocol.OPENVPN }
       .sortedWith(
-        compareByDescending<VpnServer> { it.verifyState == ServerVerifyState.VERIFIED }
+        compareByDescending<VpnServer> { it.verifyState == ServerVerifyState.VERIFIED && !it.isConfirmedRuExit }
+          .thenBy { it.isConfirmedRuExit }
           .thenBy {
             if (it.verifyState == ServerVerifyState.VERIFIED) it.verifiedPingMs ?: Long.MAX_VALUE
             else Long.MAX_VALUE
@@ -252,6 +285,7 @@ data class ServerListUiState(
           .thenByDescending { it.downloadMbps != null }
           .thenByDescending { it.downloadMbps ?: -1.0 }
           .thenBy { it.verifyState == ServerVerifyState.TIMEOUT }
+          .thenBy { it.isSuspiciousLowPing }
           .thenBy { it.pingMs ?: Long.MAX_VALUE }
           .thenBy { protocolRank(it) },
       )

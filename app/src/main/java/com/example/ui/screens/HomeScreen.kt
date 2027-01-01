@@ -101,28 +101,30 @@ fun HomeScreen(
   hasServersToSwitch: Boolean = false,
 ) {
   val isConnecting = tunnelState.connectionState == VpnConnectionState.CONNECTING ||
-    (tunnelState.connectionState == VpnConnectionState.CONNECTED &&
-      !tunnelState.isChannelVerified &&
-      tunnelState.autoHopAttempt > 0)
+    (tunnelState.connectionState == VpnConnectionState.CONNECTED && !tunnelState.isChannelVerified)
   val isDisconnecting = tunnelState.connectionState == VpnConnectionState.DISCONNECTING
-  val isConnected = tunnelState.connectionState == VpnConnectionState.CONNECTED && !isConnecting
+  val isConnected = tunnelState.connectionState == VpnConnectionState.CONNECTED && tunnelState.isChannelVerified
   val isActive = tunnelState.connectionState == VpnConnectionState.CONNECTED ||
     tunnelState.connectionState == VpnConnectionState.CONNECTING
 
-  val resolvedCountryCode = selectedCountryCode?.takeIf { it.isNotBlank() }
-    ?: selectedServer?.countryCode
+  val resolvedCountryCode = tunnelState.resolvedCountryCode?.takeIf { it.isNotBlank() }
+    ?: selectedCountryCode?.takeIf { it.isNotBlank() }
+    ?: selectedServer?.effectiveCountryCode
   val selectedRegion = KnownRegions.findByCode(resolvedCountryCode ?: settings.selectedRegionCode)
 
   val regionFlag = when {
+    isActive && !tunnelState.resolvedCountryFlag.isNullOrBlank() -> tunnelState.resolvedCountryFlag
     isAutoFastestSelected && selectedServer == null -> "🌐"
     isAutoFastestSelected && !isActive -> "🌐"
-    selectedServer != null -> selectedServer.countryFlag
+    selectedServer != null -> selectedServer.effectiveCountryFlag
     else -> selectedRegion.flagEmoji
   }
 
   val regionTitle = when {
+    isActive && !tunnelState.resolvedCountryCode.isNullOrBlank() ->
+      GeoIpResolver.countryNameRu(tunnelState.resolvedCountryCode)
     isAutoFastestSelected && !isActive -> "Самый быстрый регион"
-    selectedServer != null -> GeoIpResolver.countryNameRu(selectedServer.countryCode)
+    selectedServer != null -> GeoIpResolver.countryNameRu(selectedServer.effectiveCountryCode)
     isAutoFastestSelected -> "Самый быстрый регион"
     else -> selectedRegion.label
   }
@@ -135,7 +137,7 @@ fun HomeScreen(
     append(regionFlag)
     append(" ")
     append(regionTitle)
-    if (selectedServer != null && !isAutoFastestSelected && selectedServerNumber > 1) {
+    if (selectedServer != null && !isAutoFastestSelected && selectedServerNumber > 1 && tunnelState.resolvedCountryCode.isNullOrBlank()) {
       append(" #$selectedServerNumber")
     }
     if (regionPingMs != null) {
@@ -147,7 +149,7 @@ fun HomeScreen(
 
   val headlineText = when {
     isDisconnecting -> "Отключение..."
-    isConnecting -> "Подключение..."
+    isConnecting -> tunnelState.phaseLabel.ifBlank { "Подключение..." }
     isConnected -> "Вы подключены"
     else -> "Запустите соединение"
   }
@@ -155,16 +157,18 @@ fun HomeScreen(
   val subtitleText = when {
     !tunnelState.errorMessage.isNullOrBlank() -> tunnelState.errorMessage
     isConnected && !tunnelState.exitIp.isNullOrBlank() -> {
+      val geoSuffix = tunnelState.resolvedCountryCode?.let { " ($it)" }.orEmpty()
       val pingSuffix = tunnelState.pingMs?.let { " • $it мс" }.orEmpty()
-      "Внешний IP: ${tunnelState.exitIp}$pingSuffix"
+      "Выход: ${tunnelState.exitIp}$geoSuffix$pingSuffix"
     }
     isConnected -> "Канал проверен • Интернет работает"
     isConnecting -> {
       val inPhrase = resolvedCountryCode?.let { GeoIpResolver.countryInPhraseRu(it) }
       when {
+        tunnelState.probeTotal > 0 && tunnelState.phaseLabel.startsWith("Поиск") ->
+          "Проверено ${tunnelState.probeChecked}/${tunnelState.probeTotal}${inPhrase?.let { " $it" }.orEmpty()}…"
         tunnelState.autoHopAttempt > 0 && inPhrase != null ->
-          "Подбор рабочего узла $inPhrase (${tunnelState.autoHopAttempt}/${tunnelState.autoHopMaxAttempts})…"
-        inPhrase != null -> "Подбор рабочего узла $inPhrase…"
+          "Проверка узла $inPhrase (${tunnelState.autoHopAttempt}/${tunnelState.autoHopMaxAttempts})…"
         else -> tunnelState.statusMessage.ifBlank { "Подключение к быстрому каналу…" }
       }
     }

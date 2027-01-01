@@ -190,18 +190,23 @@ object ConfigParser {
   }
 
   fun deduplicateServers(servers: List<VpnServer>): List<VpnServer> {
-    val byEndpoint = LinkedHashMap<String, VpnServer>(servers.size)
+    val byKey = LinkedHashMap<String, VpnServer>(servers.size)
     for (server in servers) {
-      val key = server.endpointKey
-      val existing = byEndpoint[key]
+      val key = server.uniqueConnectionKey
+      val existing = byKey[key]
       if (existing == null) {
-        byEndpoint[key] = server
+        byKey[key] = server
       } else if (existing.name == existing.host && server.name != server.host) {
         // Prefer the entry with a more descriptive label
-        byEndpoint[key] = server
+        byKey[key] = server
       }
     }
-    return byEndpoint.values.toList()
+    return byKey.values.toList()
+  }
+
+  private fun buildServerId(prefix: String, host: String, port: Int, keyId: String): String {
+    val hash = (keyId.hashCode() and 0x7FFFFFFF).toString(16).take(6)
+    return "${prefix}_${host.lowercase()}_${port}_$hash"
   }
 
   fun isPlainWsTls(server: VpnServer): Boolean =
@@ -284,7 +289,7 @@ object ConfigParser {
     }
 
     return VpnServer(
-      id = "vless_${parts.host.lowercase()}_${parts.port}",
+      id = buildServerId("vless", parts.host, parts.port, uuid),
       name = displayName,
       countryCode = countryCode,
       countryFlag = flag,
@@ -331,7 +336,7 @@ object ConfigParser {
     }
 
     return VpnServer(
-      id = "vmess_${host.lowercase()}_$port",
+      id = buildServerId("vmess", host, port, uuid),
       name = displayName,
       countryCode = countryCode,
       countryFlag = flag,
@@ -365,7 +370,7 @@ object ConfigParser {
     }
 
     return VpnServer(
-      id = "trojan_${parts.host.lowercase()}_${parts.port}",
+      id = buildServerId("trojan", parts.host, parts.port, password),
       name = displayName,
       countryCode = countryCode,
       countryFlag = flag,
@@ -432,7 +437,7 @@ object ConfigParser {
     }
 
     return VpnServer(
-      id = "ss_${host.lowercase()}_$port",
+      id = buildServerId("ss", host, port, "$method:$password"),
       name = displayName,
       countryCode = countryCode,
       countryFlag = flag,
@@ -463,7 +468,7 @@ object ConfigParser {
     }
 
     return VpnServer(
-      id = "hy2_${parts.host.lowercase()}_${parts.port}",
+      id = buildServerId("hy2", parts.host, parts.port, auth),
       name = displayName,
       countryCode = countryCode,
       countryFlag = flag,
@@ -494,7 +499,7 @@ object ConfigParser {
     }
 
     return VpnServer(
-      id = "wg_${parts.host.lowercase()}_${parts.port}",
+      id = buildServerId("wg", parts.host, parts.port, privateKey),
       name = displayName,
       countryCode = countryCode,
       countryFlag = flag,

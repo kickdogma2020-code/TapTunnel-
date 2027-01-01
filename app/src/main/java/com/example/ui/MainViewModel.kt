@@ -121,6 +121,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       dnsServer = currentSettings.dnsServer,
       bypassRuTraffic = bypassRuTraffic,
       tunStack = currentSettings.tunStack,
+      debugLogging = currentSettings.debugLoggingEnabled,
     ) ?: run {
       TunnelStateHolder.setError("Сервер ${server.name} (${server.protocol.displayName}) не поддерживается или имеет некорректные параметры sing-box.")
       return null
@@ -166,6 +167,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       dnsServer = currentSettings.dnsServer,
       bypassRuTraffic = bypassRuTraffic,
       tunStack = currentSettings.tunStack,
+      debugLogging = currentSettings.debugLoggingEnabled,
     ) ?: return
 
     val context = getApplication<Application>()

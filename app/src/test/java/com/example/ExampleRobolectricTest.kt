@@ -81,7 +81,7 @@ class ExampleRobolectricTest {
     }
 
     composeTestRule.onNodeWithText("Подключение...").assertIsDisplayed()
-    composeTestRule.onNodeWithText("Подбор рабочего узла в США (2/15)…").assertIsDisplayed()
+    composeTestRule.onNodeWithText("Проверка узла в США (2/15)…").assertIsDisplayed()
     composeTestRule.onNodeWithText("Отключить").assertIsDisplayed()
   }
 
@@ -120,7 +120,7 @@ class ExampleRobolectricTest {
     }
 
     composeTestRule.onNodeWithText("Вы подключены").assertIsDisplayed()
-    composeTestRule.onNodeWithText("Внешний IP: 139.177.179.124 • 38 мс").assertIsDisplayed()
+    composeTestRule.onNodeWithText("Выход: 139.177.179.124 • 38 мс").assertIsDisplayed()
     composeTestRule.onNodeWithTag("stats_bottom_sheet").assertIsDisplayed()
     composeTestRule.onNodeWithTag("stat_download_tile").assertIsDisplayed()
     composeTestRule.onNodeWithTag("stat_upload_tile").assertIsDisplayed()

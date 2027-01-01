@@ -43,7 +43,7 @@ import com.example.model.KnownRegions
 import com.example.model.VpnConnectionState
 import com.example.servers.data.AutoHopSelector
 import com.example.servers.data.GeoIpResolver
-import com.example.servers.data.SpeedTestManager
+import com.example.servers.data.NodeCooldownStore
 import com.example.servers.model.ServerVerifyState
 import com.example.servers.model.VpnServer
 import com.example.servers.ui.RegionPickerBottomSheet
@@ -65,6 +65,7 @@ import com.example.ui.screens.LogsScreen
 import com.example.ui.screens.StatsBottomSheet
 import com.example.ui.screens.SubscriptionsSettingsScreen
 import com.example.ui.theme.TapTunnelTheme
+import com.example.vpn.ConnectionController
 import com.example.vpn.TapTunnelVpnService
 import com.example.vpn.TunnelStateHolder
 import kotlinx.coroutines.launch
@@ -78,6 +79,7 @@ class MainActivity : ComponentActivity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    NodeCooldownStore.init(applicationContext)
     autoStartSignal = intent?.getBooleanExtra(EXTRA_AUTO_START_VPN, false) == true
     enableEdgeToEdge()
     setContent {
@@ -210,24 +212,26 @@ fun TapTunnelApp(
       } else {
         TapTunnelVpnService.DEFAULT_MAX_AUTO_HOP_ATTEMPTS
       }
-      val consentIntent = viewModel.connectSingBoxOrPrepare(
+      ConnectionController.connectServerDirect(
+        context = context,
         server = server,
+        settings = settings,
         bypassRuTraffic = latestBypassRu,
-        hopAttempt = 1,
-        hopMaxAttempts = hopLimit,
-        hopGeneration = generation,
         strictCountryCode = strictCountry,
         isAutoFastest = isAutoFastest,
         excludedServerIds = excludedIds,
+        attemptIdOverride = generation,
+        attemptIndex = 1,
+        totalCandidates = hopLimit,
+        onVpnConsentRequired = { srv, attemptId, strict, auto, excluded, consentIntent ->
+          pendingSingBoxServer = srv
+          pendingHopGeneration = attemptId
+          pendingStrictCountryCode = strict
+          pendingIsAutoFastest = auto
+          pendingExcludedIds = excluded
+          vpnConsentLauncher.launch(consentIntent)
+        },
       )
-      if (consentIntent != null) {
-        pendingSingBoxServer = server
-        pendingHopGeneration = generation
-        pendingStrictCountryCode = strictCountry
-        pendingIsAutoFastest = isAutoFastest
-        pendingExcludedIds = excludedIds
-        vpnConsentLauncher.launch(consentIntent)
-      }
     }
   }
 
@@ -283,53 +287,42 @@ fun TapTunnelApp(
   }
 
   val fastVerifyAndConnect: (List<VpnServer>, String?, Boolean) -> Unit = { candidates, preferredCountryCode, isAutoFastest ->
-    scope.launch {
-      snackbarHostState.showSnackbar("Быстрый подбор узла (до 3.5с)…")
-      val speedTestMgr = SpeedTestManager(context)
-      val failedKeys = TunnelStateHolder.getSessionFailedKeys()
-      val filtered = candidates
-        .filter { SingBoxConfigBuilder.supportsSingBox(it.protocol) }
-        .filter { !it.isRuRelay && !it.countryCode.equals("RU", ignoreCase = true) }
-        .filter { it.id !in failedKeys && it.endpointKey !in failedKeys }
-        .sortedWith(
-          compareByDescending<VpnServer> { it.verifyState == ServerVerifyState.VERIFIED }
-            .thenBy { it.verifiedPingMs ?: it.pingMs ?: Long.MAX_VALUE }
-        )
-        .take(25)
-
-      val targetServer = if (filtered.isNotEmpty()) {
-        val verifiedMap = speedTestMgr.probeBatchHttp204(
-          batch = filtered,
-          targetWorkingCount = 1,
-          timeoutMs = 3500L,
-          logErrors = false,
-        )
-        val verifiedId = verifiedMap.keys.firstOrNull()
-        if (verifiedId != null) {
-          val srv = filtered.firstOrNull { it.id == verifiedId }
-          val lat = verifiedMap[verifiedId] ?: 0L
-          if (srv != null) {
-            serverListViewModel.markServerVerified(srv.id, lat)
-            srv.copy(verifyState = ServerVerifyState.VERIFIED, verifiedPingMs = lat, isAvailable = true)
-          } else null
-        } else {
-          filtered.firstOrNull()
+    val lockedCountry = if (isAutoFastest) null else preferredCountryCode
+    ConnectionController.connectWithFastProbe(
+      context = context,
+      candidates = candidates,
+      settings = settings,
+      bypassRuTraffic = latestBypassRu,
+      strictCountryCode = lockedCountry,
+      isAutoFastest = isAutoFastest,
+      excludedServerIds = TunnelStateHolder.getSessionFailedKeys().toList(),
+      onVpnConsentRequired = { srv, attemptId, strict, auto, excluded, consentIntent ->
+        pendingSingBoxServer = srv
+        pendingHopGeneration = attemptId
+        pendingStrictCountryCode = strict
+        pendingIsAutoFastest = auto
+        pendingExcludedIds = excluded
+        vpnConsentLauncher.launch(consentIntent)
+      },
+      onWinnerSelected = { winner, latencyMs ->
+        scope.launch {
+          serverListViewModel.markServerVerified(winner.id, latencyMs)
+          if (!isAutoFastest) {
+            serverListViewModel.selectServer(winner)
+          }
         }
-      } else {
-        serverListState.selectedServer ?: serverListState.bestForeignServer
-      }
-
-      if (targetServer != null) {
-        if (isAutoFastest) {
-          serverListViewModel.selectAutoFastestRegion()
-        } else {
-          serverListViewModel.selectServer(targetServer)
+      },
+      onNodeFailed = { failed ->
+        scope.launch {
+          serverListViewModel.markServerTimeout(failed.id)
         }
-        connectImmediately(targetServer, preferredCountryCode, isAutoFastest)
-      } else {
-        snackbarHostState.showSnackbar("Не найдено доступных узлов для подключения")
-      }
-    }
+      },
+      onNoAliveNodes = { msg ->
+        scope.launch {
+          snackbarHostState.showSnackbar(msg)
+        }
+      },
+    )
   }
 
   val executeConnectOrDisconnect: () -> Unit = {
@@ -339,7 +332,7 @@ fun TapTunnelApp(
       pendingHopGeneration = 0L
       serverListViewModel.cancelAutoHop()
       serverListViewModel.cancelVerifyTop15()
-      viewModel.stopVpnService()
+      ConnectionController.disconnect(context)
     } else {
       val isAuto = serverListState.isAutoFastestSelected
       val strictCountry = if (isAuto) null else (serverListState.selectedCountryCode ?: serverListState.selectedServer?.countryCode)
@@ -478,6 +471,7 @@ fun TapTunnelApp(
             onToggleOpenVpn = serverListViewModel::setOpenVpnEnabled,
             onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
             onImportTxtContent = serverListViewModel::importServersFromFile,
+            onClearCache = serverListViewModel::clearFeedCache,
           )
         }
 
@@ -555,8 +549,13 @@ fun TapTunnelApp(
       if (showStatsSheet) {
         val activeServer = serverListState.selectedServer
         val regionDisplay = when {
+          !tunnelState.resolvedCountryCode.isNullOrBlank() -> {
+            val code = tunnelState.resolvedCountryCode!!
+            val flag = tunnelState.resolvedCountryFlag ?: KnownRegions.findByCode(code).flagEmoji
+            "$flag ${GeoIpResolver.countryNameRu(code)}"
+          }
           serverListState.isAutoFastestSelected && activeServer == null -> "🌐 Самый быстрый регион"
-          activeServer != null -> "${activeServer.countryFlag} ${GeoIpResolver.countryNameRu(activeServer.countryCode)}"
+          activeServer != null -> "${activeServer.effectiveCountryFlag} ${GeoIpResolver.countryNameRu(activeServer.effectiveCountryCode)}"
           serverListState.selectedCountryCode != null -> {
             val code = serverListState.selectedCountryCode!!
             "${KnownRegions.findByCode(code).flagEmoji} ${GeoIpResolver.countryNameRu(code)}"

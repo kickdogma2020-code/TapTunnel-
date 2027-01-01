@@ -14,11 +14,19 @@ enum class LogLevel {
   ERROR,
 }
 
+enum class LogSource(val label: String) {
+  APP("APP"),
+  SING_BOX("sing-box"),
+}
+
 data class DiagnosticLogEntry(
   val id: Long,
   val timestampMillis: Long,
   val level: LogLevel,
   val message: String,
+  val source: LogSource = LogSource.APP,
+  val attemptId: Long? = null,
+  val category: String? = null,
 )
 
 data class RegionOption(
@@ -35,18 +43,21 @@ data class TunnelSettings(
   val mtu: Int = DEFAULT_MTU,
   val dnsServer: String = DEFAULT_DNS_SERVER,
   val tunStack: String = DEFAULT_TUN_STACK,
+  val debugLoggingEnabled: Boolean = false,
 ) {
   companion object {
     const val DEFAULT_MTU = 1400
     const val MIN_MTU = 1280
     const val MAX_MTU = 1500
     const val DEFAULT_DNS_SERVER = "1.1.1.1"
-    const val DEFAULT_TUN_STACK = "gvisor"
+    const val DEFAULT_TUN_STACK = "mixed"
   }
 }
 
 data class TunnelUiState(
   val connectionState: VpnConnectionState = VpnConnectionState.DISCONNECTED,
+  val attemptId: Long = 0L,
+  val phaseLabel: String = "",
   val connectedSinceMillis: Long? = null,
   val elapsedSeconds: Long = 0L,
   val activeRegionCode: String = "",
@@ -61,7 +72,11 @@ data class TunnelUiState(
   val isChannelVerified: Boolean = false,
   val autoHopAttempt: Int = 0,
   val autoHopMaxAttempts: Int = 8,
+  val probeChecked: Int = 0,
+  val probeTotal: Int = 0,
   val exitIp: String? = null,
+  val resolvedCountryCode: String? = null,
+  val resolvedCountryFlag: String? = null,
   val errorMessage: String? = null,
   val statusMessage: String = "Готов к подключению одним касанием",
 )
