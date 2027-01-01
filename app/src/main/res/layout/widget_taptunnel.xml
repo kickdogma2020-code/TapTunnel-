@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools"
     android:id="@+id/widget_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
@@ -25,32 +24,26 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:ellipsize="end"
-            android:fontFamily="sans-serif"
+            android:fontFamily="sans-serif-medium"
             android:includeFontPadding="false"
             android:maxLines="1"
             android:text="• Выкл"
             android:textColor="#FF9CA3AF"
-            android:textSize="12sp"
-            android:textStyle="bold" />
+            android:textSize="11sp" />
 
         <TextView
             android:id="@+id/widget_ip_line"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="1dp"
-            android:autoSizeMaxTextSize="16sp"
-            android:autoSizeMinTextSize="12sp"
-            android:autoSizeStepGranularity="1sp"
-            android:autoSizeTextType="uniform"
+            android:ellipsize="end"
             android:fontFamily="sans-serif"
             android:includeFontPadding="false"
-            android:letterSpacing="-0.02"
             android:maxLines="1"
             android:text="Отключено"
             android:textColor="#FFFFFFFF"
             android:textSize="16sp"
-            android:textStyle="bold"
-            tools:targetApi="o" />
+            android:textStyle="bold" />
 
         <TextView
             android:id="@+id/widget_country_line"
@@ -61,8 +54,8 @@
             android:includeFontPadding="false"
             android:maxLines="1"
             android:text="⚡ Самый быстрый"
-            android:textColor="#FFF3F4F6"
-            android:textSize="13sp" />
+            android:textColor="#FFD1D5DB"
+            android:textSize="12sp" />
     </LinearLayout>
 
     <ImageView

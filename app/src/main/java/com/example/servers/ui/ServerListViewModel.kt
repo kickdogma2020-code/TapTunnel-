@@ -1099,6 +1099,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
     const val MAX_AUTO_HOP_ATTEMPTS = AutoHopSelector.MAX_COUNTRY_HOP_NODES
     const val AUTO_FASTEST_MAX_HOP_ATTEMPTS = AutoHopSelector.MAX_AUTO_FASTEST_HOP_ATTEMPTS
     const val AUTO_REFRESH_MAX_AGE_MS = 6L * 60L * 60L * 1000L
+    const val MAX_IMPORTED_MANUAL_LINKS = 300
 
     fun shouldAutoRefresh(
       serverCount: Int,
@@ -1190,6 +1191,62 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
       LogLevel.INFO,
     )
     return null
+  }
+
+  fun importServersFromFile(rawContent: String): String {
+    val parsed = ConfigParser.parseSubscription(
+      rawContent = rawContent,
+      sourceLabel = MANUAL_SOURCE_LABEL,
+    ).map { it.copy(isAvailable = true) }
+
+    if (parsed.isEmpty()) {
+      return "В файле не найдено поддерживаемых ссылок (vless://, hy2://, trojan://, ss://)"
+    }
+
+    parsed.forEach { srv ->
+      sessionFailedServerIds.remove(srv.id)
+      if (srv.endpointKey.isNotBlank()) {
+        sessionFailedServerIds.remove(srv.endpointKey)
+      }
+    }
+
+    val importedLinks = parsed.map { it.rawConfig }
+    val updatedLinks = (importedLinks + _uiState.value.manualLinks)
+      .distinct()
+      .take(MAX_IMPORTED_MANUAL_LINKS)
+
+    val merged = ConfigParser.prioritizeAndFilterByCountry(
+      mergeManualServers(_uiState.value.allCheckedServers, parsed),
+      hideWsTlsWhenCountryHasReality = true,
+    )
+
+    val currentSelected = _uiState.value.selectedServer
+    val preferred = currentSelected
+      ?: parsed.firstOrNull { AutoHopSelector.isAutoFastestPreferredProtocol(it) }
+      ?: parsed.first()
+
+    _uiState.update { state ->
+      state.copy(
+        manualLinks = updatedLinks,
+        allCheckedServers = merged,
+        selectedServer = state.selectedServer ?: preferred,
+        lastUpdatedMillis = System.currentTimeMillis(),
+        fetchStatusMessage = "Импортировано ${parsed.size} серверов из файла (.txt)",
+      )
+    }
+
+    val snapshot = _uiState.value
+    syncTunnelCandidatePool(snapshot)
+    syncWidgetWithCurrentSelection(snapshot)
+    persistServerCache(snapshot.allCheckedServers)
+    viewModelScope.launch {
+      prefsRepository.saveManualLinks(updatedLinks)
+    }
+    TunnelStateHolder.addLog(
+      "Импортировано из .txt файла: ${parsed.size} узлов",
+      LogLevel.INFO,
+    )
+    return "Импортировано ${parsed.size} серверов из файла"
   }
 
   fun removeManualServerLink(rawLink: String) {

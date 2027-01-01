@@ -445,6 +445,7 @@ fun TapTunnelApp(
             onRemoveManualLink = serverListViewModel::removeManualServerLink,
             onToggleOpenVpn = serverListViewModel::setOpenVpnEnabled,
             onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+            onImportTxtContent = serverListViewModel::importServersFromFile,
           )
         }
 

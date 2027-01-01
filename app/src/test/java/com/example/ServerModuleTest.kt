@@ -537,17 +537,19 @@ class ServerModuleTest {
     assertEquals(500, ServerRepository.MAX_CHECK_CANDIDATES)
     assertEquals(500, ServerHealthChecker.MAX_TCP_CANDIDATES)
     val allUrls = ServerRepository.defaultFeeds.flatMap { it.urls }
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/aviamastersgh/vpn-free-russia@main/subscriptions/vless.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/aviamastersgh/vpn-free-russia@main/subscriptions/all.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/luxxuria/harvester@main/output/vless.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/luxxuria/harvester@main/subscriptions/all.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/flaafix/AetrisVPN-black-list@main/black_list.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/flaafix/AetrisVPN@main/subscriptions/vless.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/Subzio/subzio@main/subscriptions/vless.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/pog7x/vpn-configs@main/sub.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/happ-tmn/happ-tmn-subscriptions@main/subscriptions/vless.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/aviamastersgh/vpn-free-russia@main/verified_configs.txt"))
+    assertTrue(allUrls.contains("https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/verified_configs.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/aviamastersgh/vpn-free-russia@main/all_configs.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/luxxuria/harvester@main/speed_tested.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/luxxuria/harvester@main/ping_tested.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/luxxuria/harvester@main/non_ru.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/flaafix/AetrisVPN-white-list-lite@main/AetrisVPN.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/Subzio/subzio@main/HYSTERIA2.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/Subzio/subzio@main/TROJAN.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/Subzio/subzio@main/WHITE_LIST_PROXY_COLLECTION.txt"))
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/BLACK_VLESS_RUS_mobile.txt"))
     assertTrue(allUrls.contains("https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/BLACK_VLESS_RUS_mobile.txt"))
+    assertEquals(10, ServerRepository.defaultFeeds.size)
     assertEquals(
       "https://api.github.com/search/repositories?q=topic:vpn-keys+russia&sort=updated&order=desc&per_page=10",
       ServerRepository.GITHUB_TOPIC_SEARCH_URL,

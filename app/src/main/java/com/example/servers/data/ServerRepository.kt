@@ -40,96 +40,93 @@ class ServerRepository(
     private const val MAX_DISCOVERED_FEED_URLS = 10
 
     private val discoveryCandidatePaths = listOf(
-      "sub.txt",
+      "verified_configs.txt",
+      "speed_tested.txt",
+      "all_configs.txt",
       "vless.txt",
-      "all.txt",
-      "black_list.txt",
-      "subscriptions/vless.txt",
-      "subscriptions/all.txt",
+      "HYSTERIA2.txt",
+      "sub.txt",
     )
 
     private val knownFeedRepoSlugs = setOf(
       "aviamastersgh/vpn-free-russia",
       "luxxuria/harvester",
-      "flaafix/aetrisvpn-black-list",
-      "flaafix/aetrisvpn",
+      "flaafix/aetrisvpn-white-list-lite",
       "subzio/subzio",
-      "pog7x/vpn-configs",
-      "happ-tmn/happ-tmn-subscriptions",
       "igareck/vpn-configs-for-russia",
     )
 
     val defaultFeeds: List<SubscriptionFeed> = listOf(
       SubscriptionFeed(
-        id = "aviamasters_vless",
-        label = "AviaMastersGH VLESS (2ч)",
+        id = "aviamasters_verified",
+        label = "AviaMastersGH Verified",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/aviamastersgh/vpn-free-russia@main/subscriptions/vless.txt",
-          "https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/subscriptions/vless.txt",
+          "https://cdn.jsdelivr.net/gh/aviamastersgh/vpn-free-russia@main/verified_configs.txt",
+          "https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/verified_configs.txt",
         ),
       ),
       SubscriptionFeed(
         id = "aviamasters_all",
-        label = "AviaMastersGH All (2ч)",
+        label = "AviaMastersGH All",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/aviamastersgh/vpn-free-russia@main/subscriptions/all.txt",
-          "https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/subscriptions/all.txt",
+          "https://cdn.jsdelivr.net/gh/aviamastersgh/vpn-free-russia@main/all_configs.txt",
+          "https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/all_configs.txt",
         ),
       ),
       SubscriptionFeed(
-        id = "luxxuria_vless",
-        label = "Luxxuria Harvester VLESS",
+        id = "luxxuria_speed",
+        label = "Luxxuria Speed Tested",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/luxxuria/harvester@main/output/vless.txt",
-          "https://raw.githubusercontent.com/luxxuria/harvester/main/output/vless.txt",
+          "https://cdn.jsdelivr.net/gh/luxxuria/harvester@main/speed_tested.txt",
+          "https://raw.githubusercontent.com/luxxuria/harvester/main/speed_tested.txt",
         ),
       ),
       SubscriptionFeed(
-        id = "luxxuria_all",
-        label = "Luxxuria Harvester All",
+        id = "luxxuria_ping",
+        label = "Luxxuria Ping Tested",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/luxxuria/harvester@main/subscriptions/all.txt",
-          "https://raw.githubusercontent.com/luxxuria/harvester/main/subscriptions/all.txt",
+          "https://cdn.jsdelivr.net/gh/luxxuria/harvester@main/ping_tested.txt",
+          "https://raw.githubusercontent.com/luxxuria/harvester/main/ping_tested.txt",
         ),
       ),
       SubscriptionFeed(
-        id = "flaafix_aetris_blacklist",
-        label = "Flaafix AetrisVPN Black List (1ч)",
+        id = "luxxuria_non_ru",
+        label = "Luxxuria Non-RU",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/flaafix/AetrisVPN-black-list@main/black_list.txt",
-          "https://raw.githubusercontent.com/flaafix/AetrisVPN-black-list/main/black_list.txt",
+          "https://cdn.jsdelivr.net/gh/luxxuria/harvester@main/non_ru.txt",
+          "https://raw.githubusercontent.com/luxxuria/harvester/main/non_ru.txt",
         ),
       ),
       SubscriptionFeed(
-        id = "flaafix_aetris_vless",
-        label = "Flaafix AetrisVPN VLESS",
+        id = "flaafix_aetris_lite",
+        label = "Flaafix AetrisVPN",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/flaafix/AetrisVPN@main/subscriptions/vless.txt",
-          "https://raw.githubusercontent.com/flaafix/AetrisVPN/main/subscriptions/vless.txt",
+          "https://cdn.jsdelivr.net/gh/flaafix/AetrisVPN-white-list-lite@main/AetrisVPN.txt",
+          "https://raw.githubusercontent.com/flaafix/AetrisVPN-white-list-lite/main/AetrisVPN.txt",
         ),
       ),
       SubscriptionFeed(
-        id = "subzio_vless",
-        label = "Subzio VLESS",
+        id = "subzio_hysteria2",
+        label = "Subzio Hysteria2",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/Subzio/subzio@main/subscriptions/vless.txt",
-          "https://raw.githubusercontent.com/Subzio/subzio/main/subscriptions/vless.txt",
+          "https://cdn.jsdelivr.net/gh/Subzio/subzio@main/HYSTERIA2.txt",
+          "https://raw.githubusercontent.com/Subzio/subzio/main/HYSTERIA2.txt",
         ),
       ),
       SubscriptionFeed(
-        id = "pog7x_sub",
-        label = "Pog7x Configs",
+        id = "subzio_trojan",
+        label = "Subzio Trojan",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/pog7x/vpn-configs@main/sub.txt",
-          "https://raw.githubusercontent.com/pog7x/vpn-configs/main/sub.txt",
+          "https://cdn.jsdelivr.net/gh/Subzio/subzio@main/TROJAN.txt",
+          "https://raw.githubusercontent.com/Subzio/subzio/main/TROJAN.txt",
         ),
       ),
       SubscriptionFeed(
-        id = "happ_tmn_vless",
-        label = "Happ-TMN VLESS",
+        id = "subzio_whitelist",
+        label = "Subzio White List",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/happ-tmn/happ-tmn-subscriptions@main/subscriptions/vless.txt",
-          "https://raw.githubusercontent.com/happ-tmn/happ-tmn-subscriptions/main/subscriptions/vless.txt",
+          "https://cdn.jsdelivr.net/gh/Subzio/subzio@main/WHITE_LIST_PROXY_COLLECTION.txt",
+          "https://raw.githubusercontent.com/Subzio/subzio/main/WHITE_LIST_PROXY_COLLECTION.txt",
         ),
       ),
       SubscriptionFeed(

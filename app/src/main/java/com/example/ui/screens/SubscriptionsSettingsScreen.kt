@@ -1,5 +1,8 @@
 package com.example.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -22,6 +25,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -40,6 +44,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -61,9 +66,28 @@ fun SubscriptionsSettingsScreen(
   onToggleOpenVpn: (Boolean) -> Unit,
   onShowMessage: (String) -> Unit,
   modifier: Modifier = Modifier,
+  onImportTxtContent: (String) -> String = { "" },
 ) {
+  val context = LocalContext.current
   var newSubUrl by remember { mutableStateOf("") }
   var newManualLink by remember { mutableStateOf("") }
+
+  val txtFileLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.GetContent(),
+  ) { uri: Uri? ->
+    if (uri != null) {
+      runCatching {
+        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: ""
+      }.onSuccess { content ->
+        val resultMsg = onImportTxtContent(content)
+        if (resultMsg.isNotBlank()) {
+          onShowMessage(resultMsg)
+        }
+      }.onFailure { err ->
+        onShowMessage("Не удалось прочитать файл: ${err.message}")
+      }
+    }
+  }
 
   Box(
     modifier = modifier
@@ -125,7 +149,7 @@ fun SubscriptionsSettingsScreen(
             color = MaterialTheme.colorScheme.onSurface,
           )
           Text(
-            text = "Источники vpn-keys (AviaMastersGH, Luxxuria, Flaafix AetrisVPN, Subzio, Pog7x, Happ-TMN, Igareck) и автопоиск через GitHub API обновляются автоматически через CDN-зеркала.",
+            text = "Источники vpn-keys (AviaMastersGH, Luxxuria, Flaafix AetrisVPN, Subzio, Igareck) и автопоиск через GitHub API обновляются автоматически через CDN-зеркала.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -149,6 +173,17 @@ fun SubscriptionsSettingsScreen(
               Spacer(modifier = Modifier.width(8.dp))
               Text("Обновить списки сейчас")
             }
+          }
+          OutlinedButton(
+            onClick = { txtFileLauncher.launch("text/*") },
+            shape = MaterialTheme.shapes.medium,
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("import_txt_file_button"),
+          ) {
+            Icon(imageVector = Icons.Rounded.FileOpen, contentDescription = null)
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("Импорт из файла (.txt)")
           }
         }
       }
