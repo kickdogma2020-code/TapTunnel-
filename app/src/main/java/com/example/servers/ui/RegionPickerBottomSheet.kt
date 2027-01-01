@@ -64,6 +64,7 @@ fun RegionPickerBottomSheet(
   uiState: ServerListUiState,
   onDismiss: () -> Unit,
   onSelectAutoFastest: () -> Unit,
+  onSelectManualKeys: () -> Unit,
   onSelectRegionGroup: (RegionGroup) -> Unit,
   onSelectServer: (VpnServer) -> Unit,
 ) {
@@ -73,6 +74,7 @@ fun RegionPickerBottomSheet(
   val isAutoRefreshing = uiState.isFetching || uiState.healthProgress.isRunning
   val regionGroups = uiState.regionGroups
   val bestFastestPing = uiState.bestForeignServer?.let { it.verifiedPingMs ?: it.pingMs }
+  val manualServers = uiState.allCheckedServers.filter { it.sourceLabel == "Вручную" }
 
   ModalBottomSheet(
     onDismissRequest = onDismiss,
@@ -155,6 +157,37 @@ fun RegionPickerBottomSheet(
             },
             modifier = Modifier.testTag("region_auto_fastest_item"),
           )
+        }
+
+        if (uiState.manualLinks.isNotEmpty() || manualServers.isNotEmpty()) {
+          item(key = "manual_keys_region") {
+            val isManualSelected = !uiState.isAutoFastestSelected &&
+              uiState.selectedServer?.sourceLabel == "Вручную"
+            val bestManual = manualServers.firstOrNull { it.verifyState == ServerVerifyState.VERIFIED } ?: manualServers.firstOrNull()
+            val manualPing = bestManual?.let { it.verifiedPingMs ?: it.pingMs }
+            val manualCount = maxOf(uiState.manualLinks.size, manualServers.size)
+            RegionRowSurface(
+              flag = "🔑",
+              title = "Мои ключи / Импорт ($manualCount узлов)",
+              pingMs = manualPing,
+              isVerifiedPing = bestManual?.verifyState == ServerVerifyState.VERIFIED,
+              isSelected = isManualSelected,
+              isExpanded = false,
+              showExpandArrow = false,
+              onToggleExpand = {},
+              onClick = {
+                onDismiss()
+                onSelectManualKeys()
+              },
+              modifier = Modifier.testTag("region_manual_keys_item"),
+            )
+          }
+          item(key = "manual_divider") {
+            HorizontalDivider(
+              modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+              color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
+            )
+          }
         }
 
         item(key = "fastest_divider") {

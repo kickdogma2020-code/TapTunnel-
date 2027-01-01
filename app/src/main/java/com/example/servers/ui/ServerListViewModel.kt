@@ -734,6 +734,16 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
     return best
   }
 
+  fun selectManualKeysRegion(): VpnServer? {
+    manualExcludedHopIds = emptySet()
+    val manualServers = _uiState.value.allCheckedServers.filter { it.sourceLabel == MANUAL_SOURCE_LABEL && SingBoxConfigBuilder.isConfigSupported(it) }
+    val best = manualServers.firstOrNull { it.verifyState == ServerVerifyState.VERIFIED }
+      ?: manualServers.firstOrNull()
+      ?: return null
+    selectServer(best)
+    return best
+  }
+
   fun selectAutoFastestRegion(): VpnServer? {
     manualExcludedHopIds = emptySet()
     val failedKeys = TunnelStateHolder.getSessionFailedKeys()

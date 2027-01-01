@@ -43,6 +43,8 @@ import com.example.model.KnownRegions
 import com.example.model.VpnConnectionState
 import com.example.servers.data.AutoHopSelector
 import com.example.servers.data.GeoIpResolver
+import com.example.servers.data.SpeedTestManager
+import com.example.servers.model.ServerVerifyState
 import com.example.servers.model.VpnServer
 import com.example.servers.ui.RegionPickerBottomSheet
 import com.example.servers.ui.ServerListViewModel
@@ -280,6 +282,56 @@ fun TapTunnelApp(
     requestConnectWithNotifications(server, preferredCountryCode, isAutoFastest, false)
   }
 
+  val fastVerifyAndConnect: (List<VpnServer>, String?, Boolean) -> Unit = { candidates, preferredCountryCode, isAutoFastest ->
+    scope.launch {
+      snackbarHostState.showSnackbar("Быстрый подбор узла (до 3.5с)…")
+      val speedTestMgr = SpeedTestManager(context)
+      val failedKeys = TunnelStateHolder.getSessionFailedKeys()
+      val filtered = candidates
+        .filter { SingBoxConfigBuilder.supportsSingBox(it.protocol) }
+        .filter { !it.isRuRelay && !it.countryCode.equals("RU", ignoreCase = true) }
+        .filter { it.id !in failedKeys && it.endpointKey !in failedKeys }
+        .sortedWith(
+          compareByDescending<VpnServer> { it.verifyState == ServerVerifyState.VERIFIED }
+            .thenBy { it.verifiedPingMs ?: it.pingMs ?: Long.MAX_VALUE }
+        )
+        .take(25)
+
+      val targetServer = if (filtered.isNotEmpty()) {
+        val verifiedMap = speedTestMgr.probeBatchHttp204(
+          batch = filtered,
+          targetWorkingCount = 1,
+          timeoutMs = 3500L,
+          logErrors = false,
+        )
+        val verifiedId = verifiedMap.keys.firstOrNull()
+        if (verifiedId != null) {
+          val srv = filtered.firstOrNull { it.id == verifiedId }
+          val lat = verifiedMap[verifiedId] ?: 0L
+          if (srv != null) {
+            serverListViewModel.markServerVerified(srv.id, lat)
+            srv.copy(verifyState = ServerVerifyState.VERIFIED, verifiedPingMs = lat, isAvailable = true)
+          } else null
+        } else {
+          filtered.firstOrNull()
+        }
+      } else {
+        serverListState.selectedServer ?: serverListState.bestForeignServer
+      }
+
+      if (targetServer != null) {
+        if (isAutoFastest) {
+          serverListViewModel.selectAutoFastestRegion()
+        } else {
+          serverListViewModel.selectServer(targetServer)
+        }
+        connectImmediately(targetServer, preferredCountryCode, isAutoFastest)
+      } else {
+        snackbarHostState.showSnackbar("Не найдено доступных узлов для подключения")
+      }
+    }
+  }
+
   val executeConnectOrDisconnect: () -> Unit = {
     val state = tunnelState.connectionState
     if (state == VpnConnectionState.CONNECTED || state == VpnConnectionState.CONNECTING) {
@@ -289,32 +341,12 @@ fun TapTunnelApp(
       serverListViewModel.cancelVerifyTop15()
       viewModel.stopVpnService()
     } else {
-      val failedKeys = TunnelStateHolder.getSessionFailedKeys()
-      val selected = serverListState.selectedServer?.takeIf {
-        !it.isRuRelay &&
-          !it.countryCode.equals("RU", ignoreCase = true) &&
-          SingBoxConfigBuilder.supportsSingBox(it.protocol) &&
-          it.id !in failedKeys &&
-          it.endpointKey !in failedKeys
-      }
-      val targetServer = when {
-        serverListState.isAutoFastestSelected -> {
-          AutoHopSelector.pickNextCandidate(
-            servers = serverListState.visibleServers,
-            strictCountryCode = null,
-            excludedIds = failedKeys,
-            isAutoFastest = true,
-          ) ?: selected?.takeIf { AutoHopSelector.isAutoFastestPreferredProtocol(it) }
-            ?: serverListState.bestForeignServer
-        }
-        selected != null -> selected
-        else -> serverListState.bestForeignServer
-      }
-
-      if (targetServer != null) {
-        val isAuto = serverListState.isAutoFastestSelected
-        val preferredCountry = if (isAuto) null else (serverListState.selectedCountryCode ?: targetServer.countryCode)
-        connectImmediately(targetServer, preferredCountry, isAuto)
+      val isAuto = serverListState.isAutoFastestSelected
+      val strictCountry = if (isAuto) null else (serverListState.selectedCountryCode ?: serverListState.selectedServer?.countryCode)
+      val candidates = serverListState.visibleServers
+        .filter { strictCountry == null || it.countryCode.equals(strictCountry, ignoreCase = true) }
+      if (candidates.isNotEmpty()) {
+        fastVerifyAndConnect(candidates, strictCountry, isAuto)
       } else if (settings.customConfigJson.trim().startsWith("{")) {
         pendingSingBoxServer = null
         pendingHopGeneration = 0L
@@ -489,32 +521,28 @@ fun TapTunnelApp(
           uiState = serverListState,
           onDismiss = { showRegionSheet = false },
           onSelectAutoFastest = {
-            val best = serverListViewModel.selectAutoFastestRegion()
+            showRegionSheet = false
+            fastVerifyAndConnect(serverListState.visibleServers, null, true)
+          },
+          onSelectManualKeys = {
+            val best = serverListViewModel.selectManualKeysRegion()
             showRegionSheet = false
             if (best != null && SingBoxConfigBuilder.supportsSingBox(best.protocol)) {
-              connectImmediately(best, null, true)
+              fastVerifyAndConnect(listOf(best), best.countryCode, false)
             } else {
               scope.launch {
-                snackbarHostState.showSnackbar("Загружаем список серверов…")
+                snackbarHostState.showSnackbar("В ручных/импортированных ключах нет поддерживаемых узлов")
               }
             }
           },
           onSelectRegionGroup = { group ->
-            val chosen = serverListViewModel.selectRegionGroup(group)
             showRegionSheet = false
-            if (SingBoxConfigBuilder.supportsSingBox(chosen.protocol)) {
-              connectImmediately(chosen, group.countryCode, false)
-            } else {
-              scope.launch {
-                snackbarHostState.showSnackbar("Этот узел использует OpenVPN и не поддерживается ядром sing-box")
-              }
-            }
+            fastVerifyAndConnect(group.servers, group.countryCode, false)
           },
           onSelectServer = { server ->
-            serverListViewModel.selectServer(server)
             showRegionSheet = false
             if (SingBoxConfigBuilder.supportsSingBox(server.protocol)) {
-              connectImmediately(server, server.countryCode, false)
+              fastVerifyAndConnect(listOf(server), server.countryCode, false)
             } else {
               scope.launch {
                 snackbarHostState.showSnackbar("Этот узел использует OpenVPN и не поддерживается ядром sing-box")
