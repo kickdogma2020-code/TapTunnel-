@@ -114,6 +114,7 @@ class FastNodeProber(private val context: Context) {
 
     private val probeServerMutex = Mutex()
     private val jsonParser = Json { ignoreUnknownKeys = true }
+ private val sharedSpeedTestBaseClient = OkHttpClient.Builder().retryOnConnectionFailure(false).followRedirects(true).build()
 
     fun currentNetworkType(context: Context): String {
       val cm = context.applicationContext.getSystemService(ConnectivityManager::class.java) ?: return "OTHER"
@@ -148,7 +149,7 @@ class FastNodeProber(private val context: Context) {
         val remainingMs = (overallDeadlineNanos - System.nanoTime()) / 1_000_000L
         if (remainingMs < 700L) break
         val attemptTimeout = remainingMs.coerceAtMost(2_400L)
-        val client = OkHttpClient.Builder()
+        val client = sharedSpeedTestBaseClient.newBuilder()
           .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", localProxyPort)))
           .connectTimeout(attemptTimeout, TimeUnit.MILLISECONDS)
           .readTimeout(attemptTimeout, TimeUnit.MILLISECONDS)
@@ -330,7 +331,7 @@ class FastNodeProber(private val context: Context) {
     }
 
     fun fetchDirectGeo(timeoutMs: Long = 3_500L): ExitGeoInfo {
-      val client = OkHttpClient.Builder()
+      val client = sharedSpeedTestBaseClient.newBuilder()
         .retryOnConnectionFailure(false)
         .followRedirects(true)
         .build()
@@ -341,7 +342,7 @@ class FastNodeProber(private val context: Context) {
       localProxyPort: Int,
       timeoutMs: Long = DEFAULT_GEO_TIMEOUT_MS,
     ): ExitGeoInfo {
-      val client = OkHttpClient.Builder()
+      val client = sharedSpeedTestBaseClient.newBuilder()
         .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", localProxyPort)))
         .retryOnConnectionFailure(false)
         .followRedirects(true)

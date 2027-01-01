@@ -283,7 +283,7 @@ object ConfigParser {
     sourceLabel: String,
     isWhitelistSource: Boolean,
   ): VpnServer? {
-    val parts = splitUriComponents(uri.removePrefix("vless://").removePrefix("VLESS://")) ?: return null
+    val parts = splitUriComponents(uri.substringAfter("://")) ?: return null
     val uuid = parts.userInfo.trim()
     if (uuid.isEmpty() || parts.host.isEmpty() || parts.port !in 1..65535) return null
 
@@ -340,7 +340,8 @@ object ConfigParser {
       tlsValue == "tls" || tlsValue == "true" || tlsValue == "1" -> "tls"
       else -> "none"
     }
-    val rawName = obj.stringValue("ps")?.trim().orEmpty()
+    if (security == "reality" && obj.stringValue("pbk").isNullOrBlank()) return null
+ val rawName = obj.stringValue("ps")?.trim().orEmpty()
     val displayName = rawName.ifBlank { "$host:$port" }
     val (countryCode, flag) = CountryFlagResolver.resolve(displayName)
 

@@ -510,6 +510,7 @@ class TapTunnelVpnService : VpnService() {
     val preferred = listOfNotNull(prefs.lastWorkingServer, prefs.selectedServer)
       .firstOrNull { srv ->
         srv.id !in failedKeys &&
+          srv.uniqueConnectionKey !in failedKeys &&
           srv.endpointKey !in failedKeys &&
           !srv.isRuRelay &&
           !srv.countryCode.equals("RU", ignoreCase = true) &&
@@ -1033,6 +1034,9 @@ class TapTunnelVpnService : VpnService() {
       }
 
       triedHopServerIds.add(candidate.id)
+      if (candidate.uniqueConnectionKey.isNotBlank()) {
+       triedHopServerIds.add(candidate.uniqueConnectionKey)
+      }
       if (candidate.endpointKey.isNotBlank()) {
         triedHopServerIds.add(candidate.endpointKey)
       }

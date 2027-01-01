@@ -137,7 +137,7 @@ object AutoHopSelector {
       val nextIdx = if (currentIdx >= 0) (currentIdx + 1) % autoPool.size else 0
       val picked = autoPool[nextIdx]
       val skipped = if (nextIdx > 0) {
-        autoPool.subList(0, nextIdx).flatMap { listOfNotNull(it.id, it.endpointKey.ifBlank { null }) }.toSet()
+        autoPool.subList(0, nextIdx).flatMap { listOfNotNull(it.id, it.uniqueConnectionKey.ifBlank { null }, it.endpointKey.ifBlank { null }) }.toSet()
       } else {
         emptySet()
       }
@@ -164,7 +164,7 @@ object AutoHopSelector {
     val nextIdx = if (currentIdx >= 0) (currentIdx + 1) % cappedPool.size else 0
     val picked = cappedPool[nextIdx]
     val skipped = if (nextIdx > 0) {
-      cappedPool.subList(0, nextIdx).flatMap { listOfNotNull(it.id, it.endpointKey.ifBlank { null }) }.toSet()
+      cappedPool.subList(0, nextIdx).flatMap { listOfNotNull(it.id, it.uniqueConnectionKey.ifBlank { null }, it.endpointKey.ifBlank { null }) }.toSet()
     } else {
       emptySet()
     }
