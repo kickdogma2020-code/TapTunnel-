@@ -16,14 +16,18 @@ import com.example.servers.data.ServerRepository
 import com.example.servers.data.SpeedTestManager
 import com.example.servers.data.SubscriptionPreferencesRepository
 import com.example.servers.model.CountryCheckStatus
+import com.example.servers.model.CountryWinnerCacheEntry
 import com.example.servers.model.HealthCheckProgress
 import com.example.servers.model.ProtocolFilter
+import com.example.servers.model.RefreshIntervalOption
 import com.example.servers.model.RegionGroup
 import com.example.servers.model.ServerListUiState
 import com.example.servers.model.ServerVerifyState
+import com.example.servers.model.SourceAnalyticsEntry
 import com.example.servers.model.VpnProtocol
 import com.example.servers.model.VpnServer
 import com.example.servers.vpn.SingBoxConfigBuilder
+import com.example.vpn.ConnectionController
 import com.example.vpn.TunnelStateHolder
 import com.example.widget.TapTunnelTileService
 import com.example.widget.TapTunnelWidgetProvider
@@ -62,6 +66,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   private var cachedDiscoveredUrls: List<String> = emptyList()
   private var lastDiscoveryUpdatedMillis: Long? = null
   private var feedCacheMap: Map<String, CachedFeedEntry> = emptyMap()
+  private var sourceAnalyticsMap: Map<String, SourceAnalyticsEntry> = emptyMap()
 
   val sessionFailedServerIds: MutableSet<String>
     get() = TunnelStateHolder.sessionFailedServerIds
@@ -73,6 +78,8 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
         cachedDiscoveredUrls = prefs.discoveredUrls
         lastDiscoveryUpdatedMillis = prefs.discoveryLastUpdatedMillis
         feedCacheMap = prefs.feedCacheMap
+        sourceAnalyticsMap = mergeDefaultSourceAnalytics(prefs.sourceAnalyticsMap)
+        val refreshOption = RefreshIntervalOption.fromHours(prefs.refreshIntervalHours)
         val manualParsed = parseManualLinks(prefs.manualLinks)
         if (!hasHydratedFromPrefs) {
           hasHydratedFromPrefs = true
@@ -122,12 +129,15 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
               selectedServer = current.selectedServer ?: restoredSelected,
               lastUpdatedMillis = current.lastUpdatedMillis ?: prefs.lastUpdatedMillis,
               fetchStatusMessage = if (current.allCheckedServers.isEmpty()) statusHint else current.fetchStatusMessage,
+              refreshInterval = refreshOption,
+              sourceAnalytics = orderedSourceAnalytics(sourceAnalyticsMap),
+              cachedCountryWinners = prefs.countryWinnersMap,
             )
           }
           val currentState = _uiState.value
           syncTunnelCandidatePool(currentState)
           syncWidgetWithCurrentSelection(currentState)
-          if (shouldAutoRefresh(hydratedList.size, prefs.lastUpdatedMillis) && refreshJob?.isActive != true) {
+          if (shouldAutoRefresh(hydratedList.size, prefs.lastUpdatedMillis, intervalHours = refreshOption.hours) && refreshJob?.isActive != true) {
             refreshAndCheckServers()
           }
         } else {
@@ -139,6 +149,9 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
               openVpnEnabled = prefs.openVpnEnabled,
               allCheckedServers = mergedServers,
               selectedServer = current.selectedServer ?: prefs.selectedServer ?: manualParsed.firstOrNull(),
+              refreshInterval = refreshOption,
+              sourceAnalytics = orderedSourceAnalytics(sourceAnalyticsMap),
+              cachedCountryWinners = if (current.cachedCountryWinners.isEmpty()) prefs.countryWinnersMap else current.cachedCountryWinners,
             )
           }
           syncTunnelCandidatePool(_uiState.value)
@@ -169,7 +182,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
           errorMessage = null,
           verifyStatusMessage = "",
           speedTestStatusMessage = "",
-          fetchStatusMessage = "Загрузка свежих vpn-keys и зеркал jsDelivr…",
+          fetchStatusMessage = "Загрузка источников raw.githubusercontent.com (резерв: jsDelivr)…",
           healthProgress = HealthCheckProgress(0, 0, 0, isRunning = false),
         )
       }
@@ -206,9 +219,22 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
           TunnelStateHolder.addLog("Источник не загружен: $err", LogLevel.WARN)
         }
 
+        val nowMillis = System.currentTimeMillis()
+        val nextAnalytics = ServerRepository.updateSourceAnalytics(
+          previous = sourceAnalyticsMap,
+          outcomes = result.feedOutcomes,
+          nowMillis = nowMillis,
+        )
+        sourceAnalyticsMap = mergeDefaultSourceAnalytics(nextAnalytics)
+        _uiState.update { it.copy(sourceAnalytics = orderedSourceAnalytics(sourceAnalyticsMap)) }
+        viewModelScope.launch {
+          prefsRepository.saveSourceAnalytics(sourceAnalyticsMap)
+        }
+
         val mergedCacheMap = ServerRepository.mergePerSourceCache(
           previous = feedCacheMap,
           outcomes = result.feedOutcomes,
+          nowMillis = nowMillis,
         )
         feedCacheMap = mergedCacheMap
         viewModelScope.launch {
@@ -606,10 +632,10 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   }
 
   /**
-   * Probes 2–3 best candidate nodes per country using headless sing-box batches (no `tun0`).
-   * Alive countries rise to the top with a green verified HTTP 204 badge; dead countries move
-   * to the bottom as "нет рабочих". Nodes whose exit GeoIP belongs to another country are
-   * reassigned via `resolvedCountryCode`.
+   * Probes up to 8 best candidate nodes per country using headless sing-box batches (no `tun0`),
+   * running a short mini speed test after `HTTP 204`. Stops a country as soon as its first fast
+   * (`>= 80 КБ/с`) node is found and saves winners with timestamp + network type for instant reuse
+   * by «Самый быстрый регион».
    */
   fun checkCountries(cancelIfRunning: Boolean = true) {
     if (countryCheckJob?.isActive == true) {
@@ -618,12 +644,15 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
       }
       return
     }
-    val snapshotGroups = _uiState.value.regionGroups
-      .sortedBy { if (it.countryCode == "UN") 1 else 0 }
+    val snapshotGroups = _uiState.value.primaryRegionGroups
     if (snapshotGroups.isEmpty()) return
 
     countryCheckJob = viewModelScope.launch {
+      // Cancel any active connection search/probe before launching country checks so they never fight over attemptId/CommandServer
+      ConnectionController.cancelActiveSearchIfNotConnected(getApplication())
+
       val settings = tunnelSettingsRepository.getCurrentSettings()
+      val networkType = FastNodeProber.currentNetworkType(getApplication())
       val initialMap = snapshotGroups.associate {
         GeoIpResolver.sanitizeCountryCode(it.countryCode) to CountryCheckStatus.CHECKING
       }
@@ -636,23 +665,35 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
         )
       }
       TunnelStateHolder.addLog(
-        "Проверка доступности стран: ${snapshotGroups.size} регионов (до 3 лучших узлов на страну, без tun0)…",
+        "Проверка доступности стран: ${snapshotGroups.size} регионов (до ${FastNodeProber.DEFAULT_PER_COUNTRY_LIMIT} узлов на страну, мини-тест скорости, сеть $networkType, без tun0)…",
         LogLevel.INFO,
       )
 
       var aliveCount = 0
       var deadCount = 0
+      val nextWinnersMap = LinkedHashMap<String, CountryWinnerCacheEntry>()
+      val outcomeBuffer = java.util.concurrent.ConcurrentHashMap<String, Pair<Int, Int>>()
+
       try {
         fastNodeProber.probeCountryRepresentatives(
           countryGroups = snapshotGroups,
           dnsServer = settings.dnsServer,
           debugLogging = settings.debugLoggingEnabled,
-          perCountryLimit = 3,
+          perCountryLimit = FastNodeProber.DEFAULT_PER_COUNTRY_LIMIT,
           batchSize = 18,
           probeTimeoutMs = 3_200L,
           geoTimeoutMs = 2_400L,
           isCancelled = { countryCheckJob?.isCancelled == true },
-        ) { countryCode, winner, latencyMs, geo ->
+          onNodeOutcome = { srv, succeeded ->
+            val label = srv.sourceLabel.trim()
+            if (label.isNotEmpty()) {
+              outcomeBuffer.compute(label) { _, prev ->
+                val (ok, fail) = prev ?: (0 to 0)
+                if (succeeded) (ok + 1) to fail else ok to (fail + 1)
+              }
+            }
+          },
+        ) { countryCode, winner, latencyMs, geo, speedKbps ->
           val sanitizedRequested = GeoIpResolver.sanitizeCountryCode(countryCode)
           val sanitizedGeo = geo.countryCode?.let { GeoIpResolver.sanitizeCountryCode(it) }
             ?.takeIf { it != "UN" }
@@ -662,33 +703,47 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
             val reassigned = sanitizedGeo != null && sanitizedGeo != sanitizedRequested
             if (reassigned) {
               TunnelStateHolder.addLog(
-                "GeoIP: узел ${winner.name} перенесён из $sanitizedRequested → $realCountry (${latencyMs} мс)",
+                "GeoIP: узел ${winner.name} перенесён из $sanitizedRequested → $realCountry (${latencyMs} мс • ${FastNodeProber.formatSpeedSuffix(speedKbps)})",
                 LogLevel.INFO,
               )
             }
             aliveCount++
+            val updatedWinner = winner.copy(
+              isAvailable = true,
+              verifyState = ServerVerifyState.VERIFIED,
+              verifiedPingMs = latencyMs,
+              downloadKbps = speedKbps ?: winner.downloadKbps,
+              downloadMbps = speedKbps?.let { it * 8.0 / 1000.0 } ?: winner.downloadMbps,
+              resolvedExitIp = geo.exitIp ?: winner.resolvedExitIp,
+              resolvedCountryCode = sanitizedGeo ?: winner.resolvedCountryCode,
+            )
+            val cacheEntry = CountryWinnerCacheEntry(
+              countryCode = realCountry,
+              server = updatedWinner,
+              latencyMs = latencyMs,
+              speedKbps = speedKbps,
+              exitIp = geo.exitIp ?: winner.resolvedExitIp,
+              resolvedCountryCode = sanitizedGeo ?: winner.resolvedCountryCode,
+              checkedAtMillis = System.currentTimeMillis(),
+              networkType = networkType,
+            )
+            nextWinnersMap[realCountry] = cacheEntry
             _uiState.update { state ->
               val updatedServers = state.allCheckedServers.map { srv ->
-                if (srv.id == winner.id) {
-                  srv.copy(
-                    isAvailable = true,
-                    verifyState = ServerVerifyState.VERIFIED,
-                    verifiedPingMs = latencyMs,
-                    resolvedExitIp = geo.exitIp ?: srv.resolvedExitIp,
-                    resolvedCountryCode = sanitizedGeo ?: srv.resolvedCountryCode,
-                  )
-                } else {
-                  srv
-                }
+                if (srv.id == winner.id) updatedWinner else srv
               }
               val nextStates = state.countryCheckStates.toMutableMap()
               nextStates[realCountry] = CountryCheckStatus.ALIVE
               if (reassigned && nextStates[sanitizedRequested] != CountryCheckStatus.ALIVE) {
                 nextStates[sanitizedRequested] = CountryCheckStatus.DEAD
               }
+              val mergedWinners = state.cachedCountryWinners.toMutableMap().apply {
+                put(realCountry, cacheEntry)
+              }
               state.copy(
                 allCheckedServers = updatedServers,
                 countryCheckStates = nextStates,
+                cachedCountryWinners = mergedWinners,
                 countryCheckChecked = (state.countryCheckChecked + 1).coerceAtMost(state.countryCheckTotal),
               )
             }
@@ -710,13 +765,40 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
         val latest = _uiState.value
         syncTunnelCandidatePool(latest)
         persistServerCache(latest.allCheckedServers)
+        if (nextWinnersMap.isNotEmpty()) {
+          val persistedWinners = LinkedHashMap<String, CountryWinnerCacheEntry>(nextWinnersMap)
+          prefsRepository.saveCountryWinners(persistedWinners)
+          _uiState.update { it.copy(cachedCountryWinners = persistedWinners) }
+        }
         TunnelStateHolder.addLog(
-          "Проверка стран завершена: $aliveCount живых, $deadCount недоступных",
+          "Проверка стран завершена: $aliveCount живых, $deadCount недоступных (сохранено победителей: ${nextWinnersMap.size}, сеть $networkType)",
           if (aliveCount > 0) LogLevel.INFO else LogLevel.WARN,
         )
       } catch (_: CancellationException) {
         TunnelStateHolder.addLog("Проверка стран остановлена", LogLevel.INFO)
       } finally {
+        if (outcomeBuffer.isNotEmpty()) {
+          val updatedAnalytics = sourceAnalyticsMap.toMutableMap()
+          for ((label, counts) in outcomeBuffer) {
+            val (okDelta, failDelta) = counts
+            val matchedKey = updatedAnalytics.entries.firstOrNull { (_, entry) ->
+              entry.label.equals(label, ignoreCase = true)
+            }?.key ?: ServerRepository.defaultFeeds.firstOrNull { feed ->
+              feed.label.equals(label, ignoreCase = true)
+            }?.id ?: continue
+            val existing = updatedAnalytics[matchedKey] ?: SourceAnalyticsEntry(feedId = matchedKey, label = label)
+            updatedAnalytics[matchedKey] = existing.copy(
+              verifySuccessCount = existing.verifySuccessCount + okDelta,
+              verifyFailureCount = existing.verifyFailureCount + failDelta,
+            )
+          }
+          sourceAnalyticsMap = mergeDefaultSourceAnalytics(updatedAnalytics)
+          _uiState.update { it.copy(sourceAnalytics = orderedSourceAnalytics(sourceAnalyticsMap)) }
+          prefsRepository.saveSourceAnalytics(sourceAnalyticsMap)
+        }
+        if (nextWinnersMap.isNotEmpty()) {
+          prefsRepository.saveCountryWinners(nextWinnersMap.toMap())
+        }
         _uiState.update { state ->
           val cleaned = state.countryCheckStates.mapValues { (_, st) ->
             if (st == CountryCheckStatus.CHECKING) CountryCheckStatus.UNCHECKED else st
@@ -1086,6 +1168,9 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
       viewModelScope.launch {
         prefsRepository.saveLastWorkingServer(srv)
         persistServerCache(snapshot.allCheckedServers)
+        val nextAnalytics = prefsRepository.incrementSourceOutcome(srv.sourceLabel, success = true)
+        sourceAnalyticsMap = mergeDefaultSourceAnalytics(nextAnalytics)
+        _uiState.update { it.copy(sourceAnalytics = orderedSourceAnalytics(sourceAnalyticsMap)) }
       }
     }
   }
@@ -1093,8 +1178,11 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   fun markServerTimeout(serverId: String) {
     if (serverId.isBlank()) return
     TunnelStateHolder.recordSessionFailedServerId(serverId)
+    var failedSourceLabel = ""
     _uiState.update { state ->
-      val matchedEndpoint = state.allCheckedServers.firstOrNull { it.id == serverId }?.endpointKey
+      val matchedServer = state.allCheckedServers.firstOrNull { it.id == serverId }
+      failedSourceLabel = matchedServer?.sourceLabel.orEmpty()
+      val matchedEndpoint = matchedServer?.endpointKey
       if (!matchedEndpoint.isNullOrBlank()) {
         sessionFailedServerIds.add(matchedEndpoint)
       }
@@ -1118,7 +1206,81 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
       )
     }
     syncTunnelCandidatePool(_uiState.value)
+    if (failedSourceLabel.isNotBlank()) {
+      viewModelScope.launch {
+        val nextAnalytics = prefsRepository.incrementSourceOutcome(failedSourceLabel, success = false)
+        sourceAnalyticsMap = mergeDefaultSourceAnalytics(nextAnalytics)
+        _uiState.update { it.copy(sourceAnalytics = orderedSourceAnalytics(sourceAnalyticsMap)) }
+      }
+    }
   }
+
+  fun getFreshCachedWinners(strictCountryCode: String? = null): List<VpnServer> {
+    val currentNetwork = FastNodeProber.currentNetworkType(getApplication())
+    val now = System.currentTimeMillis()
+    val normalizedStrict = AutoHopSelector.normalizeCountryCode(strictCountryCode)
+    return _uiState.value.cachedCountryWinners.values
+      .filter { entry ->
+        SubscriptionPreferencesRepository.isCountryWinnerFresh(entry, currentNetwork, now)
+      }
+      .filter { entry ->
+        normalizedStrict == null ||
+          entry.countryCode.equals(normalizedStrict, ignoreCase = true) ||
+          entry.resolvedCountryCode.equals(normalizedStrict, ignoreCase = true)
+      }
+      .sortedWith(
+        compareBy<CountryWinnerCacheEntry> { entry ->
+          val kbps = entry.speedKbps ?: entry.server.effectiveSpeedKbps
+          kbps != null && kbps < VpnServer.MIN_FAST_SPEED_KBPS
+        }
+          .thenBy { it.latencyMs }
+          .thenByDescending { it.speedKbps ?: -1L },
+      )
+      .map { entry ->
+        entry.server.copy(
+          isAvailable = true,
+          verifyState = ServerVerifyState.VERIFIED,
+          verifiedPingMs = entry.latencyMs,
+          downloadKbps = entry.speedKbps ?: entry.server.downloadKbps,
+          downloadMbps = entry.speedKbps?.let { it * 8.0 / 1000.0 } ?: entry.server.downloadMbps,
+          resolvedExitIp = entry.exitIp ?: entry.server.resolvedExitIp,
+          resolvedCountryCode = entry.resolvedCountryCode ?: entry.server.resolvedCountryCode,
+        )
+      }
+  }
+
+  fun setRefreshInterval(option: RefreshIntervalOption) {
+    _uiState.update { it.copy(refreshInterval = option) }
+    viewModelScope.launch {
+      prefsRepository.saveRefreshIntervalHours(option.hours)
+    }
+    TunnelStateHolder.addLog(
+      "Интервал автообновления списков: ${option.label}",
+      LogLevel.INFO,
+    )
+  }
+
+  private fun mergeDefaultSourceAnalytics(
+    stored: Map<String, SourceAnalyticsEntry>,
+  ): Map<String, SourceAnalyticsEntry> {
+    val merged = LinkedHashMap<String, SourceAnalyticsEntry>()
+    for (feed in ServerRepository.defaultFeeds) {
+      merged[feed.id] = stored[feed.id] ?: SourceAnalyticsEntry(
+        feedId = feed.id,
+        label = feed.label,
+      )
+    }
+    for ((key, value) in stored) {
+      if (key !in merged) {
+        merged[key] = value
+      }
+    }
+    return merged
+  }
+
+  private fun orderedSourceAnalytics(
+    map: Map<String, SourceAnalyticsEntry>,
+  ): List<SourceAnalyticsEntry> = map.values.toList()
 
   fun handleAutoHopSwitched(server: VpnServer) {
     _uiState.update { state ->
@@ -1300,10 +1462,13 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
       serverCount: Int,
       lastUpdatedMillis: Long?,
       nowMillis: Long = System.currentTimeMillis(),
+      intervalHours: Int = 6,
     ): Boolean {
       if (serverCount <= 0) return true
+      if (intervalHours <= 0) return false
       if (lastUpdatedMillis == null || lastUpdatedMillis <= 0L) return true
-      return (nowMillis - lastUpdatedMillis) >= AUTO_REFRESH_MAX_AGE_MS
+      val maxAgeMs = intervalHours.toLong() * 60L * 60L * 1000L
+      return (nowMillis - lastUpdatedMillis) >= maxAgeMs
     }
 
     fun pickNextAutoHopCandidate(

@@ -87,6 +87,10 @@ data class TunnelUiState(
   val exitIp: String? = null,
   val resolvedCountryCode: String? = null,
   val resolvedCountryFlag: String? = null,
+  val activeCountryCode: String? = null,
+  val activeCountryFlag: String = "",
+  val activeRegionName: String = "",
+  val probingLabel: String = "",
   val errorMessage: String? = null,
   val statusMessage: String = "Готов к подключению одним касанием",
 )

@@ -27,16 +27,20 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.clickable
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -44,17 +48,26 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.servers.data.ServerRepository
+import com.example.servers.model.RefreshIntervalOption
+import com.example.servers.model.SourceAnalyticsEntry
+import com.example.ui.theme.CoralAlert
+import com.example.ui.theme.ElectricCyan
+import com.example.ui.theme.EmeraldSignal
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun SubscriptionsSettingsScreen(
   customSubscriptionUrls: List<String>,
   manualLinks: List<String>,
-  openVpnEnabled: Boolean,
   availableServersCount: Int,
   isRefreshing: Boolean,
   onBack: () -> Unit,
@@ -63,11 +76,13 @@ fun SubscriptionsSettingsScreen(
   onRemoveSubscriptionUrl: (String) -> Unit,
   onAddManualLink: (String) -> String?,
   onRemoveManualLink: (String) -> Unit,
-  onToggleOpenVpn: (Boolean) -> Unit,
   onShowMessage: (String) -> Unit,
   modifier: Modifier = Modifier,
   onImportTxtContent: (String) -> String = { "" },
   onClearCache: () -> Unit = {},
+  refreshInterval: RefreshIntervalOption = RefreshIntervalOption.SIX_HOURS,
+  sourceAnalytics: List<SourceAnalyticsEntry> = emptyList(),
+  onSelectRefreshInterval: (RefreshIntervalOption) -> Unit = {},
 ) {
   val context = LocalContext.current
   var newSubUrl by remember { mutableStateOf("") }
@@ -128,7 +143,7 @@ fun SubscriptionsSettingsScreen(
             color = MaterialTheme.colorScheme.onBackground,
           )
           Text(
-            text = "Автообновление каждые 6 часов • Доступно узлов: $availableServersCount",
+            text = "Автообновление: ${refreshInterval.label} • Доступно узлов: $availableServersCount",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -150,10 +165,56 @@ fun SubscriptionsSettingsScreen(
             color = MaterialTheme.colorScheme.onSurface,
           )
           Text(
-            text = "Источники vpn-keys (AviaMastersGH, Luxxuria, Flaafix AetrisVPN, Subzio, Igareck) и автопоиск через GitHub API обновляются автоматически через CDN-зеркала.",
+            text = "Загрузка идёт напрямую с raw.githubusercontent.com с резервным переключением на cdn.jsdelivr.net (и GitLab для Igareck).",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
+          Text(
+            text = "Интервал автообновления",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            RefreshIntervalOption.entries.forEach { option ->
+              val selected = option == refreshInterval
+              Surface(
+                modifier = Modifier
+                  .weight(1f)
+                  .minimumInteractiveComponentSize()
+                  .clip(RoundedCornerShape(12.dp))
+                  .clickable { onSelectRefreshInterval(option) }
+                  .testTag("refresh_interval_${option.hours}h"),
+                shape = RoundedCornerShape(12.dp),
+                color = if (selected) {
+                  ElectricCyan.copy(alpha = 0.16f)
+                } else {
+                  MaterialTheme.colorScheme.surfaceContainerHigh
+                },
+                border = BorderStroke(
+                  1.dp,
+                  if (selected) ElectricCyan.copy(alpha = 0.7f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
+                ),
+              ) {
+                Box(
+                  modifier = Modifier.padding(horizontal = 6.dp, vertical = 10.dp),
+                  contentAlignment = Alignment.Center,
+                ) {
+                  Text(
+                    text = option.label,
+                    style = MaterialTheme.typography.labelMedium.copy(
+                      fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    ),
+                    color = if (selected) ElectricCyan else MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    softWrap = false,
+                  )
+                }
+              }
+            }
+          }
           OutlinedButton(
             onClick = onRefreshNow,
             enabled = !isRefreshing,
@@ -199,6 +260,99 @@ fun SubscriptionsSettingsScreen(
             Icon(imageVector = Icons.Rounded.DeleteOutline, contentDescription = null)
             Spacer(modifier = Modifier.width(8.dp))
             Text("Очистить кэш подписок")
+          }
+        }
+      }
+
+      val analyticsItems = remember(sourceAnalytics) {
+        if (sourceAnalytics.isNotEmpty()) sourceAnalytics
+        else ServerRepository.defaultFeeds.map { feed ->
+          SourceAnalyticsEntry(feedId = feed.id, label = feed.label)
+        }
+      }
+      val timeFormatter = remember { SimpleDateFormat("dd.MM HH:mm", Locale.getDefault()) }
+      Card(
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+        modifier = Modifier.testTag("source_analytics_card"),
+      ) {
+        Column(
+          modifier = Modifier.padding(16.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Text(
+            text = "Аналитика источников (${analyticsItems.size})",
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+          )
+          Text(
+            text = "Зеркало, число ключей, время обновления и статистика проверок узлов (✓ успешных / ✕ сбоев).",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          analyticsItems.forEachIndexed { idx, entry ->
+            if (idx > 0) {
+              HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.22f))
+            }
+            val mirrorLabel = entry.lastMirror.ifBlank { "—" }
+            val mirrorColor = when (mirrorLabel) {
+              "raw" -> EmeraldSignal
+              "jsDelivr" -> ElectricCyan
+              "gitlab" -> ElectricCyan
+              "ошибка" -> CoralAlert
+              else -> MaterialTheme.colorScheme.onSurfaceVariant
+            }
+            val updatedText = entry.lastSuccessMillis?.let { ts ->
+              timeFormatter.format(Date(ts))
+            } ?: "не обновлялся"
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 4.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+              Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Text(
+                  text = entry.label,
+                  style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                  color = MaterialTheme.colorScheme.onSurface,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                  text = "${entry.lastKeyCount} ключей • $updatedText",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+              Column(horizontalAlignment = Alignment.End) {
+                Surface(
+                  shape = RoundedCornerShape(999.dp),
+                  color = mirrorColor.copy(alpha = 0.14f),
+                ) {
+                  Text(
+                    text = mirrorLabel,
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = mirrorColor,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                  )
+                }
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                  text = "✓ ${entry.verifySuccessCount} / ✕ ${entry.verifyFailureCount}",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  maxLines = 1,
+                  softWrap = false,
+                )
+              }
+            }
           }
         }
       }
@@ -339,26 +493,6 @@ fun SubscriptionsSettingsScreen(
                 )
               }
             }
-          }
-
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-          ) {
-            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-              Text(
-                text = "Список VPN Gate (OpenVPN)",
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurface,
-              )
-              Text(
-                text = "Загружает профили .ovpn (ядро sing-box работает с VLESS/VMess/Trojan/SS/Hy2/WG)",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
-            }
-            Switch(checked = openVpnEnabled, onCheckedChange = onToggleOpenVpn)
           }
         }
       }

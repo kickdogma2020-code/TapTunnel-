@@ -54,6 +54,7 @@ data class VpnServer(
   val verifiedPingMs: Long? = null,
   val verifyState: ServerVerifyState = ServerVerifyState.UNCHECKED,
   val downloadMbps: Double? = null,
+  val downloadKbps: Long? = null,
   val isSpeedTesting: Boolean = false,
   val isAvailable: Boolean? = null,
   val isRuRelay: Boolean = false,
@@ -61,6 +62,29 @@ data class VpnServer(
   val resolvedCountryCode: String? = null,
   val resolvedExitIp: String? = null,
 ) {
+  companion object {
+    const val MIN_FAST_SPEED_KBPS = 80L
+  }
+
+  val effectiveSpeedKbps: Long?
+    get() = downloadKbps ?: downloadMbps?.let { (it * 1000.0 / 8.0).toLong().coerceAtLeast(1L) }
+
+  val isSlowSpeed: Boolean
+    get() {
+      val kbps = effectiveSpeedKbps ?: return false
+      return kbps < MIN_FAST_SPEED_KBPS
+    }
+
+  val formattedSpeed: String?
+    get() {
+      val kbps = effectiveSpeedKbps ?: return null
+      return if (kbps >= 1024L) {
+        String.format(java.util.Locale.US, "%.1f Мбит/с", kbps * 8.0 / 1000.0)
+      } else {
+        "$kbps КБ/с"
+      }
+    }
+
   val endpointKey: String
     get() = "${host.trim().lowercase()}:$port"
 
@@ -130,6 +154,46 @@ data class SubscriptionFeed(
   val isCustom: Boolean = false,
 )
 
+@Serializable
+enum class RefreshIntervalOption(
+  val hours: Int,
+  val label: String,
+) {
+  ONE_HOUR(1, "1 ч"),
+  TWO_HOURS(2, "2 ч"),
+  SIX_HOURS(6, "6 ч"),
+  MANUAL(0, "Вручную");
+
+  companion object {
+    fun fromHours(hours: Int): RefreshIntervalOption =
+      entries.firstOrNull { it.hours == hours } ?: SIX_HOURS
+  }
+}
+
+@Serializable
+data class CountryWinnerCacheEntry(
+  val countryCode: String,
+  val server: VpnServer,
+  val latencyMs: Long,
+  val speedKbps: Long? = null,
+  val exitIp: String? = null,
+  val resolvedCountryCode: String? = null,
+  val checkedAtMillis: Long,
+  val networkType: String,
+)
+
+@Serializable
+data class SourceAnalyticsEntry(
+  val feedId: String,
+  val label: String,
+  val lastMirror: String = "",
+  val lastKeyCount: Int = 0,
+  val lastSuccessMillis: Long? = null,
+  val lastError: String? = null,
+  val verifySuccessCount: Int = 0,
+  val verifyFailureCount: Int = 0,
+)
+
 data class HealthCheckProgress(
   val checked: Int = 0,
   val total: Int = 0,
@@ -193,6 +257,9 @@ data class ServerListUiState(
   val countryCheckChecked: Int = 0,
   val countryCheckTotal: Int = 0,
   val countryCheckStates: Map<String, CountryCheckStatus> = emptyMap(),
+  val refreshInterval: RefreshIntervalOption = RefreshIntervalOption.SIX_HOURS,
+  val sourceAnalytics: List<SourceAnalyticsEntry> = emptyList(),
+  val cachedCountryWinners: Map<String, CountryWinnerCacheEntry> = emptyMap(),
 ) {
   val visibleServers: List<VpnServer>
     get() {
@@ -224,12 +291,13 @@ data class ServerListUiState(
         .sortedWith(
           compareByDescending<VpnServer> { it.verifyState == ServerVerifyState.VERIFIED && !it.isConfirmedRuExit }
             .thenBy { it.isConfirmedRuExit }
+            .thenBy { it.isSlowSpeed }
             .thenBy {
               if (it.verifyState == ServerVerifyState.VERIFIED) it.verifiedPingMs ?: Long.MAX_VALUE
               else Long.MAX_VALUE
             }
-            .thenByDescending { it.downloadMbps != null }
-            .thenByDescending { it.downloadMbps ?: -1.0 }
+            .thenByDescending { it.effectiveSpeedKbps != null }
+            .thenByDescending { it.effectiveSpeedKbps ?: -1L }
             .thenBy { it.verifyState == ServerVerifyState.TIMEOUT }
             .thenBy { it.isSuspiciousLowPing }
             .thenBy { it.pingMs ?: Long.MAX_VALUE }
@@ -246,10 +314,12 @@ data class ServerListUiState(
       return grouped.entries.map { (code, list) ->
         val sortedMembers = list.sortedWith(
           compareByDescending<VpnServer> { it.verifyState == ServerVerifyState.VERIFIED && !it.isConfirmedRuExit }
+            .thenBy { it.isSlowSpeed }
             .thenBy {
               if (it.verifyState == ServerVerifyState.VERIFIED) it.verifiedPingMs ?: Long.MAX_VALUE
               else Long.MAX_VALUE
             }
+            .thenByDescending { it.effectiveSpeedKbps ?: -1L }
             .thenBy { it.verifyState == ServerVerifyState.TIMEOUT }
             .thenBy { it.isSuspiciousLowPing }
             .thenBy { protocolRank(it) }
@@ -273,10 +343,12 @@ data class ServerListUiState(
         )
       }.sortedWith(
         compareByDescending<RegionGroup> { it.hasVerified }
+          .thenBy { it.hasVerified && it.bestServer.isSlowSpeed }
           .thenBy {
             if (it.hasVerified) it.bestServer.verifiedPingMs ?: Long.MAX_VALUE
             else Long.MAX_VALUE
           }
+          .thenByDescending { if (it.hasVerified) it.bestServer.effectiveSpeedKbps ?: -1L else -1L }
           .thenBy { it.isDead }
           .thenByDescending { it.checkStatus == CountryCheckStatus.CHECKING }
           .thenByDescending { it.hasUncheckedOrVerified }
@@ -285,6 +357,12 @@ data class ServerListUiState(
           .thenBy { it.countryNameRu },
       )
     }
+
+  val primaryRegionGroups: List<RegionGroup>
+    get() = regionGroups.filter { GeoIpResolver.isPrimaryVpnCountry(it.countryCode) }
+
+  val otherRegionGroups: List<RegionGroup>
+    get() = regionGroups.filter { !GeoIpResolver.isPrimaryVpnCountry(it.countryCode) }
 
   val bestForeignServer: VpnServer?
     get() = allCheckedServers
@@ -303,12 +381,13 @@ data class ServerListUiState(
       .sortedWith(
         compareByDescending<VpnServer> { it.verifyState == ServerVerifyState.VERIFIED && !it.isConfirmedRuExit }
           .thenBy { it.isConfirmedRuExit }
+          .thenBy { it.isSlowSpeed }
           .thenBy {
             if (it.verifyState == ServerVerifyState.VERIFIED) it.verifiedPingMs ?: Long.MAX_VALUE
             else Long.MAX_VALUE
           }
-          .thenByDescending { it.downloadMbps != null }
-          .thenByDescending { it.downloadMbps ?: -1.0 }
+          .thenByDescending { it.effectiveSpeedKbps != null }
+          .thenByDescending { it.effectiveSpeedKbps ?: -1L }
           .thenBy { it.verifyState == ServerVerifyState.TIMEOUT }
           .thenBy { it.isSuspiciousLowPing }
           .thenBy { it.pingMs ?: Long.MAX_VALUE }

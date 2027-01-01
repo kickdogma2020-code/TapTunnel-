@@ -19,7 +19,7 @@ data class WidgetStateSnapshot(
   val statusSubtitle: String = "Отключено",
   val topStatusText: String = "● Прямое",
   val ipDisplayText: String = "Отключено",
-  val regionDisplayText: String = "⚡ Самый быстрый",
+  val regionDisplayText: String = "Прямое соединение",
   val updatedAtMillis: Long = 0L,
 )
 
@@ -100,11 +100,22 @@ object WidgetStateStore {
     val directCode = if (directFresh) prefs.getString(KEY_DIRECT_COUNTRY_CODE, "").orEmpty() else ""
     val directLabel = if (directFresh) prefs.getString(KEY_DIRECT_COUNTRY_LABEL, "").orEmpty() else ""
 
+    val savedIpDisplay = prefs.getString(KEY_IP_DISPLAY, "").orEmpty()
+    val savedTopStatus = prefs.getString(KEY_TOP_STATUS, "").orEmpty()
+    val persistedPhaseLabel = if (isConnecting &&
+      (savedIpDisplay.startsWith("Переподключ") || savedTopStatus.contains("Переподключ"))
+    ) {
+      "Переподключение..."
+    } else {
+      ""
+    }
+
     val freshTopStatus = formatTopStatus(
       connected = isConnected,
       connecting = isConnecting,
       isError = false,
       timeText = formatClock(nowMillis),
+      phaseLabel = persistedPhaseLabel,
     )
     val defaultIpDisplay = formatIpDisplay(
       connected = isConnected,
@@ -112,11 +123,12 @@ object WidgetStateStore {
       isError = false,
       cleanExitIp = exitIp,
       cleanDirectIp = directIp,
+      phaseLabel = persistedPhaseLabel,
     )
     val defaultRegion = when {
       isConnected || isConnecting -> "$flag $countryLabel"
       directLabel.isNotBlank() -> "${codeToFlagSafe(directCode)} $directLabel"
-      else -> "$flag $countryLabel"
+      else -> "Прямое соединение"
     }
     return WidgetStateSnapshot(
       isConnected = isConnected,
@@ -128,10 +140,14 @@ object WidgetStateStore {
       directIp = directIp,
       directCountryCode = directCode,
       directCountryLabel = directLabel,
-      statusSubtitle = prefs.getString(KEY_STATUS_SUBTITLE, "Отключено").orEmpty().ifBlank { "Отключено" },
+      statusSubtitle = if (isConnected || isConnecting) {
+        prefs.getString(KEY_STATUS_SUBTITLE, "Отключено").orEmpty().ifBlank { "Отключено" }
+      } else {
+        directIp.ifBlank { "Отключено" }
+      },
       topStatusText = freshTopStatus,
-      ipDisplayText = if (isConnected || isConnecting) {
-        prefs.getString(KEY_IP_DISPLAY, defaultIpDisplay).orEmpty().ifBlank { defaultIpDisplay }
+      ipDisplayText = if (isConnecting) {
+        savedIpDisplay.ifBlank { defaultIpDisplay }
       } else {
         defaultIpDisplay
       },
@@ -189,6 +205,7 @@ object WidgetStateStore {
       connecting = connecting,
       isError = isError,
       timeText = timeText,
+      phaseLabel = phaseLabel,
     )
     val ipDisplay = formatIpDisplay(
       connected = connected,
@@ -204,7 +221,7 @@ object WidgetStateStore {
         "🌐 Поиск по всем странам"
       connecting -> "$safeFlag $safeLabel"
       cleanDirectLabel.isNotBlank() -> "${codeToFlagSafe(cleanDirectCode)} $cleanDirectLabel"
-      else -> "$safeFlag $safeLabel"
+      else -> "Прямое соединение"
     }
     return WidgetStateSnapshot(
       isConnected = connected,
@@ -234,8 +251,10 @@ object WidgetStateStore {
     connecting: Boolean,
     isError: Boolean,
     timeText: String,
+    phaseLabel: String = "",
   ): String = when {
     connected -> "● VPN • $timeText"
+    connecting && phaseLabel.startsWith("Переподключение") -> "● Переподключение • $timeText"
     connecting -> "● Поиск • $timeText"
     isError -> "● Ошибка • $timeText"
     else -> "● Прямое • $timeText"
@@ -250,10 +269,11 @@ object WidgetStateStore {
     phaseLabel: String = "",
   ): String = when {
     connected && cleanExitIp.isNotEmpty() -> cleanExitIp
-    connected -> "Подключено"
+    connected -> "IP скрыт"
+    connecting && phaseLabel.startsWith("Переподключение") -> "Переподключение..."
     connecting && phaseLabel.startsWith("Поиск") -> "Поиск…"
     connecting && phaseLabel.startsWith("Проверка") -> "Проверка…"
-    connecting -> "Подкл…"
+    connecting -> "Подключение…"
     isError -> "Ошибка"
     cleanDirectIp.isNotEmpty() -> cleanDirectIp
     else -> "Отключено"

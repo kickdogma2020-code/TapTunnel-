@@ -288,6 +288,7 @@ fun TapTunnelApp(
 
   val fastVerifyAndConnect: (List<VpnServer>, String?, Boolean) -> Unit = { candidates, preferredCountryCode, isAutoFastest ->
     val lockedCountry = if (isAutoFastest) null else preferredCountryCode
+    val cachedWinners = serverListViewModel.getFreshCachedWinners(lockedCountry)
     ConnectionController.connectWithFastProbe(
       context = context,
       candidates = candidates,
@@ -296,6 +297,7 @@ fun TapTunnelApp(
       strictCountryCode = lockedCountry,
       isAutoFastest = isAutoFastest,
       excludedServerIds = TunnelStateHolder.getSessionFailedKeys().toList(),
+      cachedWinners = cachedWinners,
       onVpnConsentRequired = { srv, attemptId, strict, auto, excluded, consentIntent ->
         pendingSingBoxServer = srv
         pendingHopGeneration = attemptId
@@ -459,7 +461,6 @@ fun TapTunnelApp(
           SubscriptionsSettingsScreen(
             customSubscriptionUrls = serverListState.customSubscriptionUrls,
             manualLinks = serverListState.manualLinks,
-            openVpnEnabled = serverListState.openVpnEnabled,
             availableServersCount = serverListState.visibleServers.size,
             isRefreshing = serverListState.isFetching || serverListState.healthProgress.isRunning,
             onBack = { navController.popBackStack() },
@@ -468,10 +469,12 @@ fun TapTunnelApp(
             onRemoveSubscriptionUrl = serverListViewModel::removeCustomSubscriptionUrl,
             onAddManualLink = serverListViewModel::addManualServerLink,
             onRemoveManualLink = serverListViewModel::removeManualServerLink,
-            onToggleOpenVpn = serverListViewModel::setOpenVpnEnabled,
             onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
             onImportTxtContent = serverListViewModel::importServersFromFile,
             onClearCache = serverListViewModel::clearFeedCache,
+            refreshInterval = serverListState.refreshInterval,
+            sourceAnalytics = serverListState.sourceAnalytics,
+            onSelectRefreshInterval = serverListViewModel::setRefreshInterval,
           )
         }
 
@@ -548,12 +551,24 @@ fun TapTunnelApp(
       }
 
       if (showStatsSheet) {
+        val isTunnelLive = tunnelState.connectionState == VpnConnectionState.CONNECTED ||
+          tunnelState.connectionState == VpnConnectionState.CONNECTING ||
+          tunnelState.connectionState == VpnConnectionState.DISCONNECTING
         val activeServer = serverListState.selectedServer
         val regionDisplay = when {
-          !tunnelState.resolvedCountryCode.isNullOrBlank() -> {
+          isTunnelLive && !tunnelState.resolvedCountryCode.isNullOrBlank() -> {
             val code = tunnelState.resolvedCountryCode!!
             val flag = tunnelState.resolvedCountryFlag ?: KnownRegions.findByCode(code).flagEmoji
             "$flag ${GeoIpResolver.countryNameRu(code)}"
+          }
+          isTunnelLive && !tunnelState.activeCountryCode.isNullOrBlank() -> {
+            val code = tunnelState.activeCountryCode!!
+            val flag = tunnelState.activeCountryFlag.ifBlank { KnownRegions.findByCode(code).flagEmoji }
+            "$flag ${GeoIpResolver.countryNameRu(code)}"
+          }
+          isTunnelLive && tunnelState.activeRegionName.isNotBlank() -> {
+            val flag = tunnelState.activeCountryFlag.ifBlank { "🌐" }
+            "$flag ${tunnelState.activeRegionName}"
           }
           serverListState.isAutoFastestSelected && activeServer == null -> "🌐 Самый быстрый регион"
           activeServer != null -> "${activeServer.effectiveCountryFlag} ${GeoIpResolver.countryNameRu(activeServer.effectiveCountryCode)}"

@@ -5,10 +5,13 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.servers.model.CountryWinnerCacheEntry
 import com.example.servers.model.ServerVerifyState
+import com.example.servers.model.SourceAnalyticsEntry
 import com.example.servers.model.VpnServer
 import com.example.servers.vpn.SingBoxConfigBuilder
 import kotlinx.coroutines.flow.Flow
@@ -44,6 +47,9 @@ data class SubscriptionPrefs(
   val discoveredUrls: List<String> = emptyList(),
   val discoveryLastUpdatedMillis: Long? = null,
   val feedCacheMap: Map<String, CachedFeedEntry> = emptyMap(),
+  val refreshIntervalHours: Int = 6,
+  val countryWinnersMap: Map<String, CountryWinnerCacheEntry> = emptyMap(),
+  val sourceAnalyticsMap: Map<String, SourceAnalyticsEntry> = emptyMap(),
 )
 
 class SubscriptionPreferencesRepository(private val context: Context) {
@@ -64,6 +70,9 @@ class SubscriptionPreferencesRepository(private val context: Context) {
     val DISCOVERED_URLS = stringPreferencesKey("github_discovered_feed_urls_json")
     val DISCOVERY_LAST_UPDATED_MILLIS = longPreferencesKey("github_discovery_last_updated_millis")
     val FEED_CACHE_MAP = stringPreferencesKey("per_source_feed_cache_map_json")
+    val REFRESH_INTERVAL_HOURS = intPreferencesKey("auto_refresh_interval_hours")
+    val COUNTRY_WINNERS_MAP = stringPreferencesKey("country_winners_cache_map_json")
+    val SOURCE_ANALYTICS_MAP = stringPreferencesKey("source_analytics_map_json")
   }
 
   val prefsFlow: Flow<SubscriptionPrefs> = context.subscriptionDataStore.data.map { prefs ->
@@ -89,6 +98,12 @@ class SubscriptionPreferencesRepository(private val context: Context) {
     val feedCache = prefs[Keys.FEED_CACHE_MAP]
       ?.let { raw -> runCatching { json.decodeFromString<Map<String, CachedFeedEntry>>(raw) }.getOrNull() }
       .orEmpty()
+    val countryWinners = prefs[Keys.COUNTRY_WINNERS_MAP]
+      ?.let { raw -> runCatching { json.decodeFromString<Map<String, CountryWinnerCacheEntry>>(raw) }.getOrNull() }
+      .orEmpty()
+    val sourceAnalytics = prefs[Keys.SOURCE_ANALYTICS_MAP]
+      ?.let { raw -> runCatching { json.decodeFromString<Map<String, SourceAnalyticsEntry>>(raw) }.getOrNull() }
+      .orEmpty()
     SubscriptionPrefs(
       customUrls = urls,
       manualLinks = manualLinks,
@@ -103,6 +118,9 @@ class SubscriptionPreferencesRepository(private val context: Context) {
       discoveredUrls = discovered,
       discoveryLastUpdatedMillis = prefs[Keys.DISCOVERY_LAST_UPDATED_MILLIS],
       feedCacheMap = feedCache,
+      refreshIntervalHours = prefs[Keys.REFRESH_INTERVAL_HOURS] ?: 6,
+      countryWinnersMap = countryWinners,
+      sourceAnalyticsMap = sourceAnalytics,
     )
   }
 
@@ -271,9 +289,82 @@ class SubscriptionPreferencesRepository(private val context: Context) {
     }
   }
 
+  suspend fun saveRefreshIntervalHours(hours: Int) {
+    val sanitized = if (hours in setOf(0, 1, 2, 6)) hours else 6
+    context.subscriptionDataStore.edit { prefs ->
+      prefs[Keys.REFRESH_INTERVAL_HOURS] = sanitized
+    }
+  }
+
+  suspend fun saveCountryWinners(winners: Map<String, CountryWinnerCacheEntry>) {
+    context.subscriptionDataStore.edit { prefs ->
+      prefs[Keys.COUNTRY_WINNERS_MAP] = json.encodeToString(winners)
+    }
+  }
+
+  suspend fun saveSourceAnalytics(analytics: Map<String, SourceAnalyticsEntry>) {
+    context.subscriptionDataStore.edit { prefs ->
+      prefs[Keys.SOURCE_ANALYTICS_MAP] = json.encodeToString(analytics)
+    }
+  }
+
+  suspend fun incrementSourceOutcome(
+    sourceLabel: String,
+    success: Boolean,
+  ): Map<String, SourceAnalyticsEntry> {
+    val normalized = sourceLabel.trim()
+    if (normalized.isEmpty()) {
+      return getCurrentPrefs().sourceAnalyticsMap
+    }
+    var updatedMap: Map<String, SourceAnalyticsEntry> = emptyMap()
+    context.subscriptionDataStore.edit { prefs ->
+      val current = prefs[Keys.SOURCE_ANALYTICS_MAP]
+        ?.let { raw -> runCatching { json.decodeFromString<Map<String, SourceAnalyticsEntry>>(raw) }.getOrNull() }
+        .orEmpty()
+        .toMutableMap()
+      val matchedKey = current.entries.firstOrNull { (_, entry) ->
+        entry.label.equals(normalized, ignoreCase = true)
+      }?.key ?: ServerRepository.defaultFeeds.firstOrNull { feed ->
+        feed.label.equals(normalized, ignoreCase = true)
+      }?.id ?: return@edit
+
+      val existing = current[matchedKey] ?: SourceAnalyticsEntry(
+        feedId = matchedKey,
+        label = normalized,
+      )
+      current[matchedKey] = if (success) {
+        existing.copy(verifySuccessCount = existing.verifySuccessCount + 1)
+      } else {
+        existing.copy(verifyFailureCount = existing.verifyFailureCount + 1)
+      }
+      updatedMap = current.toMap()
+      prefs[Keys.SOURCE_ANALYTICS_MAP] = json.encodeToString(updatedMap)
+    }
+    return updatedMap
+  }
+
   companion object {
     const val MAX_PERSISTED_VERIFIED = 60
     const val MAX_PERSISTED_CACHED = 120
     const val MAX_PERSISTED_PER_FEED = 80
+    const val COUNTRY_WINNER_TTL_MS = 15L * 60L * 1000L
+
+    fun isCountryWinnerFresh(
+      entry: CountryWinnerCacheEntry,
+      currentNetworkType: String,
+      nowMillis: Long = System.currentTimeMillis(),
+      ttlMillis: Long = COUNTRY_WINNER_TTL_MS,
+    ): Boolean {
+      if (entry.checkedAtMillis <= 0L) return false
+      val age = nowMillis - entry.checkedAtMillis
+      if (age < 0L || age > ttlMillis) return false
+      if (currentNetworkType.isNotBlank() &&
+        entry.networkType.isNotBlank() &&
+        !entry.networkType.equals(currentNetworkType, ignoreCase = true)
+      ) {
+        return false
+      }
+      return true
+    }
   }
 }

@@ -57,6 +57,7 @@ import com.example.servers.model.RegionGroup
 import com.example.servers.model.ServerListUiState
 import com.example.servers.model.ServerVerifyState
 import com.example.servers.model.VpnServer
+import com.example.ui.theme.AmberPulse
 import com.example.ui.theme.CoralAlert
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.EmeraldSignal
@@ -74,10 +75,13 @@ fun RegionPickerBottomSheet(
 ) {
   val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
   var expandedCountryCode by remember { mutableStateOf<String?>(null) }
+  var otherExpanded by remember { mutableStateOf(false) }
 
   val isAutoRefreshing = uiState.isFetching || uiState.healthProgress.isRunning
   val isCheckingCountries = uiState.isCheckingCountries
   val regionGroups = uiState.regionGroups
+  val primaryGroups = uiState.primaryRegionGroups
+  val otherGroups = uiState.otherRegionGroups
   val bestFastestPing = uiState.bestForeignServer?.let { it.verifiedPingMs ?: it.pingMs }
   val manualServers = uiState.allCheckedServers.filter { it.sourceLabel == "Вручную" }
 
@@ -135,10 +139,12 @@ fun RegionPickerBottomSheet(
             overflow = TextOverflow.Ellipsis,
           )
           if (regionGroups.isNotEmpty()) {
-            val subtitleText = if (isCheckingCountries && uiState.countryCheckTotal > 0) {
-              "Проверка стран: ${uiState.countryCheckChecked}/${uiState.countryCheckTotal}"
-            } else {
-              "${regionGroups.size} стран"
+            val subtitleText = when {
+              isCheckingCountries && uiState.countryCheckTotal > 0 ->
+                "Проверка стран: ${uiState.countryCheckChecked}/${uiState.countryCheckTotal}"
+              otherGroups.isNotEmpty() ->
+                "${primaryGroups.size} стран (+${otherGroups.size} в Прочих)"
+              else -> "${primaryGroups.size} стран"
             }
             Text(
               text = subtitleText,
@@ -147,7 +153,7 @@ fun RegionPickerBottomSheet(
             )
           }
         }
-        if (regionGroups.isNotEmpty()) {
+        if (primaryGroups.isNotEmpty()) {
           Spacer(modifier = Modifier.width(8.dp))
           Surface(
             modifier = Modifier
@@ -216,6 +222,8 @@ fun RegionPickerBottomSheet(
             flag = "🌐",
             title = "Самый быстрый регион",
             pingMs = bestFastestPing,
+            speedText = uiState.bestForeignServer?.formattedSpeed,
+            isSlowSpeed = uiState.bestForeignServer?.isSlowSpeed == true,
             isVerifiedPing = uiState.bestForeignServer?.verifyState == ServerVerifyState.VERIFIED,
             isSelected = uiState.isAutoFastestSelected,
             isExpanded = false,
@@ -288,7 +296,7 @@ fun RegionPickerBottomSheet(
           }
         } else {
           items(
-            items = regionGroups,
+            items = primaryGroups,
             key = { it.countryCode },
           ) { group ->
             val isSelected = !uiState.isAutoFastestSelected &&
@@ -303,6 +311,8 @@ fun RegionPickerBottomSheet(
                 flag = group.countryFlag,
                 title = group.countryNameRu,
                 pingMs = group.bestLatencyMs,
+                speedText = best.formattedSpeed,
+                isSlowSpeed = best.isSlowSpeed,
                 isVerifiedPing = best.verifyState == ServerVerifyState.VERIFIED || group.checkStatus == CountryCheckStatus.ALIVE,
                 checkStatus = group.checkStatus,
                 isDead = group.isDead,
@@ -343,6 +353,99 @@ fun RegionPickerBottomSheet(
               }
             }
           }
+
+          if (otherGroups.isNotEmpty()) {
+            item(key = "other_divider") {
+              HorizontalDivider(
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
+              )
+            }
+            item(key = "other_section_header") {
+              val otherServerCount = otherGroups.sumOf { it.servers.size }
+              val hasSelectedInOther = !uiState.isAutoFastestSelected && otherGroups.any { group ->
+                uiState.selectedCountryCode?.equals(group.countryCode, ignoreCase = true) == true ||
+                  uiState.selectedServer?.effectiveCountryCode.equals(group.countryCode, ignoreCase = true)
+              }
+              RegionRowSurface(
+                flag = "🗺️",
+                title = "Прочие",
+                pingMs = null,
+                isVerifiedPing = false,
+                isSelected = hasSelectedInOther && !otherExpanded,
+                isExpanded = otherExpanded,
+                showExpandArrow = true,
+                trailingHint = "${otherGroups.size} • $otherServerCount узл.",
+                onToggleExpand = { otherExpanded = !otherExpanded },
+                onClick = { otherExpanded = !otherExpanded },
+                modifier = Modifier.testTag("region_other_section"),
+              )
+            }
+            if (otherExpanded) {
+              items(
+                items = otherGroups,
+                key = { "other_${it.countryCode}" },
+              ) { group ->
+                val isSelected = !uiState.isAutoFastestSelected &&
+                  (uiState.selectedCountryCode?.equals(group.countryCode, ignoreCase = true) == true ||
+                    (uiState.selectedCountryCode.isNullOrBlank() &&
+                      uiState.selectedServer?.effectiveCountryCode.equals(group.countryCode, ignoreCase = true)))
+                val isExpanded = expandedCountryCode == group.countryCode
+                val best = group.bestServer
+
+                Column(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp),
+                ) {
+                  RegionRowSurface(
+                    flag = group.countryFlag,
+                    title = group.countryNameRu,
+                    pingMs = group.bestLatencyMs,
+                    speedText = best.formattedSpeed,
+                    isSlowSpeed = best.isSlowSpeed,
+                    isVerifiedPing = best.verifyState == ServerVerifyState.VERIFIED || group.checkStatus == CountryCheckStatus.ALIVE,
+                    checkStatus = group.checkStatus,
+                    isDead = group.isDead,
+                    isSelected = isSelected,
+                    isExpanded = isExpanded,
+                    showExpandArrow = group.servers.size > 1,
+                    onToggleExpand = {
+                      expandedCountryCode = if (isExpanded) null else group.countryCode
+                    },
+                    onClick = {
+                      onDismiss()
+                      onSelectRegionGroup(group)
+                    },
+                    modifier = Modifier.testTag("region_country_${group.countryCode}"),
+                  )
+
+                  AnimatedVisibility(visible = isExpanded) {
+                    Column(
+                      modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 24.dp, end = 8.dp, top = 2.dp, bottom = 6.dp),
+                      verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                      group.servers.take(15).forEachIndexed { idx, server ->
+                        val isNodeSelected = !uiState.isAutoFastestSelected &&
+                          uiState.selectedServer?.id == server.id
+                        SubServerRow(
+                          index = idx + 1,
+                          server = server,
+                          isSelected = isNodeSelected,
+                          onClick = {
+                            onDismiss()
+                            onSelectServer(server)
+                          },
+                        )
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       }
     }
@@ -361,8 +464,11 @@ private fun RegionRowSurface(
   onToggleExpand: () -> Unit,
   onClick: () -> Unit,
   modifier: Modifier = Modifier,
+  speedText: String? = null,
+  isSlowSpeed: Boolean = false,
   checkStatus: CountryCheckStatus = CountryCheckStatus.UNCHECKED,
   isDead: Boolean = false,
+  trailingHint: String? = null,
 ) {
   Surface(
     modifier = modifier
@@ -438,15 +544,21 @@ private fun RegionRowSurface(
           )
         }
         pingMs != null && isVerifiedPing -> {
+          val badgeColor = if (isSlowSpeed) AmberPulse else EmeraldSignal
+          val metricText = if (!speedText.isNullOrBlank()) {
+            "✓ $pingMs мс • $speedText"
+          } else {
+            "✓ $pingMs мс"
+          }
           Spacer(modifier = Modifier.width(8.dp))
           Surface(
             shape = RoundedCornerShape(999.dp),
-            color = EmeraldSignal.copy(alpha = 0.14f),
+            color = badgeColor.copy(alpha = 0.14f),
           ) {
             Text(
-              text = "✓ $pingMs мс",
+              text = metricText,
               style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-              color = EmeraldSignal,
+              color = badgeColor,
               maxLines = 1,
               softWrap = false,
               modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
@@ -454,9 +566,24 @@ private fun RegionRowSurface(
           }
         }
         pingMs != null -> {
+          val metricText = if (!speedText.isNullOrBlank()) {
+            "$pingMs мс • $speedText"
+          } else {
+            "$pingMs мс"
+          }
           Spacer(modifier = Modifier.width(8.dp))
           Text(
-            text = "$pingMs мс",
+            text = metricText,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            softWrap = false,
+          )
+        }
+        !trailingHint.isNullOrBlank() -> {
+          Spacer(modifier = Modifier.width(8.dp))
+          Text(
+            text = trailingHint,
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
@@ -497,15 +624,21 @@ private fun SubServerRow(
   onClick: () -> Unit,
 ) {
   val pingText = when {
-    server.verifyState == ServerVerifyState.VERIFIED && server.verifiedPingMs != null ->
-      "✓ ${server.verifiedPingMs} мс"
+    server.verifyState == ServerVerifyState.VERIFIED && server.verifiedPingMs != null -> {
+      val speedPart = server.formattedSpeed?.let { " • $it" }.orEmpty()
+      "✓ ${server.verifiedPingMs} мс$speedPart"
+    }
     server.verifyState == ServerVerifyState.TIMEOUT -> "Таймаут"
-    server.pingMs != null -> "${server.pingMs} мс"
-    else -> "—"
+    server.pingMs != null -> {
+      val speedPart = server.formattedSpeed?.let { " • $it" }.orEmpty()
+      "${server.pingMs} мс$speedPart"
+    }
+    else -> server.formattedSpeed ?: "—"
   }
-  val pingColor = when (server.verifyState) {
-    ServerVerifyState.VERIFIED -> EmeraldSignal
-    ServerVerifyState.TIMEOUT -> CoralAlert
+  val pingColor = when {
+    server.verifyState == ServerVerifyState.VERIFIED && server.isSlowSpeed -> AmberPulse
+    server.verifyState == ServerVerifyState.VERIFIED -> EmeraldSignal
+    server.verifyState == ServerVerifyState.TIMEOUT -> CoralAlert
     else -> MaterialTheme.colorScheme.onSurfaceVariant
   }
 

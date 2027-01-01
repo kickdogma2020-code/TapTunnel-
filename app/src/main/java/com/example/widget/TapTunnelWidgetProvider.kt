@@ -150,8 +150,15 @@ class TapTunnelWidgetProvider : AppWidgetProvider() {
         },
       )
 
+      val isReconnecting = snapshot.isConnecting && (
+        snapshot.ipDisplayText.startsWith("Переподключ") ||
+          snapshot.topStatusText.contains("Переподключ")
+        )
       views.setTextViewText(R.id.widget_ip_line, snapshot.ipDisplayText)
-      views.setTextColor(R.id.widget_ip_line, Color.parseColor("#FFFFFFFF"))
+      views.setTextColor(
+        R.id.widget_ip_line,
+        if (isReconnecting) Color.parseColor("#FFFACC15") else Color.parseColor("#FFFFFFFF"),
+      )
 
       views.setTextViewText(R.id.widget_country_line, snapshot.regionDisplayText)
       views.setTextColor(R.id.widget_country_line, Color.parseColor("#FFE5E7EB"))
@@ -206,21 +213,24 @@ class TapTunnelWidgetProvider : AppWidgetProvider() {
         live.connectionState == VpnConnectionState.ERROR ||
         TunnelStateHolder.getCandidatePool().isNotEmpty()
       return if (useLive) {
-        val searchCode = live.searchProgress.targetCountryCode
+        val searchCode = live.activeCountryCode ?: live.searchProgress.targetCountryCode
         val activeFlag = when {
           isLiveActive && !live.resolvedCountryFlag.isNullOrBlank() -> live.resolvedCountryFlag
+          isLiveActive && live.activeCountryFlag.isNotBlank() -> live.activeCountryFlag
           isLiveActive && live.phaseLabel.startsWith("Поиск") && searchCode.isNullOrBlank() -> "🌐"
           isLiveActive && !searchCode.isNullOrBlank() -> GeoIpResolver.flagEmoji(searchCode)
-          else -> TunnelStateHolder.activeFlag.ifBlank { stored.flag }
+          else -> live.activeCountryFlag.ifBlank { stored.flag }
         }
         val activeCountryLabel = when {
           isLiveActive && !live.resolvedCountryCode.isNullOrBlank() ->
             GeoIpResolver.countryNameRu(live.resolvedCountryCode)
-          isLiveActive && live.phaseLabel.startsWith("Поиск") && searchCode.isNullOrBlank() ->
-            "Самый быстрый"
           isLiveActive && !searchCode.isNullOrBlank() ->
             GeoIpResolver.countryNameRu(searchCode)
-          else -> TunnelStateHolder.activeCountryNameRu.ifBlank { stored.countryLabel }
+          isLiveActive && live.activeRegionName.isNotBlank() ->
+            live.activeRegionName
+          isLiveActive && live.phaseLabel.startsWith("Поиск") ->
+            "Самый быстрый"
+          else -> live.activeRegionName.ifBlank { stored.countryLabel }
         }
         WidgetStateStore.fromTunnelState(
           connectionState = live.connectionState,

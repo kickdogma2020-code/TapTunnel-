@@ -1,5 +1,6 @@
 package com.example.servers.data
 
+import com.example.servers.model.SourceAnalyticsEntry
 import com.example.servers.model.SubscriptionFeed
 import com.example.servers.model.VpnProtocol
 import com.example.servers.model.VpnServer
@@ -23,6 +24,8 @@ data class FeedFetchOutcome(
   val label: String,
   val servers: List<VpnServer>,
   val error: String?,
+  val resolvedUrl: String? = null,
+  val mirrorUsed: String = "",
 )
 
 data class FetchResult(
@@ -70,81 +73,81 @@ class ServerRepository(
         id = "aviamasters_verified",
         label = "AviaMastersGH Verified",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/aviamastersgh/vpn-free-russia@main/verified_configs.txt",
           "https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/verified_configs.txt",
+          "https://cdn.jsdelivr.net/gh/aviamastersgh/vpn-free-russia@main/verified_configs.txt",
         ),
       ),
       SubscriptionFeed(
         id = "aviamasters_all",
         label = "AviaMastersGH All",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/aviamastersgh/vpn-free-russia@main/all_configs.txt",
           "https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/all_configs.txt",
+          "https://cdn.jsdelivr.net/gh/aviamastersgh/vpn-free-russia@main/all_configs.txt",
         ),
       ),
       SubscriptionFeed(
         id = "luxxuria_speed",
         label = "Luxxuria Speed Tested",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/luxxuria/harvester@main/speed_tested.txt",
           "https://raw.githubusercontent.com/luxxuria/harvester/main/speed_tested.txt",
+          "https://cdn.jsdelivr.net/gh/luxxuria/harvester@main/speed_tested.txt",
         ),
       ),
       SubscriptionFeed(
         id = "luxxuria_ping",
         label = "Luxxuria Ping Tested",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/luxxuria/harvester@main/ping_tested.txt",
           "https://raw.githubusercontent.com/luxxuria/harvester/main/ping_tested.txt",
+          "https://cdn.jsdelivr.net/gh/luxxuria/harvester@main/ping_tested.txt",
         ),
       ),
       SubscriptionFeed(
         id = "luxxuria_non_ru",
         label = "Luxxuria Non-RU",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/luxxuria/harvester@main/non_ru.txt",
           "https://raw.githubusercontent.com/luxxuria/harvester/main/non_ru.txt",
+          "https://cdn.jsdelivr.net/gh/luxxuria/harvester@main/non_ru.txt",
         ),
       ),
       SubscriptionFeed(
         id = "flaafix_aetris_lite",
         label = "Flaafix AetrisVPN",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/flaafix/AetrisVPN-white-list-lite@main/AetrisVPN.txt",
           "https://raw.githubusercontent.com/flaafix/AetrisVPN-white-list-lite/main/AetrisVPN.txt",
+          "https://cdn.jsdelivr.net/gh/flaafix/AetrisVPN-white-list-lite@main/AetrisVPN.txt",
         ),
       ),
       SubscriptionFeed(
         id = "subzio_hysteria2",
         label = "Subzio Hysteria2",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/Subzio/subzio@main/HYSTERIA2.txt",
           "https://raw.githubusercontent.com/Subzio/subzio/main/HYSTERIA2.txt",
+          "https://cdn.jsdelivr.net/gh/Subzio/subzio@main/HYSTERIA2.txt",
         ),
       ),
       SubscriptionFeed(
         id = "subzio_trojan",
         label = "Subzio Trojan",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/Subzio/subzio@main/TROJAN.txt",
           "https://raw.githubusercontent.com/Subzio/subzio/main/TROJAN.txt",
+          "https://cdn.jsdelivr.net/gh/Subzio/subzio@main/TROJAN.txt",
         ),
       ),
       SubscriptionFeed(
         id = "subzio_whitelist",
         label = "Subzio White List",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/Subzio/subzio@main/WHITE_LIST_PROXY_COLLECTION.txt",
           "https://raw.githubusercontent.com/Subzio/subzio/main/WHITE_LIST_PROXY_COLLECTION.txt",
+          "https://cdn.jsdelivr.net/gh/Subzio/subzio@main/WHITE_LIST_PROXY_COLLECTION.txt",
         ),
       ),
       SubscriptionFeed(
         id = "igareck_black_mobile",
         label = "Igareck Black Mobile (РФ)",
         urls = listOf(
+          "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS_mobile.txt",
           "https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/BLACK_VLESS_RUS_mobile.txt",
           "https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/BLACK_VLESS_RUS_mobile.txt",
-          "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS_mobile.txt",
         ),
       ),
     )
@@ -188,6 +191,47 @@ class ServerRepository(
       val match = regex.matchEntire(url.trim()) ?: return null
       val (user, repo, branch, path) = match.destructured
       return "https://cdn.jsdelivr.net/gh/$user/$repo@$branch/$path"
+    }
+
+    fun toRawGitHubUrl(url: String): String? {
+      val regex = Regex("""^https://cdn\.jsdelivr\.net/gh/([^/]+)/([^/@]+)@([^/]+)/(.+)$""")
+      val match = regex.matchEntire(url.trim()) ?: return null
+      val (user, repo, branch, path) = match.destructured
+      return "https://raw.githubusercontent.com/$user/$repo/$branch/$path"
+    }
+
+    fun classifyMirror(url: String?): String {
+      val lower = url?.trim()?.lowercase().orEmpty()
+      return when {
+        lower.contains("raw.githubusercontent.com") -> "raw"
+        lower.contains("cdn.jsdelivr.net") -> "jsDelivr"
+        lower.contains("gitlab.com") -> "gitlab"
+        lower.isBlank() -> "ошибка"
+        else -> "direct"
+      }
+    }
+
+    fun updateSourceAnalytics(
+      previous: Map<String, SourceAnalyticsEntry>,
+      outcomes: List<FeedFetchOutcome>,
+      nowMillis: Long = System.currentTimeMillis(),
+    ): Map<String, SourceAnalyticsEntry> {
+      val next = LinkedHashMap<String, SourceAnalyticsEntry>(previous)
+      for (outcome in outcomes) {
+        val prev = next[outcome.feedId]
+        val succeeded = outcome.servers.isNotEmpty()
+        next[outcome.feedId] = SourceAnalyticsEntry(
+          feedId = outcome.feedId,
+          label = outcome.label,
+          lastMirror = if (succeeded) outcome.mirrorUsed.ifBlank { classifyMirror(outcome.resolvedUrl) } else "ошибка",
+          lastKeyCount = if (succeeded) outcome.servers.size else (prev?.lastKeyCount ?: 0),
+          lastSuccessMillis = if (succeeded) nowMillis else prev?.lastSuccessMillis,
+          lastError = if (succeeded) null else outcome.error,
+          verifySuccessCount = prev?.verifySuccessCount ?: 0,
+          verifyFailureCount = prev?.verifyFailureCount ?: 0,
+        )
+      }
+      return next
     }
 
     /**
@@ -241,9 +285,9 @@ class ServerRepository(
         val branches = listOf(defaultBranch, "main", "master").distinct()
         for (branch in branches) {
           for (path in discoveryCandidatePaths) {
-            val jsDelivrUrl = "https://cdn.jsdelivr.net/gh/$fullName@$branch/$path"
             val rawUrl = "https://raw.githubusercontent.com/$fullName/$branch/$path"
-            for (candidateUrl in listOf(jsDelivrUrl, rawUrl)) {
+            val jsDelivrUrl = "https://cdn.jsdelivr.net/gh/$fullName@$branch/$path"
+            for (candidateUrl in listOf(rawUrl, jsDelivrUrl)) {
               val body = runCatching { downloadText(candidateUrl) }.getOrNull() ?: continue
               val parsed = ConfigParser.parseSubscription(body, sourceLabel = "GitHub:$fullName")
               if (parsed.isNotEmpty()) {
@@ -269,8 +313,10 @@ class ServerRepository(
     maxCandidates: Int = MAX_CHECK_CANDIDATES,
   ): FetchResult = coroutineScope {
     val customFeeds = customUrls.mapIndexed { index, rawUrl ->
-      val mirror = toJsDelivrMirror(rawUrl)
-      val orderedUrls = listOfNotNull(mirror, rawUrl.trim()).distinct()
+      val trimmed = rawUrl.trim()
+      val primaryRaw = toRawGitHubUrl(trimmed) ?: trimmed
+      val fallbackMirror = toJsDelivrMirror(primaryRaw) ?: trimmed
+      val orderedUrls = listOf(primaryRaw, fallbackMirror, trimmed).distinct()
       SubscriptionFeed(
         id = "custom_$index",
         label = "Пользовательский #${index + 1}",
@@ -286,8 +332,9 @@ class ServerRepository(
       .filterNot { it in knownUrls }
       .distinct()
       .mapIndexed { index, rawUrl ->
-        val mirror = toJsDelivrMirror(rawUrl)
-        val orderedUrls = listOfNotNull(mirror, rawUrl).distinct()
+        val primaryRaw = toRawGitHubUrl(rawUrl) ?: rawUrl
+        val fallbackMirror = toJsDelivrMirror(primaryRaw) ?: rawUrl
+        val orderedUrls = listOf(primaryRaw, fallbackMirror, rawUrl).distinct()
         SubscriptionFeed(
           id = "github_discovered_$index",
           label = "GitHub Auto #${index + 1}",
@@ -427,6 +474,8 @@ class ServerRepository(
             label = feed.label,
             servers = parsed,
             error = null,
+            resolvedUrl = url,
+            mirrorUsed = classifyMirror(url),
           )
         } else {
           lastError = "${feed.label}: пустой список ($url)"
@@ -440,6 +489,8 @@ class ServerRepository(
       label = feed.label,
       servers = emptyList(),
       error = lastError,
+      resolvedUrl = null,
+      mirrorUsed = "ошибка",
     )
   }
 

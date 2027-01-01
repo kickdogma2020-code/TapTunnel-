@@ -54,6 +54,7 @@ class SingBoxPlatformAdapter(
   private val configuredDnsProvider: () -> String = { TunnelSettings.DEFAULT_DNS_SERVER },
   private val configuredMtuProvider: () -> Int = { SingBoxConfigBuilder.DEFAULT_TUN_MTU },
   private val attemptIdProvider: () -> Long = { TunnelStateHolder.currentAttemptId },
+  private val onBeforeTunOpen: () -> Unit = {},
 ) : PlatformInterface, CommandServerHandler {
 
   private val connectivityManager: ConnectivityManager =
@@ -63,6 +64,7 @@ class SingBoxPlatformAdapter(
   private var activeNetworkListener: InterfaceUpdateListener? = null
 
   private val loggedProtectSuccess = java.util.concurrent.atomic.AtomicBoolean(false)
+  private val tunEstablishLock = Any()
 
   // =========================================================================
   // PlatformInterface
@@ -264,8 +266,10 @@ class SingBoxPlatformAdapter(
       }
     }
 
-    val pfd = builder.establish()
-      ?: throw IllegalStateException("Не удалось создать TUN-интерфейс (VpnService.Builder.establish вернул null)")
+    val pfd = synchronized(tunEstablishLock) {
+      runCatching { onBeforeTunOpen() }
+      builder.establish()
+    } ?: throw IllegalStateException("Не удалось создать TUN-интерфейс (VpnService.Builder.establish вернул null)")
 
     TunnelStateHolder.addLog(
       "TUN-интерфейс открыт (fd=${pfd.fd}, MTU=$requestedMtu, маршруты=0.0.0.0/0,::/0, DNS=${dnsAdded.joinToString()})",

@@ -19,6 +19,7 @@ import com.example.servers.model.HealthCheckProgress
 import com.example.servers.model.ServerListUiState
 import com.example.servers.model.ServerVerifyState
 import com.example.servers.model.VpnProtocol
+import com.example.servers.model.VpnServer
 import com.example.servers.ui.ServerListViewModel
 import com.example.servers.vpn.SingBoxConfigBuilder
 import com.example.vpn.TapTunnelVpnService
@@ -562,6 +563,17 @@ class ServerModuleTest {
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/BLACK_VLESS_RUS_mobile.txt"))
     assertTrue(allUrls.contains("https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/BLACK_VLESS_RUS_mobile.txt"))
     assertEquals(10, ServerRepository.defaultFeeds.size)
+    ServerRepository.defaultFeeds.forEach { feed ->
+      assertTrue(
+        "Expected raw.githubusercontent.com first for ${feed.id}, got ${feed.urls.firstOrNull()}",
+        feed.urls.first().startsWith("https://raw.githubusercontent.com/"),
+      )
+      assertTrue(
+        "Expected cdn.jsdelivr.net fallback for ${feed.id}",
+        feed.urls.any { it.startsWith("https://cdn.jsdelivr.net/gh/") },
+      )
+    }
+    assertEquals(8, FastNodeProber.DEFAULT_PER_COUNTRY_LIMIT)
     assertEquals(
       "https://api.github.com/search/repositories?q=topic:vpn-keys+russia&sort=updated&order=desc&per_page=10",
       ServerRepository.GITHUB_TOPIC_SEARCH_URL,
@@ -906,8 +918,8 @@ class ServerModuleTest {
       isVerified = false,
       autoHopAttempt = 0,
       autoHopMaxAttempts = 15,
-      flag = "⚡",
-      countryLabel = "Самый быстрый",
+      flag = "🇳🇱",
+      countryLabel = "Нидерланды",
       exitIp = null,
       timestampMillis = fixedTimestamp,
     )
@@ -915,7 +927,7 @@ class ServerModuleTest {
     assertEquals("Отключено", disconnectedSnap.statusSubtitle)
     assertEquals("● Прямое • $expectedClock", disconnectedSnap.topStatusText)
     assertEquals("Отключено", disconnectedSnap.ipDisplayText)
-    assertEquals("⚡ Самый быстрый", disconnectedSnap.regionDisplayText)
+    assertEquals("Прямое соединение", disconnectedSnap.regionDisplayText)
   }
 
   @Test
@@ -1190,5 +1202,225 @@ class ServerModuleTest {
     listOf("DK", "ES", "PL", "FR").forEach { cc ->
       assertEquals(5, selected.count { it.countryCode == cc })
     }
+  }
+
+  @Test
+  fun stage1_watchdogReconnectAtomicGeoAndLibboxLogMapping() {
+    val att = TunnelStateHolder.nextAttemptId()
+    TunnelStateHolder.setChannelVerified(
+      serverId = "old_nl",
+      pingMs = 888L,
+      exitIp = "50.7.95.10",
+      generation = att,
+      countryCode = "NL",
+    )
+    TunnelStateHolder.updateTraffic(sent = 1024L, received = 4096L, upPerSec = 100L, downPerSec = 500L)
+
+    // Country change without matching IP must NOT keep the old country's IP
+    TunnelStateHolder.updateExitGeo(exitIp = null, countryCode = "SE", attemptId = att)
+    assertEquals("SE", TunnelStateHolder.state.value.resolvedCountryCode)
+    assertEquals(null, TunnelStateHolder.state.value.exitIp)
+
+    // Watchdog Auto-Hop immediately transitions to yellow "Переподключение..." and resets stale stats
+    TunnelStateHolder.setReconnecting(
+      regionCode = "🇸🇪 SE",
+      autoHopAttempt = 1,
+      autoHopMaxAttempts = 15,
+      attemptId = att,
+      targetCountryCode = "SE",
+      targetRegionName = "Швеция",
+      fromWatchdog = true,
+    )
+    val reconnecting = TunnelStateHolder.state.value
+    assertEquals(VpnConnectionState.CONNECTING, reconnecting.connectionState)
+    assertEquals(false, reconnecting.isChannelVerified)
+    assertEquals("Переподключение...", reconnecting.phaseLabel)
+    assertEquals(null, reconnecting.pingMs)
+    assertEquals(null, reconnecting.connectedSinceMillis)
+    assertEquals(0L, reconnecting.elapsedSeconds)
+    assertEquals(0L, reconnecting.bytesSent)
+    assertEquals(0L, reconnecting.bytesReceived)
+    assertEquals(0L, reconnecting.uploadSpeedBytesPerSec)
+    assertEquals(0L, reconnecting.downloadSpeedBytesPerSec)
+    assertEquals(null, reconnecting.exitIp)
+    assertEquals(null, reconnecting.resolvedCountryCode)
+    assertEquals("SE", reconnecting.activeCountryCode)
+    assertEquals("Швеция", reconnecting.activeRegionName)
+
+    val widget = WidgetStateStore.fromTunnelState(
+      connectionState = reconnecting.connectionState,
+      isVerified = reconnecting.isChannelVerified,
+      autoHopAttempt = reconnecting.autoHopAttempt,
+      autoHopMaxAttempts = reconnecting.autoHopMaxAttempts,
+      flag = reconnecting.activeCountryFlag,
+      countryLabel = reconnecting.activeRegionName,
+      exitIp = reconnecting.exitIp,
+      phaseLabel = reconnecting.phaseLabel,
+      resolvedCountryCode = reconnecting.resolvedCountryCode,
+    )
+    assertEquals(false, widget.isConnected)
+    assertTrue(widget.isConnecting)
+    assertTrue(widget.topStatusText.startsWith("● Переподключение •"))
+    assertEquals("Переподключение...", widget.ipDisplayText)
+
+    assertEquals(LogLevel.ERROR, com.example.vpn.LibboxLogSubscriber.mapLogLevel(0, "panic"))
+    assertEquals(LogLevel.ERROR, com.example.vpn.LibboxLogSubscriber.mapLogLevel(2, "outbound error"))
+    assertEquals(LogLevel.WARN, com.example.vpn.LibboxLogSubscriber.mapLogLevel(3, "tls warning"))
+    assertEquals(LogLevel.INFO, com.example.vpn.LibboxLogSubscriber.mapLogLevel(4, "router started"))
+    assertEquals(LogLevel.ERROR, com.example.vpn.LibboxLogSubscriber.mapLogLevel(4, "ERROR dial tcp failed"))
+  }
+
+  @Test
+  fun stage2_rawFirstMirrorFallbackIntervalsSlowNodeRankingWinnerCacheAndAnalytics() {
+    val now = 1_750_000_000_000L
+
+    // Mirror classification & URL conversion
+    assertEquals("raw", ServerRepository.classifyMirror("https://raw.githubusercontent.com/user/repo/main/a.txt"))
+    assertEquals("jsDelivr", ServerRepository.classifyMirror("https://cdn.jsdelivr.net/gh/user/repo@main/a.txt"))
+    assertEquals("gitlab", ServerRepository.classifyMirror("https://gitlab.com/user/repo/-/raw/main/a.txt"))
+    assertEquals("ошибка", ServerRepository.classifyMirror(null))
+    assertEquals(
+      "https://raw.githubusercontent.com/user/repo/main/sub/list.txt",
+      ServerRepository.toRawGitHubUrl("https://cdn.jsdelivr.net/gh/user/repo@main/sub/list.txt"),
+    )
+
+    // Refresh interval selector (1h / 2h / 6h / Manual)
+    assertEquals(false, ServerListViewModel.shouldAutoRefresh(serverCount = 10, lastUpdatedMillis = now - 30 * 60_000L, nowMillis = now, intervalHours = 1))
+    assertTrue(ServerListViewModel.shouldAutoRefresh(serverCount = 10, lastUpdatedMillis = now - 60 * 60_000L, nowMillis = now, intervalHours = 1))
+    assertEquals(false, ServerListViewModel.shouldAutoRefresh(serverCount = 10, lastUpdatedMillis = now - 90 * 60_000L, nowMillis = now, intervalHours = 2))
+    assertTrue(ServerListViewModel.shouldAutoRefresh(serverCount = 10, lastUpdatedMillis = now - 120 * 60_000L, nowMillis = now, intervalHours = 2))
+    assertEquals(false, ServerListViewModel.shouldAutoRefresh(serverCount = 10, lastUpdatedMillis = now - 48 * 3_600_000L, nowMillis = now, intervalHours = 0))
+    assertTrue(ServerListViewModel.shouldAutoRefresh(serverCount = 0, lastUpdatedMillis = now, nowMillis = now, intervalHours = 0))
+
+    // Slow node (< 80 KB/s) deprioritized behind fast nodes, yet kept as fallback
+    val parsed = ConfigParser.parseSubscription(
+      listOf(
+        "vless://11111111-1111-1111-1111-111111111111@slow.example.net:443?security=reality&sni=www.microsoft.com&pbk=pk1&type=tcp#DE%20Slow",
+        "vless://22222222-2222-2222-2222-222222222222@fast.example.net:443?security=reality&sni=www.microsoft.com&pbk=pk2&type=tcp#DE%20Fast",
+      ).joinToString("\n"),
+    )
+    val slow = parsed[0].copy(isAvailable = true, verifyState = ServerVerifyState.VERIFIED, verifiedPingMs = 90L, downloadKbps = 40L)
+    val fast = parsed[1].copy(isAvailable = true, verifyState = ServerVerifyState.VERIFIED, verifiedPingMs = 180L, downloadKbps = 240L)
+    assertTrue(slow.isSlowSpeed)
+    assertEquals(false, fast.isSlowSpeed)
+    assertEquals("240 КБ/с", fast.formattedSpeed)
+    val state = ServerListUiState(allCheckedServers = listOf(slow, fast))
+    assertEquals("fast.example.net", state.visibleServers.first().host)
+    assertEquals("slow.example.net", state.visibleServers.last().host)
+    assertEquals("fast.example.net", state.regionGroups.first().bestServer.host)
+    assertEquals("fast.example.net", AutoHopSelector.pickNextCandidate(listOf(slow, fast), "DE", emptySet())?.host)
+    assertEquals("slow.example.net", AutoHopSelector.pickNextCandidate(listOf(slow), "DE", emptySet())?.host)
+
+    // Country winner cache freshness checks TTL (15 min) and network type (WIFI vs CELLULAR)
+    val entry = com.example.servers.model.CountryWinnerCacheEntry(
+      countryCode = "SE",
+      server = fast,
+      latencyMs = 151L,
+      speedKbps = 240L,
+      checkedAtMillis = now - 5 * 60_000L,
+      networkType = "WIFI",
+    )
+    assertTrue(com.example.servers.data.SubscriptionPreferencesRepository.isCountryWinnerFresh(entry, "WIFI", now))
+    assertEquals(false, com.example.servers.data.SubscriptionPreferencesRepository.isCountryWinnerFresh(entry, "CELLULAR", now))
+    assertEquals(
+      false,
+      com.example.servers.data.SubscriptionPreferencesRepository.isCountryWinnerFresh(
+        entry.copy(checkedAtMillis = now - 16 * 60_000L),
+        "WIFI",
+        now,
+      ),
+    )
+
+    // Source analytics merge preserves cumulative success/failure counters
+    val initialAnalytics = mapOf(
+      "aviamasters_verified" to com.example.servers.model.SourceAnalyticsEntry(
+        feedId = "aviamasters_verified",
+        label = "AviaMastersGH Verified",
+        lastMirror = "raw",
+        lastKeyCount = 20,
+        lastSuccessMillis = now - 10_000L,
+        verifySuccessCount = 5,
+        verifyFailureCount = 2,
+      ),
+    )
+    val merged = ServerRepository.updateSourceAnalytics(
+      previous = initialAnalytics,
+      outcomes = listOf(
+        FeedFetchOutcome(
+          feedId = "aviamasters_verified",
+          label = "AviaMastersGH Verified",
+          servers = listOf(fast),
+          error = null,
+          resolvedUrl = "https://cdn.jsdelivr.net/gh/aviamastersgh/vpn-free-russia@main/verified_configs.txt",
+          mirrorUsed = "jsDelivr",
+        ),
+      ),
+      nowMillis = now,
+    )
+    val updated = merged["aviamasters_verified"]!!
+    assertEquals("jsDelivr", updated.lastMirror)
+    assertEquals(1, updated.lastKeyCount)
+    assertEquals(now, updated.lastSuccessMillis)
+    assertEquals(5, updated.verifySuccessCount)
+    assertEquals(2, updated.verifyFailureCount)
+  }
+
+  @Test
+  fun stage3_widgetConnectedWithoutIpAndPrimaryVsOtherRegions() {
+    val fixedTimestamp = 1_750_000_000_000L
+    val connectedNoIp = WidgetStateStore.fromTunnelState(
+      connectionState = VpnConnectionState.CONNECTED,
+      isVerified = true,
+      autoHopAttempt = 0,
+      autoHopMaxAttempts = 15,
+      flag = "🇯🇵",
+      countryLabel = "Япония",
+      exitIp = null,
+      timestampMillis = fixedTimestamp,
+    )
+    assertTrue(connectedNoIp.isConnected)
+    assertEquals("IP скрыт", connectedNoIp.ipDisplayText)
+    assertEquals("🇯🇵 Япония", connectedNoIp.regionDisplayText)
+
+    val disconnectedDirect = WidgetStateStore.fromTunnelState(
+      connectionState = VpnConnectionState.DISCONNECTED,
+      isVerified = false,
+      autoHopAttempt = 0,
+      autoHopMaxAttempts = 15,
+      flag = "🇳🇱",
+      countryLabel = "Нидерланды",
+      exitIp = "1.2.3.4",
+      directIp = "95.10.20.30",
+      directCountryCode = "RU",
+      directCountryLabel = "Россия",
+      timestampMillis = fixedTimestamp,
+    )
+    assertEquals("95.10.20.30", disconnectedDirect.ipDisplayText)
+    assertEquals("🇷🇺 Россия", disconnectedDirect.regionDisplayText)
+
+    val mainstream = listOf("DE", "JP", "NL", "US", "FI", "SE", "FR", "GB")
+    val exotic = listOf("CP", "VI", "IO", "TM", "ZW", "SV", "SC", "UN")
+    mainstream.forEach { assertTrue("Expected primary: $it", GeoIpResolver.isPrimaryVpnCountry(it)) }
+    exotic.forEach { assertEquals("Expected other: $it", false, GeoIpResolver.isPrimaryVpnCountry(it)) }
+
+    val servers = (mainstream.take(3) + exotic).mapIndexed { idx, cc ->
+      VpnServer(
+        id = "srv_$cc",
+        name = "Node $cc",
+        countryCode = cc,
+        countryFlag = GeoIpResolver.flagEmoji(cc),
+        protocol = VpnProtocol.VLESS,
+        transport = "tcp",
+        security = "reality",
+        host = "node-$idx.example.net",
+        port = 443,
+        rawConfig = "vless://11111111-1111-1111-1111-111111111111@node-$idx.example.net:443",
+        pingMs = 100L + idx,
+        isAvailable = true,
+      )
+    }
+    val uiState = ServerListUiState(allCheckedServers = servers)
+    assertEquals(setOf("DE", "JP", "NL"), uiState.primaryRegionGroups.map { it.countryCode }.toSet())
+    assertEquals(exotic.toSet(), uiState.otherRegionGroups.map { it.countryCode }.toSet())
   }
 }

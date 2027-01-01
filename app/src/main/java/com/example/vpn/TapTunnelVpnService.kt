@@ -188,8 +188,10 @@ class TapTunnelVpnService : VpnService() {
   private lateinit var subscriptionPrefsRepository: SubscriptionPreferencesRepository
 
   @Volatile private var commandServer: CommandServer? = null
+  @Volatile private var logSubscriber: LibboxLogSubscriber? = null
   @Volatile private var singBoxAdapter: SingBoxPlatformAdapter? = null
   @Volatile private var tunInterface: ParcelFileDescriptor? = null
+  private val tunCloseLock = Any()
   @Volatile private var currentSettings: TunnelSettings = TunnelSettings()
   @Volatile private var currentSplitSettings: SplitTunnelSettings = SplitTunnelSettings()
   @Volatile private var singBoxActive: Boolean = false
@@ -586,13 +588,14 @@ class TapTunnelVpnService : VpnService() {
     hopAttempt: Int,
     hopMax: Int,
     generation: Long,
+    isReconnect: Boolean = false,
   ) {
     val startOutcome = serviceMutex.withLock {
       if (!TunnelStateHolder.isActiveAttempt(generation)) return@withLock false
       isStopping.set(false)
       val hadOpenTun = cleanupResourcesSync()
       if (hadOpenTun) {
-        delay(150L)
+        delay(280L)
       }
 
       if (configJson.isBlank()) {
@@ -615,18 +618,33 @@ class TapTunnelVpnService : VpnService() {
 
       val shownHopAttempt = if (serverId.isNotBlank()) hopAttempt else 0
       val safeHopMax = hopMax.coerceAtLeast(shownHopAttempt.coerceAtLeast(1))
+      val candidateCountry = serverId.takeIf { it.isNotBlank() }?.let { id ->
+        TunnelStateHolder.getCandidatePool().firstOrNull { it.id == id }?.effectiveCountryCode
+      }
       val activeCountryCode = GeoIpResolver.sanitizeCountryCode(
-        lastKnownExitCountry ?: currentStrictCountryCode.orEmpty(),
+        lastKnownExitCountry ?: candidateCountry ?: currentStrictCountryCode.orEmpty(),
       ).takeIf { it != "UN" }
       val activeCountryName = activeCountryCode?.let { GeoIpResolver.countryNameRu(it) } ?: serverLabel
-      TunnelStateHolder.setConnecting(
-        regionCode = serverLabel,
-        autoHopAttempt = shownHopAttempt,
-        autoHopMaxAttempts = safeHopMax,
-        attemptId = generation,
-        targetCountryCode = activeCountryCode,
-        targetRegionName = activeCountryName,
-      )
+      if (isReconnect) {
+        TunnelStateHolder.setReconnecting(
+          regionCode = serverLabel,
+          autoHopAttempt = shownHopAttempt,
+          autoHopMaxAttempts = safeHopMax,
+          attemptId = generation,
+          targetCountryCode = activeCountryCode,
+          targetRegionName = activeCountryName,
+        )
+      } else {
+        TunnelStateHolder.setConnecting(
+          regionCode = serverLabel,
+          autoHopAttempt = shownHopAttempt,
+          autoHopMaxAttempts = safeHopMax,
+          attemptId = generation,
+          targetCountryCode = activeCountryCode,
+          targetRegionName = activeCountryName,
+          isReconnect = false,
+        )
+      }
       syncWidgetAndTile()
 
       TunnelStateHolder.addLog(
@@ -656,7 +674,15 @@ class TapTunnelVpnService : VpnService() {
 
         val adapter = SingBoxPlatformAdapter(
           vpnService = this,
-          onTunOpened = { pfd -> tunInterface = pfd },
+          onTunOpened = { pfd ->
+            synchronized(tunCloseLock) {
+              val previous = tunInterface
+              if (previous != null && previous !== pfd) {
+                runCatching { previous.close() }
+              }
+              tunInterface = pfd
+            }
+          },
           onServiceStopRequested = {
             TunnelStateHolder.nextAttemptId()
             disconnectAndStop()
@@ -675,6 +701,7 @@ class TapTunnelVpnService : VpnService() {
                   hopAttempt = hopAttempt,
                   hopMax = hopMax,
                   generation = currentGen,
+                  isReconnect = true,
                 )
               }
             }
@@ -684,12 +711,25 @@ class TapTunnelVpnService : VpnService() {
           configuredDnsProvider = { currentSettings.dnsServer },
           configuredMtuProvider = { currentSettings.mtu },
           attemptIdProvider = { generation },
+          onBeforeTunOpen = {
+            closeTunDescriptorLocked()
+          },
         )
         singBoxAdapter = adapter
 
         val server = Libbox.newCommandServer(adapter, adapter)
         commandServer = server
         server.start()
+
+        val subscriber = LibboxLogSubscriber(
+          attemptIdProvider = { generation },
+          debugLoggingEnabled = settings.debugLoggingEnabled,
+          contextTag = activeCountryCode ?: "vpn",
+          isAttemptStillActive = { TunnelStateHolder.isActiveAttempt(generation) && !isStopping.get() },
+        )
+        logSubscriber = subscriber
+        subscriber.start()
+
         server.startOrReloadService(configJson, OverrideOptions())
 
         if (!TunnelStateHolder.isActiveAttempt(generation) || isStopping.get()) {
@@ -699,7 +739,7 @@ class TapTunnelVpnService : VpnService() {
 
         singBoxActive = true
         TunnelStateHolder.updatePorts(socksPort = mixedPort, httpPort = mixedPort)
-        // Stay in CONNECTING ("Проверка узла…") until real-tunnel generate_204 passes!
+        // Stay in CONNECTING ("Проверка узла…" / "Переподключение...") until real-tunnel generate_204 passes!
         TunnelStateHolder.setVerifying(
           regionCode = serverLabel,
           autoHopAttempt = shownHopAttempt,
@@ -707,6 +747,7 @@ class TapTunnelVpnService : VpnService() {
           attemptId = generation,
           targetCountryCode = activeCountryCode,
           targetRegionName = activeCountryName,
+          isReconnect = isReconnect,
         )
         if (!lastKnownExitIp.isNullOrBlank() || !lastKnownExitCountry.isNullOrBlank()) {
           TunnelStateHolder.updateExitGeo(lastKnownExitIp, lastKnownExitCountry, generation)
@@ -719,7 +760,12 @@ class TapTunnelVpnService : VpnService() {
           attemptId = generation,
         )
         updateNotification(
-          if (shownHopAttempt > 0) "Проверка узла… ($hopAttempt/$hopMax)" else "Проверка узла… • $serverLabel",
+          when {
+            isReconnect && shownHopAttempt > 0 -> "Переподключение… ($hopAttempt/$hopMax)"
+            isReconnect -> "Переподключение…"
+            shownHopAttempt > 0 -> "Проверка узла… ($hopAttempt/$hopMax)"
+            else -> "Проверка узла… • $serverLabel"
+          },
         )
         true
       } catch (e: Exception) {
@@ -826,11 +872,7 @@ class TapTunnelVpnService : VpnService() {
       startWatchdogLoop(mixedPort, serverId, generation)
     } else if (serverId.isBlank()) {
       val coreNote = if (failureDetail?.contains("SOCKS server general failure", ignoreCase = true) == true) {
-        TunnelStateHolder.recentCoreIssues(generation, limit = 2)
-          .takeIf { it.isNotEmpty() }
-          ?.joinToString(" ; ")
-          ?.let { " | причина sing-box: $it" }
-          .orEmpty()
+        collectCoreIssueSummary(generation)
       } else {
         ""
       }
@@ -847,11 +889,7 @@ class TapTunnelVpnService : VpnService() {
     } else if (hopAttempt < hopMax) {
       recordNodeFailure(serverId)
       val coreNote = if (failureDetail?.contains("SOCKS server general failure", ignoreCase = true) == true) {
-        TunnelStateHolder.recentCoreIssues(generation, limit = 2)
-          .takeIf { it.isNotEmpty() }
-          ?.joinToString(" ; ")
-          ?.let { " | причина sing-box: $it" }
-          .orEmpty()
+        collectCoreIssueSummary(generation)
       } else {
         ""
       }
@@ -881,11 +919,7 @@ class TapTunnelVpnService : VpnService() {
     } else {
       recordNodeFailure(serverId)
       val coreNote = if (failureDetail?.contains("SOCKS server general failure", ignoreCase = true) == true) {
-        TunnelStateHolder.recentCoreIssues(generation, limit = 2)
-          .takeIf { it.isNotEmpty() }
-          ?.joinToString(" ; ")
-          ?.let { " | причина sing-box: $it" }
-          .orEmpty()
+        collectCoreIssueSummary(generation)
       } else {
         ""
       }
@@ -968,6 +1002,8 @@ class TapTunnelVpnService : VpnService() {
 
       lastKnownExitIp = candidate.resolvedExitIp
       lastKnownExitCountry = candidate.resolvedCountryCode
+      lastBytesSent = 0L
+      lastBytesReceived = 0L
       val nextAttempt = currentAttempt + 1
       val reasonPrefix = if (fromWatchdog) "Watchdog Auto-Hop" else "Автоперебор ($nextAttempt/$maxAttempts)"
       TunnelStateHolder.addLog(
@@ -983,6 +1019,8 @@ class TapTunnelVpnService : VpnService() {
         generation = generation,
         fromWatchdog = fromWatchdog,
       )
+      syncWidgetAndTile()
+      updateNotification("Переподключение… ($nextAttempt/$maxAttempts)")
 
       startSingBoxTunnelInternal(
         configJson = configJson,
@@ -992,6 +1030,7 @@ class TapTunnelVpnService : VpnService() {
         hopAttempt = nextAttempt,
         hopMax = maxAttempts,
         generation = generation,
+        isReconnect = true,
       )
       return
     }
@@ -1071,12 +1110,31 @@ class TapTunnelVpnService : VpnService() {
             TunnelStateHolder.addLog(
               "Watchdog: 2 проверки подряд не прошли — запуск Auto-Hop на резервный узел…",
               LogLevel.WARN,
+              source = LogSource.APP,
+              attemptId = generation,
             )
             val watchdogHopMax = if (currentIsAutoFastest) {
               AUTO_FASTEST_MAX_HOP_ATTEMPTS
             } else {
               DEFAULT_MAX_AUTO_HOP_ATTEMPTS
             }
+            // Immediately clear stale green state, ping, timer, traffic, and IP before hopping!
+            lastBytesSent = 0L
+            lastBytesReceived = 0L
+            lastKnownExitIp = null
+            lastKnownExitCountry = null
+            TunnelStateHolder.setReconnecting(
+              regionCode = "",
+              autoHopAttempt = 1,
+              autoHopMaxAttempts = watchdogHopMax,
+              attemptId = generation,
+              targetCountryCode = currentStrictCountryCode,
+              targetRegionName = currentStrictCountryCode?.let { GeoIpResolver.countryNameRu(it) } ?: "Самый быстрый",
+              fromWatchdog = true,
+            )
+            syncWidgetAndTile()
+            updateNotification("Переподключение…")
+
             TunnelStateHolder.emitAutoHopTimeout(
               serverId = serverId,
               attempt = 1,
@@ -1122,6 +1180,18 @@ class TapTunnelVpnService : VpnService() {
     }
   }
 
+  private fun closeTunDescriptorLocked(): Boolean = synchronized(tunCloseLock) {
+    val pfd = tunInterface
+    tunInterface = null
+    if (pfd != null) {
+      runCatching { pfd.close() }
+        .onFailure { TunnelStateHolder.addLog("tun close: ${it.message}", LogLevel.WARN) }
+      true
+    } else {
+      false
+    }
+  }
+
   private fun cleanupResourcesSync(): Boolean {
     probeJob?.cancel()
     probeJob = null
@@ -1130,6 +1200,10 @@ class TapTunnelVpnService : VpnService() {
     watchdogJob?.cancel()
     watchdogJob = null
 
+    val subscriber = logSubscriber
+    logSubscriber = null
+    subscriber?.stop()
+
     val server = commandServer
     commandServer = null
     val hadServer = server != null
@@ -1137,31 +1211,44 @@ class TapTunnelVpnService : VpnService() {
     if (server != null) {
       runCatching { server.closeService() }
         .onFailure { TunnelStateHolder.addLog("sing-box closeService: ${it.message}", LogLevel.WARN) }
-      runCatching { server.close() }
-        .onFailure { TunnelStateHolder.addLog("sing-box close: ${it.message}", LogLevel.WARN) }
     }
     singBoxAdapter = null
 
-    val pfd = tunInterface
-    tunInterface = null
-    val hadTun = pfd != null
-    if (pfd != null) {
-      runCatching { pfd.close() }
-        .onFailure { TunnelStateHolder.addLog("tun close: ${it.message}", LogLevel.WARN) }
+    val hadTun = closeTunDescriptorLocked()
+
+    if (server != null) {
+      runCatching { server.close() }
+        .onFailure { TunnelStateHolder.addLog("sing-box close: ${it.message}", LogLevel.WARN) }
     }
     return hadServer || hadTun
   }
 
+  private fun collectCoreIssueSummary(generation: Long): String {
+    val fromSub = logSubscriber?.latestIssues.orEmpty()
+    val fromHolder = TunnelStateHolder.recentCoreIssues(generation, limit = 2)
+    val merged = (fromSub + fromHolder).distinct().take(2)
+    return if (merged.isNotEmpty()) {
+      " | причина sing-box: ${merged.joinToString(" ; ")}"
+    } else {
+      ""
+    }
+  }
+
   private fun syncWidgetAndTile() {
     val state = TunnelStateHolder.state.value
+    val activeFlag = state.resolvedCountryFlag?.takeIf { it.isNotBlank() }
+      ?: state.activeCountryFlag.takeIf { it.isNotBlank() }
+      ?: "⚡"
+    val activeLabel = state.resolvedCountryCode?.takeIf { it.isNotBlank() }?.let { GeoIpResolver.countryNameRu(it) }
+      ?: state.activeRegionName.takeIf { it.isNotBlank() }
+      ?: "Самый быстрый"
     val snapshot = WidgetStateStore.fromTunnelState(
       connectionState = state.connectionState,
       isVerified = state.isChannelVerified,
       autoHopAttempt = state.autoHopAttempt,
       autoHopMaxAttempts = state.autoHopMaxAttempts,
-      flag = state.resolvedCountryFlag ?: TunnelStateHolder.activeFlag,
-      countryLabel = state.resolvedCountryCode?.let { GeoIpResolver.countryNameRu(it) }
-        ?: TunnelStateHolder.activeCountryNameRu,
+      flag = activeFlag,
+      countryLabel = activeLabel,
       exitIp = state.exitIp,
       phaseLabel = state.phaseLabel,
       resolvedCountryCode = state.resolvedCountryCode,

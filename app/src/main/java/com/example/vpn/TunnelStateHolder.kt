@@ -60,8 +60,6 @@ object TunnelStateHolder {
   private val strictCountryRef = AtomicReference<String?>(null)
   private val isAutoFastestRef = AtomicBoolean(true)
   val sessionFailedServerIds: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
-  @Volatile private var activeFlagValue: String = "⚡"
-  @Volatile private var activeCountryNameRuValue: String = "Самый быстрый"
 
   val currentGeneration: Long
     get() = generationCounter.get()
@@ -70,10 +68,18 @@ object TunnelStateHolder {
     get() = generationCounter.get()
 
   val activeFlag: String
-    get() = activeFlagValue
+    get() = _state.value.let { s ->
+      s.resolvedCountryFlag?.takeIf { it.isNotBlank() }
+        ?: s.activeCountryFlag.takeIf { it.isNotBlank() }
+        ?: "⚡"
+    }
 
   val activeCountryNameRu: String
-    get() = activeCountryNameRuValue
+    get() = _state.value.let { s ->
+      s.resolvedCountryCode?.takeIf { it.isNotBlank() }?.let { GeoIpResolver.countryNameRu(it) }
+        ?: s.activeRegionName.takeIf { it.isNotBlank() }
+        ?: "Самый быстрый"
+    }
 
   fun nextGeneration(): Long = generationCounter.incrementAndGet()
 
@@ -217,20 +223,46 @@ object TunnelStateHolder {
     }
   }
 
-  fun setActiveRegionDisplay(flag: String, countryNameRu: String) {
-    activeFlagValue = flag.ifBlank { "⚡" }
-    activeCountryNameRuValue = countryNameRu.ifBlank { "Самый быстрый" }
+  fun setActiveRegionDisplay(flag: String, countryNameRu: String, countryCode: String? = null) {
+    val cleanCode = normalizeCountryCode(countryCode)
+    val safeFlag = flag.ifBlank { cleanCode?.let { CountryFlagResolver.codeToFlag(it) } ?: "⚡" }
+    val safeName = countryNameRu.ifBlank { cleanCode?.let { GeoIpResolver.countryNameRu(it) } ?: "Самый быстрый" }
+    _state.update {
+      it.copy(
+        activeCountryCode = cleanCode ?: it.activeCountryCode,
+        activeCountryFlag = safeFlag,
+        activeRegionName = safeName,
+      )
+    }
   }
 
   fun setActiveServerDisplay(server: VpnServer?) {
     if (server == null) {
-      activeFlagValue = "⚡"
-      activeCountryNameRuValue = "Самый быстрый"
+      _state.update {
+        it.copy(
+          activeCountryCode = null,
+          activeCountryFlag = "⚡",
+          activeRegionName = "Самый быстрый",
+        )
+      }
     } else {
-      activeFlagValue = server.effectiveCountryFlag.ifBlank { "🌐" }
-      activeCountryNameRuValue = GeoIpResolver.countryNameRu(server.effectiveCountryCode)
+      val code = normalizeCountryCode(server.effectiveCountryCode)
+      val flag = server.effectiveCountryFlag.ifBlank {
+        code?.let { CountryFlagResolver.codeToFlag(it) } ?: "🌐"
+      }
+      val name = code?.let { GeoIpResolver.countryNameRu(it) } ?: server.name.ifBlank { "Самый быстрый" }
+      _state.update {
+        it.copy(
+          activeCountryCode = code,
+          activeCountryFlag = flag,
+          activeRegionName = name,
+        )
+      }
     }
   }
+
+  private fun normalizeCountryCode(raw: String?): String? =
+    raw?.trim()?.uppercase()?.takeIf { it.length == 2 && it != "UN" && it.all { c -> c in 'A'..'Z' } }
 
   fun setSearching(
     regionCode: String,
@@ -241,12 +273,18 @@ object TunnelStateHolder {
     targetRegionName: String = "",
   ) {
     if (!isActiveAttempt(attemptId)) return
-    val cleanCode = targetCountryCode?.trim()?.uppercase()?.takeIf { it.length == 2 && it != "UN" && it.all { c -> c in 'A'..'Z' } }
+    val cleanCode = normalizeCountryCode(targetCountryCode)
     val resolvedTargetName = targetRegionName.ifBlank {
       when {
         cleanCode != null -> GeoIpResolver.countryNameRu(cleanCode)
         else -> "Все страны"
       }
+    }
+    val flag = cleanCode?.let { CountryFlagResolver.codeToFlag(it) } ?: "🌐"
+    val probingText = if (total > 0) {
+      "$resolvedTargetName ($checked/$total)"
+    } else {
+      resolvedTargetName
     }
     val status = if (total > 0) {
       if (cleanCode != null) {
@@ -265,6 +303,8 @@ object TunnelStateHolder {
         connectedSinceMillis = null,
         elapsedSeconds = 0L,
         activeRegionCode = regionCode,
+        socksProxyPort = 0,
+        httpProxyPort = 0,
         bytesSent = 0L,
         bytesReceived = 0L,
         uploadSpeedBytesPerSec = 0L,
@@ -286,8 +326,87 @@ object TunnelStateHolder {
         exitIp = null,
         resolvedCountryCode = null,
         resolvedCountryFlag = null,
+        activeCountryCode = cleanCode,
+        activeCountryFlag = flag,
+        activeRegionName = resolvedTargetName,
+        probingLabel = probingText,
         errorMessage = null,
         statusMessage = status,
+      )
+    }
+  }
+
+  /**
+   * Immediately switches unified UI state to yellow `"Переподключение..."` and clears
+   * all previous node metrics (ping, timer, traffic, exit IP, country) so stale data
+   * from a dropped connection can never linger or mix with the next candidate.
+   */
+  fun setReconnecting(
+    regionCode: String = "",
+    autoHopAttempt: Int = 0,
+    autoHopMaxAttempts: Int = 8,
+    attemptId: Long = currentAttemptId,
+    targetCountryCode: String? = null,
+    targetRegionName: String = "",
+    fromWatchdog: Boolean = false,
+  ) {
+    if (attemptId > 0L && !isActiveAttempt(attemptId)) return
+    val cleanCode = normalizeCountryCode(targetCountryCode)
+    val resolvedName = targetRegionName.ifBlank {
+      when {
+        cleanCode != null -> GeoIpResolver.countryNameRu(cleanCode)
+        regionCode.isNotBlank() -> regionCode
+        else -> "Самый быстрый"
+      }
+    }
+    val flag = cleanCode?.let { CountryFlagResolver.codeToFlag(it) } ?: "🌐"
+    val safeMax = autoHopMaxAttempts.coerceAtLeast(autoHopAttempt.coerceAtLeast(1))
+    val probingText = if (autoHopAttempt > 0) {
+      "$resolvedName ($autoHopAttempt/$safeMax)"
+    } else {
+      resolvedName
+    }
+    val statusMsg = when {
+      fromWatchdog && autoHopAttempt > 0 -> "Переподключение… ($autoHopAttempt/$safeMax)"
+      fromWatchdog -> "Переподключение…"
+      autoHopAttempt > 0 -> "Переподключение к $resolvedName ($autoHopAttempt/$safeMax)…"
+      else -> "Переподключение…"
+    }
+    _state.update {
+      it.copy(
+        connectionState = VpnConnectionState.CONNECTING,
+        attemptId = attemptId,
+        phaseLabel = "Переподключение...",
+        connectedSinceMillis = null,
+        elapsedSeconds = 0L,
+        activeRegionCode = regionCode.ifBlank { resolvedName },
+        socksProxyPort = 0,
+        httpProxyPort = 0,
+        bytesSent = 0L,
+        bytesReceived = 0L,
+        uploadSpeedBytesPerSec = 0L,
+        downloadSpeedBytesPerSec = 0L,
+        pingMs = null,
+        isChannelVerified = false,
+        autoHopAttempt = autoHopAttempt,
+        autoHopMaxAttempts = safeMax,
+        searchProgress = SearchProgressState(
+          targetRegionName = resolvedName,
+          targetCountryCode = cleanCode,
+          checkedCount = 0,
+          totalCount = 0,
+          attemptIndex = autoHopAttempt,
+          attemptTotal = safeMax,
+        ),
+        exitIp = null,
+        resolvedCountryCode = null,
+        resolvedCountryFlag = null,
+        activeCountryCode = cleanCode,
+        activeCountryFlag = flag,
+        activeRegionName = resolvedName,
+        probingLabel = probingText,
+        errorMessage = null,
+        statusMessage = statusMsg,
       )
     }
   }
@@ -299,24 +418,33 @@ object TunnelStateHolder {
     attemptId: Long = currentAttemptId,
     targetCountryCode: String? = null,
     targetRegionName: String = "",
+    isReconnect: Boolean = false,
   ) {
     if (attemptId > 0L && !isActiveAttempt(attemptId)) return
-    val cleanCode = targetCountryCode?.trim()?.uppercase()?.takeIf { it.length == 2 && it != "UN" && it.all { c -> c in 'A'..'Z' } }
+    val cleanCode = normalizeCountryCode(targetCountryCode)
     val resolvedTargetName = targetRegionName.ifBlank {
       cleanCode?.let { GeoIpResolver.countryNameRu(it) } ?: regionCode
     }
-    val msg = if (autoHopAttempt > 0) {
-      "Подключение… ($autoHopAttempt/$autoHopMaxAttempts)"
+    val flag = cleanCode?.let { CountryFlagResolver.codeToFlag(it) } ?: "🌐"
+    val safeMax = autoHopMaxAttempts.coerceAtLeast(autoHopAttempt.coerceAtLeast(1))
+    val phase = if (isReconnect) "Переподключение..." else "Подключение…"
+    val probingText = if (autoHopAttempt > 0) {
+      "$resolvedTargetName ($autoHopAttempt/$safeMax)"
     } else {
-      "Подключение…"
+      resolvedTargetName
+    }
+    val msg = if (autoHopAttempt > 0) {
+      "$phase ($autoHopAttempt/$safeMax)"
+    } else {
+      phase
     }
     _state.update {
       it.copy(
         connectionState = VpnConnectionState.CONNECTING,
         attemptId = attemptId,
-        phaseLabel = "Подключение…",
-        connectedSinceMillis = if (autoHopAttempt > 1) it.connectedSinceMillis else null,
-        elapsedSeconds = if (autoHopAttempt > 1) it.elapsedSeconds else 0L,
+        phaseLabel = phase,
+        connectedSinceMillis = null,
+        elapsedSeconds = 0L,
         activeRegionCode = regionCode,
         socksProxyPort = 0,
         httpProxyPort = 0,
@@ -327,15 +455,22 @@ object TunnelStateHolder {
         pingMs = null,
         isChannelVerified = false,
         autoHopAttempt = autoHopAttempt,
-        autoHopMaxAttempts = autoHopMaxAttempts,
+        autoHopMaxAttempts = safeMax,
         searchProgress = SearchProgressState(
           targetRegionName = resolvedTargetName,
-          targetCountryCode = cleanCode ?: it.searchProgress.targetCountryCode,
+          targetCountryCode = cleanCode,
           checkedCount = it.probeChecked,
           totalCount = it.probeTotal,
           attemptIndex = autoHopAttempt,
-          attemptTotal = autoHopMaxAttempts,
+          attemptTotal = safeMax,
         ),
+        exitIp = null,
+        resolvedCountryCode = null,
+        resolvedCountryFlag = null,
+        activeCountryCode = cleanCode,
+        activeCountryFlag = flag,
+        activeRegionName = resolvedTargetName,
+        probingLabel = probingText,
         errorMessage = null,
         statusMessage = msg,
       )
@@ -353,34 +488,54 @@ object TunnelStateHolder {
     attemptId: Long = currentAttemptId,
     targetCountryCode: String? = null,
     targetRegionName: String = "",
+    isReconnect: Boolean = false,
   ) {
     if (attemptId > 0L && !isActiveAttempt(attemptId)) return
-    val cleanCode = targetCountryCode?.trim()?.uppercase()?.takeIf { it.length == 2 && it != "UN" && it.all { c -> c in 'A'..'Z' } }
+    val cleanCode = normalizeCountryCode(targetCountryCode)
     val resolvedTargetName = targetRegionName.ifBlank {
       cleanCode?.let { GeoIpResolver.countryNameRu(it) } ?: regionCode
     }
-    val msg = if (autoHopAttempt > 0) {
-      "Проверка узла… ($autoHopAttempt/$autoHopMaxAttempts)"
+    val flag = cleanCode?.let { CountryFlagResolver.codeToFlag(it) }
+    val safeMax = autoHopMaxAttempts.coerceAtLeast(autoHopAttempt.coerceAtLeast(1))
+    val phase = if (isReconnect) "Переподключение..." else "Проверка узла…"
+    val probingText = if (autoHopAttempt > 0) {
+      "$resolvedTargetName ($autoHopAttempt/$safeMax)"
     } else {
-      "Проверка узла…"
+      resolvedTargetName
+    }
+    val msg = if (autoHopAttempt > 0) {
+      "$phase ($autoHopAttempt/$safeMax)"
+    } else {
+      phase
     }
     _state.update {
+      val keepExitIp = it.resolvedCountryCode != null && cleanCode != null && it.resolvedCountryCode == cleanCode
       it.copy(
         connectionState = VpnConnectionState.CONNECTING,
         attemptId = attemptId,
-        phaseLabel = "Проверка узла…",
+        phaseLabel = phase,
+        connectedSinceMillis = null,
+        elapsedSeconds = 0L,
         activeRegionCode = regionCode.ifBlank { it.activeRegionCode },
+        pingMs = null,
         isChannelVerified = false,
         autoHopAttempt = autoHopAttempt,
-        autoHopMaxAttempts = autoHopMaxAttempts,
+        autoHopMaxAttempts = safeMax,
         searchProgress = SearchProgressState(
           targetRegionName = resolvedTargetName,
-          targetCountryCode = cleanCode ?: it.searchProgress.targetCountryCode,
+          targetCountryCode = cleanCode,
           checkedCount = it.probeChecked,
           totalCount = it.probeTotal,
           attemptIndex = autoHopAttempt,
-          attemptTotal = autoHopMaxAttempts,
+          attemptTotal = safeMax,
         ),
+        exitIp = if (keepExitIp) it.exitIp else null,
+        resolvedCountryCode = if (keepExitIp) it.resolvedCountryCode else null,
+        resolvedCountryFlag = if (keepExitIp) it.resolvedCountryFlag else null,
+        activeCountryCode = cleanCode,
+        activeCountryFlag = flag ?: if (cleanCode == null) "🌐" else it.activeCountryFlag,
+        activeRegionName = resolvedTargetName,
+        probingLabel = probingText,
         errorMessage = null,
         statusMessage = msg,
       )
@@ -412,14 +567,21 @@ object TunnelStateHolder {
     countryCode: String? = null,
   ) {
     if (!isActiveGeneration(generation)) return
-    val cleanCode = countryCode?.trim()?.uppercase()?.takeIf { it.length == 2 }
+    val cleanCode = normalizeCountryCode(countryCode)
+    val cleanIp = exitIp?.trim()?.takeIf { it.isNotEmpty() }
     val flag = cleanCode?.let { CountryFlagResolver.codeToFlag(it) }
-    if (cleanCode != null) {
-      setActiveRegionDisplay(flag ?: activeFlagValue, GeoIpResolver.countryNameRu(cleanCode))
-    }
-    markPoolServerVerified(serverId, pingMs, exitIp = exitIp, countryCode = cleanCode)
+    markPoolServerVerified(serverId, pingMs, exitIp = cleanIp, countryCode = cleanCode)
     val now = System.currentTimeMillis()
     _state.update {
+      val countryChanged = cleanCode != null && it.resolvedCountryCode != null && cleanCode != it.resolvedCountryCode
+      val resolvedCode = cleanCode ?: it.resolvedCountryCode ?: it.activeCountryCode
+      val resolvedFlag = flag ?: it.resolvedCountryFlag ?: resolvedCode?.let { c -> CountryFlagResolver.codeToFlag(c) }
+      val resolvedName = resolvedCode?.let { c -> GeoIpResolver.countryNameRu(c) } ?: it.activeRegionName
+      val finalIp = when {
+        cleanIp != null -> cleanIp
+        countryChanged -> null
+        else -> it.exitIp
+      }
       it.copy(
         connectionState = VpnConnectionState.CONNECTED,
         attemptId = generation,
@@ -427,9 +589,13 @@ object TunnelStateHolder {
         connectedSinceMillis = it.connectedSinceMillis ?: now,
         isChannelVerified = true,
         pingMs = pingMs,
-        exitIp = exitIp?.takeIf { ip -> ip.isNotBlank() } ?: it.exitIp,
-        resolvedCountryCode = cleanCode ?: it.resolvedCountryCode,
-        resolvedCountryFlag = flag ?: it.resolvedCountryFlag,
+        exitIp = finalIp,
+        resolvedCountryCode = resolvedCode,
+        resolvedCountryFlag = resolvedFlag,
+        activeCountryCode = resolvedCode,
+        activeCountryFlag = resolvedFlag ?: it.activeCountryFlag,
+        activeRegionName = resolvedName,
+        probingLabel = "",
         errorMessage = null,
         statusMessage = VERIFIED_STATUS_MESSAGE,
       )
@@ -439,7 +605,7 @@ object TunnelStateHolder {
         ChannelVerifiedEvent(
           serverId = serverId,
           pingMs = pingMs,
-          exitIp = exitIp,
+          exitIp = cleanIp,
           generation = generation,
         ),
       )
@@ -448,22 +614,32 @@ object TunnelStateHolder {
 
   fun updateExitIp(exitIp: String, generation: Long) {
     if (!isActiveGeneration(generation)) return
-    _state.update { it.copy(exitIp = exitIp) }
+    val cleanIp = exitIp.trim().takeIf { it.isNotEmpty() } ?: return
+    _state.update { it.copy(exitIp = cleanIp) }
   }
 
   fun updateExitGeo(exitIp: String?, countryCode: String?, attemptId: Long) {
     if (!isActiveAttempt(attemptId)) return
     val cleanIp = exitIp?.trim()?.takeIf { it.isNotEmpty() }
-    val cleanCode = countryCode?.trim()?.uppercase()?.takeIf { it.length == 2 }
+    val cleanCode = normalizeCountryCode(countryCode)
     val flag = cleanCode?.let { CountryFlagResolver.codeToFlag(it) }
-    if (cleanCode != null) {
-      setActiveRegionDisplay(flag ?: activeFlagValue, GeoIpResolver.countryNameRu(cleanCode))
-    }
     _state.update {
+      val countryChanged = cleanCode != null && it.resolvedCountryCode != null && cleanCode != it.resolvedCountryCode
+      val finalIp = when {
+        cleanIp != null -> cleanIp
+        countryChanged -> null
+        else -> it.exitIp
+      }
+      val finalCode = cleanCode ?: it.resolvedCountryCode
+      val finalFlag = flag ?: it.resolvedCountryFlag
+      val finalRegionName = finalCode?.let { c -> GeoIpResolver.countryNameRu(c) } ?: it.activeRegionName
       it.copy(
-        exitIp = cleanIp ?: it.exitIp,
-        resolvedCountryCode = cleanCode ?: it.resolvedCountryCode,
-        resolvedCountryFlag = flag ?: it.resolvedCountryFlag,
+        exitIp = finalIp,
+        resolvedCountryCode = finalCode,
+        resolvedCountryFlag = finalFlag,
+        activeCountryCode = finalCode ?: it.activeCountryCode,
+        activeCountryFlag = finalFlag ?: it.activeCountryFlag,
+        activeRegionName = finalRegionName,
       )
     }
   }
@@ -496,7 +672,15 @@ object TunnelStateHolder {
     fromWatchdog: Boolean = false,
   ) {
     if (!isActiveGeneration(generation)) return
-    setActiveServerDisplay(server)
+    setReconnecting(
+      regionCode = "${server.effectiveCountryFlag} ${server.name}".trim(),
+      autoHopAttempt = attempt,
+      autoHopMaxAttempts = maxAttempts,
+      attemptId = generation,
+      targetCountryCode = server.effectiveCountryCode,
+      targetRegionName = GeoIpResolver.countryNameRu(server.effectiveCountryCode),
+      fromWatchdog = fromWatchdog,
+    )
     _autoHopSwitchedEvents.tryEmit(
       AutoHopSwitchedEvent(
         server = server,
@@ -530,6 +714,8 @@ object TunnelStateHolder {
         elapsedSeconds = 0L,
         socksProxyPort = 0,
         httpProxyPort = 0,
+        bytesSent = 0L,
+        bytesReceived = 0L,
         uploadSpeedBytesPerSec = 0L,
         downloadSpeedBytesPerSec = 0L,
         pingMs = null,
@@ -541,6 +727,7 @@ object TunnelStateHolder {
         exitIp = null,
         resolvedCountryCode = null,
         resolvedCountryFlag = null,
+        probingLabel = "",
         errorMessage = null,
         statusMessage = message,
       )
@@ -554,6 +741,9 @@ object TunnelStateHolder {
         connectionState = VpnConnectionState.ERROR,
         phaseLabel = "Ошибка",
         connectedSinceMillis = null,
+        elapsedSeconds = 0L,
+        bytesSent = 0L,
+        bytesReceived = 0L,
         uploadSpeedBytesPerSec = 0L,
         downloadSpeedBytesPerSec = 0L,
         pingMs = null,
@@ -565,6 +755,7 @@ object TunnelStateHolder {
         exitIp = null,
         resolvedCountryCode = null,
         resolvedCountryFlag = null,
+        probingLabel = "",
         errorMessage = message,
         statusMessage = message,
       )

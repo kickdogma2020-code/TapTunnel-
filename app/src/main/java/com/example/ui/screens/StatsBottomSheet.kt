@@ -109,7 +109,9 @@ fun StatsBottomSheet(
           Text(
             text = buildString {
               append(regionDisplay)
-              tunnelState.resolvedCountryCode?.takeIf { it.isNotBlank() }?.let {
+              val shownCode = tunnelState.resolvedCountryCode?.takeIf { it.isNotBlank() }
+                ?: if (isConnecting) tunnelState.activeCountryCode?.takeIf { it.isNotBlank() } else null
+              shownCode?.let {
                 append(" (")
                 append(it)
                 append(")")

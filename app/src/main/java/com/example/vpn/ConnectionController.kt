@@ -53,6 +53,7 @@ object ConnectionController {
     strictCountryCode: String?,
     isAutoFastest: Boolean,
     excludedServerIds: List<String> = emptyList(),
+    cachedWinners: List<VpnServer> = emptyList(),
     onVpnConsentRequired: (server: VpnServer, attemptId: Long, strictCountry: String?, isAutoFastest: Boolean, excludedIds: List<String>, consentIntent: Intent) -> Unit,
     onWinnerSelected: (VpnServer, Long) -> Unit = { _, _ -> },
     onNodeFailed: (VpnServer) -> Unit = {},
@@ -112,45 +113,131 @@ object ConnectionController {
           return@withLock
         }
 
-        val targetRegionLabel = if (isAutoFastest) "Все страны" else regionLabel
-        TunnelStateHolder.setSearching(
-          regionCode = regionLabel,
-          checked = 0,
-          total = orderedCandidates.size,
-          attemptId = attemptId,
-          targetCountryCode = normalizedStrict,
-          targetRegionName = targetRegionLabel,
-        )
-        syncWidgetAndTile(appCtx)
+        val sessionExcluded = excludedServerIds.toSet() + TunnelStateHolder.getSessionFailedKeys()
+        val eligibleCachedWinners = cachedWinners
+          .filter { SingBoxConfigBuilder.isConfigSupported(it) }
+          .filter { srv ->
+            srv.id !in sessionExcluded &&
+              srv.uniqueConnectionKey !in sessionExcluded &&
+              srv.endpointKey !in sessionExcluded
+          }
+          .distinctBy { it.uniqueConnectionKey }
 
+        val targetRegionLabel = if (isAutoFastest) "Все страны" else regionLabel
         val prober = FastNodeProber(appCtx)
-        val outcome = try {
-          prober.findFirstAliveNode(
-            candidates = orderedCandidates,
+
+        var outcome: FastProbeOutcome? = null
+        if (eligibleCachedWinners.isNotEmpty()) {
+          TunnelStateHolder.addLog(
+            "Проверка ${eligibleCachedWinners.size} сохранённых победителей из «Проверки стран» перед общим сканированием…",
+            LogLevel.INFO,
+            source = LogSource.APP,
             attemptId = attemptId,
-            dnsServer = settings.dnsServer,
-            debugLogging = settings.debugLoggingEnabled,
-            batchSize = FastNodeProber.DEFAULT_BATCH_SIZE,
-            probeTimeoutMs = FastNodeProber.DEFAULT_PROBE_TIMEOUT_MS,
-            geoTimeoutMs = FastNodeProber.DEFAULT_GEO_TIMEOUT_MS,
-            onProgress = { checked, total ->
-              TunnelStateHolder.setSearching(
-                regionCode = regionLabel,
-                checked = checked,
-                total = total,
-                attemptId = attemptId,
-                targetCountryCode = normalizedStrict,
-                targetRegionName = targetRegionLabel,
-              )
-              syncWidgetAndTile(appCtx)
-            },
-            onNodeFailed = { failedServer, _ ->
-              TunnelStateHolder.recordSessionFailedServer(failedServer)
-              onNodeFailed(failedServer)
-            },
           )
-        } catch (_: CancellationException) {
-          return@withLock
+          TunnelStateHolder.setSearching(
+            regionCode = regionLabel,
+            checked = 0,
+            total = eligibleCachedWinners.size,
+            attemptId = attemptId,
+            targetCountryCode = normalizedStrict,
+            targetRegionName = targetRegionLabel,
+          )
+          syncWidgetAndTile(appCtx)
+
+          val cachedOutcome = try {
+            prober.findFirstAliveNode(
+              candidates = eligibleCachedWinners,
+              attemptId = attemptId,
+              dnsServer = settings.dnsServer,
+              debugLogging = settings.debugLoggingEnabled,
+              batchSize = eligibleCachedWinners.size.coerceIn(1, FastNodeProber.DEFAULT_BATCH_SIZE),
+              probeTimeoutMs = FastNodeProber.DEFAULT_PROBE_TIMEOUT_MS,
+              geoTimeoutMs = FastNodeProber.DEFAULT_GEO_TIMEOUT_MS,
+              onProgress = { checked, total ->
+                TunnelStateHolder.setSearching(
+                  regionCode = regionLabel,
+                  checked = checked,
+                  total = total,
+                  attemptId = attemptId,
+                  targetCountryCode = normalizedStrict,
+                  targetRegionName = targetRegionLabel,
+                )
+                syncWidgetAndTile(appCtx)
+              },
+              onNodeFailed = { failedServer, _ ->
+                TunnelStateHolder.recordSessionFailedServer(failedServer)
+                onNodeFailed(failedServer)
+              },
+            )
+          } catch (_: CancellationException) {
+            return@withLock
+          }
+
+          if (!TunnelStateHolder.isActiveAttempt(attemptId)) return@withLock
+          when (cachedOutcome) {
+            is FastProbeOutcome.Found -> {
+              TunnelStateHolder.addLog(
+                "Использован победитель из кэша проверки стран: ${cachedOutcome.winner.server.effectiveCountryCode} ${cachedOutcome.winner.server.host}:${cachedOutcome.winner.server.port}",
+                LogLevel.INFO,
+                source = LogSource.APP,
+                attemptId = attemptId,
+              )
+              outcome = cachedOutcome
+            }
+            is FastProbeOutcome.Cancelled -> return@withLock
+            is FastProbeOutcome.NoAliveNodes -> {
+              TunnelStateHolder.addLog(
+                "Сохранённые победители не ответили — переход к полному поиску (${orderedCandidates.size} узлов)",
+                LogLevel.WARN,
+                source = LogSource.APP,
+                attemptId = attemptId,
+              )
+            }
+          }
+        }
+
+        if (outcome == null) {
+          val triedKeys = eligibleCachedWinners.map { it.uniqueConnectionKey }.toSet()
+          val fallbackPool = orderedCandidates.filterNot { it.uniqueConnectionKey in triedKeys }.ifEmpty { orderedCandidates }
+
+          TunnelStateHolder.setSearching(
+            regionCode = regionLabel,
+            checked = 0,
+            total = fallbackPool.size,
+            attemptId = attemptId,
+            targetCountryCode = normalizedStrict,
+            targetRegionName = targetRegionLabel,
+          )
+          syncWidgetAndTile(appCtx)
+
+          outcome = try {
+            prober.findFirstAliveNode(
+              candidates = fallbackPool,
+              attemptId = attemptId,
+              dnsServer = settings.dnsServer,
+              debugLogging = settings.debugLoggingEnabled,
+              batchSize = FastNodeProber.DEFAULT_BATCH_SIZE,
+              probeTimeoutMs = FastNodeProber.DEFAULT_PROBE_TIMEOUT_MS,
+              geoTimeoutMs = FastNodeProber.DEFAULT_GEO_TIMEOUT_MS,
+              onProgress = { checked, total ->
+                TunnelStateHolder.setSearching(
+                  regionCode = regionLabel,
+                  checked = checked,
+                  total = total,
+                  attemptId = attemptId,
+                  targetCountryCode = normalizedStrict,
+                  targetRegionName = targetRegionLabel,
+                )
+                syncWidgetAndTile(appCtx)
+              },
+              onNodeFailed = { failedServer, _ ->
+                TunnelStateHolder.recordSessionFailedServer(failedServer)
+                onNodeFailed(failedServer)
+              },
+            )
+          } catch (_: CancellationException) {
+            return@withLock
+          }
         }
 
         if (!TunnelStateHolder.isActiveAttempt(attemptId)) return@withLock
@@ -272,6 +359,42 @@ object ConnectionController {
         )
       }
     }
+  }
+
+  /**
+   * Cancels an active search/connect attempt if a tunnel is not currently verified and connected,
+   * bumping `attemptId` so background country checks never collide with an in-flight probe.
+   * Returns `true` if a search/connect attempt was cancelled.
+   */
+  suspend fun cancelActiveSearchIfNotConnected(context: Context): Boolean {
+    val state = TunnelStateHolder.state.value
+    val isConnectedAndVerified = state.connectionState == com.example.model.VpnConnectionState.CONNECTED &&
+      state.isChannelVerified
+    if (isConnectedAndVerified) return false
+
+    val prev = activeJob
+    val hasActiveSearch = prev?.isActive == true ||
+      state.connectionState == com.example.model.VpnConnectionState.CONNECTING
+    if (!hasActiveSearch) return false
+
+    val appCtx = context.applicationContext
+    val cancelAttemptId = TunnelStateHolder.nextAttemptId()
+    prev?.cancel()
+    TunnelStateHolder.addLog(
+      "Активный поиск отменён перед проверкой стран (attemptId #$cancelAttemptId)",
+      LogLevel.INFO,
+      source = LogSource.APP,
+      attemptId = cancelAttemptId,
+      category = TunnelStateHolder.CATEGORY_CANCELLED,
+    )
+    transitionMutex.withLock {
+      TapTunnelVpnService.awaitCleanupIfActive(appCtx)
+      if (TunnelStateHolder.isActiveAttempt(cancelAttemptId)) {
+        TunnelStateHolder.setDisconnected("Поиск отменён — проверка доступности стран…")
+        syncWidgetAndTile(appCtx)
+      }
+    }
+    return true
   }
 
   /**
@@ -416,22 +539,29 @@ object ConnectionController {
       compareBy<VpnServer> { cooldown.sortPenalty(it.uniqueConnectionKey) }
         .thenBy { if (isAutoFastest && it.isConfirmedRuExit) 1 else 0 }
         .thenByDescending { it.verifyState == com.example.servers.model.ServerVerifyState.VERIFIED }
+        .thenBy { it.isSlowSpeed }
         .thenBy { if (isAutoFastest && !AutoHopSelector.isAutoFastestPreferredProtocol(it)) 1 else 0 }
         .thenBy { if (it.isSuspiciousLowPing) 1 else 0 }
-        .thenBy { it.verifiedPingMs ?: it.pingMs ?: Long.MAX_VALUE },
+        .thenBy { it.verifiedPingMs ?: it.pingMs ?: Long.MAX_VALUE }
+        .thenByDescending { it.effectiveSpeedKbps ?: -1L },
     )
   }
 
   private fun syncWidgetAndTile(context: Context) {
     val state = TunnelStateHolder.state.value
+    val activeFlag = state.resolvedCountryFlag?.takeIf { it.isNotBlank() }
+      ?: state.activeCountryFlag.takeIf { it.isNotBlank() }
+      ?: "⚡"
+    val activeLabel = state.resolvedCountryCode?.takeIf { it.isNotBlank() }?.let { GeoIpResolver.countryNameRu(it) }
+      ?: state.activeRegionName.takeIf { it.isNotBlank() }
+      ?: "Самый быстрый"
     val snapshot = WidgetStateStore.fromTunnelState(
       connectionState = state.connectionState,
       isVerified = state.isChannelVerified,
       autoHopAttempt = state.autoHopAttempt,
       autoHopMaxAttempts = state.autoHopMaxAttempts,
-      flag = state.resolvedCountryFlag ?: TunnelStateHolder.activeFlag,
-      countryLabel = state.resolvedCountryCode?.let { GeoIpResolver.countryNameRu(it) }
-        ?: TunnelStateHolder.activeCountryNameRu,
+      flag = activeFlag,
+      countryLabel = activeLabel,
       exitIp = state.exitIp,
       phaseLabel = state.phaseLabel,
       resolvedCountryCode = state.resolvedCountryCode,

@@ -138,9 +138,32 @@ object GeoIpResolver {
     "ME" to "Черногория",
     "RU" to "Россия",
     "CN" to "Китай",
+    "SC" to "Сейшелы",
+    "ZW" to "Зимбабве",
+    "VI" to "Виргинские о-ва (США)",
+    "IO" to "Брит. терр. в Индийском ок.",
+    "CP" to "Остров Клиппертон",
   )
 
   private val russianLocale = Locale("ru")
+
+  private val PRIMARY_VPN_COUNTRY_CODES: Set<String> = setOf(
+    // Europe
+    "DE", "NL", "FI", "GB", "FR", "SE", "CH", "PL", "AT", "IT", "ES", "NO",
+    "CZ", "RO", "LV", "LT", "EE", "IE", "BE", "DK", "HU", "BG", "RS", "PT",
+    "LU", "MD", "SK", "SI", "HR", "GR", "IS", "CY", "UA",
+    // Eurasia & Middle East
+    "TR", "KZ", "GE", "AM", "AZ", "BY", "AE", "IL",
+    // Americas
+    "US", "CA", "MX", "BR", "AR", "CL", "CO",
+    // Asia-Pacific & Africa
+    "JP", "SG", "HK", "KR", "TW", "IN", "AU", "NZ", "VN", "TH", "ID", "MY", "PH", "ZA",
+  )
+
+  fun isPrimaryVpnCountry(countryCode: String?): Boolean {
+    val clean = sanitizeCountryCode(countryCode)
+    return clean in PRIMARY_VPN_COUNTRY_CODES
+  }
 
   fun sanitizeCountryCode(raw: String?): String {
     val upper = raw?.trim()?.uppercase().orEmpty()

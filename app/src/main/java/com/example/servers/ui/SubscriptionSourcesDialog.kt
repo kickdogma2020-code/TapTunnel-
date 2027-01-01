@@ -27,7 +27,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -50,10 +49,8 @@ import com.example.ui.theme.CoralAlert
 @Composable
 fun SubscriptionSourcesDialog(
   customUrls: List<String>,
-  openVpnEnabled: Boolean,
   onAddUrl: (String) -> String?,
   onRemoveUrl: (String) -> Unit,
-  onToggleOpenVpn: (Boolean) -> Unit,
   onDismiss: () -> Unit,
 ) {
   var newUrl by remember { mutableStateOf("") }
@@ -87,33 +84,10 @@ fun SubscriptionSourcesDialog(
         verticalArrangement = Arrangement.spacedBy(12.dp),
       ) {
         Text(
-          text = "Встроенные списки автоматически пробуют зеркала cdn.jsdelivr.net, если GitHub недоступен.",
+          text = "Встроенные списки сначала пробуют raw.githubusercontent.com, при сбое автоматически переключаются на cdn.jsdelivr.net.",
           style = MaterialTheme.typography.bodyMedium,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-            Text(
-              text = "VPN Gate (OpenVPN CSV)",
-              style = MaterialTheme.typography.titleMedium,
-            )
-            Text(
-              text = "Официальный фид vpngate.net/api/iphone/",
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-          }
-          Switch(
-            checked = openVpnEnabled,
-            onCheckedChange = onToggleOpenVpn,
-            modifier = Modifier.testTag("toggle_vpngate_switch"),
-          )
-        }
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
 
@@ -227,7 +201,7 @@ fun SubscriptionSourcesDialog(
                   color = MaterialTheme.colorScheme.onSurface,
                 )
                 Text(
-                  text = "GitHub + зеркало jsDelivr",
+                  text = "raw.githubusercontent.com + fallback jsDelivr",
                   style = MaterialTheme.typography.labelSmall,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

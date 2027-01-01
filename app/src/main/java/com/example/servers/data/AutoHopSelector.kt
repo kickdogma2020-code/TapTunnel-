@@ -53,10 +53,12 @@ object AutoHopSelector {
   val countryStableComparator: Comparator<VpnServer> =
     compareByDescending<VpnServer> { it.verifyState == ServerVerifyState.VERIFIED && !it.isConfirmedRuExit }
       .thenBy { it.isConfirmedRuExit }
+      .thenBy { it.isSlowSpeed }
       .thenBy {
         if (it.verifyState == ServerVerifyState.VERIFIED) it.verifiedPingMs ?: Long.MAX_VALUE
         else Long.MAX_VALUE
       }
+      .thenByDescending { it.effectiveSpeedKbps ?: -1L }
       .thenBy { it.isSuspiciousLowPing }
       .thenBy { protocolRank(it) }
       .thenBy { it.pingMs ?: Long.MAX_VALUE }
@@ -87,11 +89,13 @@ object AutoHopSelector {
     val comparator = compareBy<VpnServer> { cooldownPenalty(it) }
       .thenBy { isAutoFastest && it.isConfirmedRuExit }
       .thenByDescending { it.verifyState == ServerVerifyState.VERIFIED && !it.isConfirmedRuExit }
+      .thenBy { it.isSlowSpeed }
       .thenBy { it.isSuspiciousLowPing }
       .thenByDescending { it.isReality }
       .thenByDescending { it.protocol == VpnProtocol.HYSTERIA2 }
       .thenBy { ConfigParser.isPlainWsTls(it) }
       .thenBy { it.verifiedPingMs ?: it.pingMs ?: Long.MAX_VALUE }
+      .thenByDescending { it.effectiveSpeedKbps ?: -1L }
 
     return cleanPool.sortedWith(comparator).firstOrNull()
   }

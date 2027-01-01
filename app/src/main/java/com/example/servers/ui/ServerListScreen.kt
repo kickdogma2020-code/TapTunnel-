@@ -109,10 +109,8 @@ fun ServerListScreen(
   if (showSourcesDialog) {
     SubscriptionSourcesDialog(
       customUrls = uiState.customSubscriptionUrls,
-      openVpnEnabled = uiState.openVpnEnabled,
       onAddUrl = onAddSubscriptionUrl,
       onRemoveUrl = onRemoveSubscriptionUrl,
-      onToggleOpenVpn = onToggleOpenVpn,
       onDismiss = { showSourcesDialog = false },
     )
   }

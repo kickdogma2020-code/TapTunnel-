@@ -105,16 +105,20 @@ fun HomeScreen(
     tunnelState.connectionState == VpnConnectionState.CONNECTING
 
   val search = tunnelState.searchProgress
+  val isReconnecting = isConnecting && tunnelState.phaseLabel.startsWith("Переподключение")
   val isSearchingAllCountries = isConnecting &&
     tunnelState.phaseLabel.startsWith("Поиск") &&
-    search.targetCountryCode.isNullOrBlank()
-  val activeProbeCountryCode = search.targetCountryCode?.takeIf { it.isNotBlank() }
+    search.targetCountryCode.isNullOrBlank() &&
+    tunnelState.activeCountryCode.isNullOrBlank()
+  val activeProbeCountryCode = (tunnelState.activeCountryCode ?: search.targetCountryCode)
+    ?.takeIf { it.isNotBlank() }
 
   val resolvedCountryCode = when {
     isConnected && !tunnelState.resolvedCountryCode.isNullOrBlank() -> tunnelState.resolvedCountryCode
-    isConnecting && activeProbeCountryCode != null -> activeProbeCountryCode
+    isConnected && !tunnelState.activeCountryCode.isNullOrBlank() -> tunnelState.activeCountryCode
+    isConnected && selectedServer != null -> selectedServer.effectiveCountryCode
     isConnecting && isSearchingAllCountries -> null
-    isConnecting && !tunnelState.resolvedCountryCode.isNullOrBlank() -> tunnelState.resolvedCountryCode
+    isConnecting && activeProbeCountryCode != null -> activeProbeCountryCode
     !isAutoFastestSelected -> selectedCountryCode?.takeIf { it.isNotBlank() } ?: selectedServer?.effectiveCountryCode
     else -> null
   }
@@ -122,7 +126,10 @@ fun HomeScreen(
 
   val regionFlag = when {
     isConnected && !tunnelState.resolvedCountryFlag.isNullOrBlank() -> tunnelState.resolvedCountryFlag
+    isConnected && tunnelState.activeCountryFlag.isNotBlank() -> tunnelState.activeCountryFlag
+    isConnected && selectedServer != null -> selectedServer.effectiveCountryFlag
     isSearchingAllCountries -> "🌐"
+    isConnecting && tunnelState.activeCountryFlag.isNotBlank() -> tunnelState.activeCountryFlag
     isConnecting && activeProbeCountryCode != null -> GeoIpResolver.flagEmoji(activeProbeCountryCode)
     isAutoFastestSelected && !isConnected -> "🌐"
     selectedServer != null && !isAutoFastestSelected -> selectedServer.effectiveCountryFlag
@@ -130,11 +137,27 @@ fun HomeScreen(
     else -> selectedRegion.flagEmoji
   }
 
+  val hasActualActiveCountry = isConnected || (
+    isConnecting && !isSearchingAllCountries && (
+      activeProbeCountryCode != null ||
+        (tunnelState.activeRegionName.isNotBlank() &&
+          !tunnelState.activeRegionName.contains("Самый быстрый", ignoreCase = true))
+      )
+    )
+
   val regionTitle = when {
     isConnected && !tunnelState.resolvedCountryCode.isNullOrBlank() ->
       GeoIpResolver.countryNameRu(tunnelState.resolvedCountryCode)
+    isConnected && !tunnelState.activeCountryCode.isNullOrBlank() ->
+      GeoIpResolver.countryNameRu(tunnelState.activeCountryCode)
+    isConnected && tunnelState.activeRegionName.isNotBlank() &&
+      !tunnelState.activeRegionName.contains("Самый быстрый", ignoreCase = true) ->
+      tunnelState.activeRegionName
+    isConnected && selectedServer != null ->
+      GeoIpResolver.countryNameRu(selectedServer.effectiveCountryCode)
     isSearchingAllCountries -> "Поиск по всем странам…"
     isConnecting && activeProbeCountryCode != null -> GeoIpResolver.countryNameRu(activeProbeCountryCode)
+    isConnecting && tunnelState.activeRegionName.isNotBlank() -> tunnelState.activeRegionName
     isAutoFastestSelected && !isConnected -> "Самый быстрый регион"
     selectedServer != null && !isAutoFastestSelected -> GeoIpResolver.countryNameRu(selectedServer.effectiveCountryCode)
     resolvedCountryCode != null -> GeoIpResolver.countryNameRu(resolvedCountryCode)
@@ -142,8 +165,7 @@ fun HomeScreen(
   }
 
   val regionPingMs = when {
-    isConnecting && isSearchingAllCountries -> null
-    isConnecting && activeProbeCountryCode != null -> null
+    isConnecting -> null
     isConnected -> tunnelState.pingMs
     !isAutoFastestSelected -> selectedServer?.verifiedPingMs ?: selectedServer?.pingMs
     else -> null
@@ -153,6 +175,11 @@ fun HomeScreen(
     append(regionFlag)
     append(" ")
     append(regionTitle)
+    if (isAutoFastestSelected && hasActualActiveCountry &&
+      !regionTitle.contains("Самый быстрый", ignoreCase = true)
+    ) {
+      append(" (Авто)")
+    }
     if (selectedServer != null && !isAutoFastestSelected && !isActive && selectedServerNumber > 1) {
       append(" #$selectedServerNumber")
     }
@@ -165,6 +192,7 @@ fun HomeScreen(
 
   val headlineText = when {
     isDisconnecting -> "Отключение..."
+    isReconnecting -> "Переподключение..."
     isConnecting -> tunnelState.phaseLabel.ifBlank { "Подключение..." }
     isConnected -> "Вы подключены"
     else -> "Запустите соединение"
@@ -173,18 +201,29 @@ fun HomeScreen(
   val subtitleText = when {
     !tunnelState.errorMessage.isNullOrBlank() -> tunnelState.errorMessage
     isConnected && !tunnelState.exitIp.isNullOrBlank() -> {
-      val geoSuffix = tunnelState.resolvedCountryCode?.let { " ($it)" }.orEmpty()
+      val geoSuffix = (tunnelState.resolvedCountryCode ?: tunnelState.activeCountryCode)?.let { " ($it)" }.orEmpty()
       val pingSuffix = tunnelState.pingMs?.let { " • $it мс" }.orEmpty()
       "Выход: ${tunnelState.exitIp}$geoSuffix$pingSuffix"
     }
     isConnected -> "Канал проверен • Интернет работает"
+    isReconnecting -> {
+      val attemptIdx = tunnelState.autoHopAttempt
+      val attemptTot = tunnelState.autoHopMaxAttempts
+      val targetInPhrase = activeProbeCountryCode?.let { GeoIpResolver.countryInPhraseRu(it) }
+      when {
+        attemptIdx > 0 && targetInPhrase != null ->
+          "Переподключение $targetInPhrase ($attemptIdx/$attemptTot)…"
+        attemptIdx > 0 ->
+          "Переподключение ($attemptIdx/$attemptTot)…"
+        else -> "Подбор резервного узла…"
+      }
+    }
     isConnecting -> {
       val attemptIdx = if (search.attemptIndex > 0) search.attemptIndex else tunnelState.autoHopAttempt
       val attemptTot = if (search.attemptTotal > 0) search.attemptTotal else tunnelState.autoHopMaxAttempts
       val checked = if (search.totalCount > 0) search.checkedCount else tunnelState.probeChecked
       val total = if (search.totalCount > 0) search.totalCount else tunnelState.probeTotal
       val targetInPhrase = activeProbeCountryCode?.let { GeoIpResolver.countryInPhraseRu(it) }
-        ?: selectedCountryCode?.takeIf { !isAutoFastestSelected && it.isNotBlank() }?.let { GeoIpResolver.countryInPhraseRu(it) }
       when {
         total > 0 && tunnelState.phaseLabel.startsWith("Поиск") ->
           if (targetInPhrase != null) {
@@ -206,6 +245,7 @@ fun HomeScreen(
   val subtitleColor = when {
     !tunnelState.errorMessage.isNullOrBlank() -> CoralAlert
     isConnected -> EmeraldSignal.copy(alpha = 0.9f)
+    isReconnecting -> AmberPulse.copy(alpha = 0.92f)
     else -> MaterialTheme.colorScheme.onSurfaceVariant
   }
 
@@ -591,17 +631,20 @@ private fun BottomControlPill(
   ) {
     Row(
       modifier = Modifier
-        .padding(horizontal = 8.dp, vertical = 6.dp),
+        .fillMaxWidth()
+        .padding(horizontal = 6.dp, vertical = 4.dp),
       verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+      horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
       BottomActionChip(
         icon = Icons.Rounded.Refresh,
-        label = "Следующий",
+        label = "Дальше",
         contentDescription = "Следующий узел",
         enabled = canSwitchNext,
         onClick = onNextServer,
-        modifier = Modifier.testTag("next_server_button"),
+        modifier = Modifier
+          .weight(1f)
+          .testTag("next_server_button"),
       )
       BottomActionChip(
         icon = Icons.Rounded.BarChart,
@@ -609,7 +652,9 @@ private fun BottomControlPill(
         contentDescription = "Статистика",
         enabled = true,
         onClick = onOpenStats,
-        modifier = Modifier.testTag("stats_sheet_button"),
+        modifier = Modifier
+          .weight(1f)
+          .testTag("stats_sheet_button"),
       )
       BottomActionChip(
         icon = Icons.Rounded.Settings,
@@ -617,7 +662,9 @@ private fun BottomControlPill(
         contentDescription = "Настройки",
         enabled = true,
         onClick = onOpenSettings,
-        modifier = Modifier.testTag("settings_button"),
+        modifier = Modifier
+          .weight(1f)
+          .testTag("settings_button"),
       )
     }
   }
@@ -645,27 +692,30 @@ private fun BottomActionChip(
     shape = RoundedCornerShape(22.dp),
     color = Color.Transparent,
   ) {
-    Row(
-      modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(6.dp),
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 4.dp, vertical = 8.dp),
+      horizontalAlignment = Alignment.CenterHorizontally,
+      verticalArrangement = Arrangement.spacedBy(3.dp),
     ) {
       Icon(
         imageVector = icon,
         contentDescription = contentDescription,
         tint = contentTint,
-        modifier = Modifier.size(18.dp),
+        modifier = Modifier.size(20.dp),
       )
       Text(
         text = label,
-        style = MaterialTheme.typography.labelLarge.copy(
+        style = MaterialTheme.typography.labelSmall.copy(
           fontWeight = FontWeight.Medium,
-          fontSize = 13.sp,
+          fontSize = 11.sp,
+          lineHeight = 13.sp,
         ),
         color = contentTint,
+        textAlign = TextAlign.Center,
         maxLines = 1,
         softWrap = false,
-        overflow = TextOverflow.Ellipsis,
       )
     }
   }

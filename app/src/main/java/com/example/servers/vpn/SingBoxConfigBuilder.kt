@@ -277,7 +277,8 @@ object SingBoxConfigBuilder {
     val config = buildJsonObject {
       putJsonObject("log") {
         put("disabled", false)
-        put("level", "error")
+        put("level", "warn")
+        put("timestamp", true)
       }
       putJsonObject("experimental") {
         putJsonObject("cache_file") {

@@ -69,9 +69,9 @@ fun ConfigScreen(
   }
   val connectionSummary = "DNS ${settings.dnsServer} • MTU ${settings.mtu} • ${settings.tunStack}"
   val logsSummary = if (logsCount > 0) {
-    "Диагностика sing-box и tun0 • $logsCount записей"
+    "Логи sing-box и tun0 • $logsCount записей"
   } else {
-    "Диагностика ядра sing-box (libbox) и tun0"
+    "Логи ядра sing-box (libbox) и tun0"
   }
 
   Box(
@@ -149,7 +149,7 @@ fun ConfigScreen(
           SettingsMenuRow(
             icon = Icons.Rounded.Terminal,
             iconTint = MaterialTheme.colorScheme.onSurfaceVariant,
-            title = "Журнал диагностики",
+            title = "Диагностика",
             subtitle = logsSummary,
             testTag = "settings_logs_row",
             onClick = onOpenLogs,
