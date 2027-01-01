@@ -102,6 +102,7 @@ class FastNodeProber(private val context: Context) {
     const val SPEED_TEST_TARGET_BYTES = 131_072
     const val SPEED_TEST_TIMEOUT_MS = 2_800L
     const val MIN_FAST_SPEED_KBPS = VpnServer.MIN_FAST_SPEED_KBPS
+    const val MAX_QUALIFIED_PING_MS = 300L
     const val DEFAULT_PER_COUNTRY_LIMIT = 8
     const val IP_INFO_URL = "https://ipinfo.io/json"
     const val IP_API_URL = "http://ip-api.com/json/?fields=status,countryCode,query"
@@ -114,7 +115,11 @@ class FastNodeProber(private val context: Context) {
 
     private val probeServerMutex = Mutex()
     private val jsonParser = Json { ignoreUnknownKeys = true }
- private val sharedSpeedTestBaseClient = OkHttpClient.Builder().retryOnConnectionFailure(false).followRedirects(true).build()
+    private val sharedBaseOkHttpClient: OkHttpClient by lazy {
+      OkHttpClient.Builder()
+        .retryOnConnectionFailure(false)
+        .build()
+    }
 
     fun currentNetworkType(context: Context): String {
       val cm = context.applicationContext.getSystemService(ConnectivityManager::class.java) ?: return "OTHER"
@@ -139,6 +144,7 @@ class FastNodeProber(private val context: Context) {
       localProxyPort: Int,
       targetBytes: Int = SPEED_TEST_TARGET_BYTES,
       timeoutMs: Long = SPEED_TEST_TIMEOUT_MS,
+      baseClient: OkHttpClient = sharedBaseOkHttpClient,
     ): Long? {
       val safeTimeout = timeoutMs.coerceIn(1_200L, 4_000L)
       val safeTarget = targetBytes.coerceIn(65_536, 262_144)
@@ -149,7 +155,7 @@ class FastNodeProber(private val context: Context) {
         val remainingMs = (overallDeadlineNanos - System.nanoTime()) / 1_000_000L
         if (remainingMs < 700L) break
         val attemptTimeout = remainingMs.coerceAtMost(2_400L)
-        val client = sharedSpeedTestBaseClient.newBuilder()
+        val client = baseClient.newBuilder()
           .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", localProxyPort)))
           .connectTimeout(attemptTimeout, TimeUnit.MILLISECONDS)
           .readTimeout(attemptTimeout, TimeUnit.MILLISECONDS)
@@ -331,7 +337,7 @@ class FastNodeProber(private val context: Context) {
     }
 
     fun fetchDirectGeo(timeoutMs: Long = 3_500L): ExitGeoInfo {
-      val client = sharedSpeedTestBaseClient.newBuilder()
+      val client = sharedBaseOkHttpClient.newBuilder()
         .retryOnConnectionFailure(false)
         .followRedirects(true)
         .build()
@@ -342,7 +348,7 @@ class FastNodeProber(private val context: Context) {
       localProxyPort: Int,
       timeoutMs: Long = DEFAULT_GEO_TIMEOUT_MS,
     ): ExitGeoInfo {
-      val client = sharedSpeedTestBaseClient.newBuilder()
+      val client = sharedBaseOkHttpClient.newBuilder()
         .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", localProxyPort)))
         .retryOnConnectionFailure(false)
         .followRedirects(true)
@@ -377,6 +383,7 @@ class FastNodeProber(private val context: Context) {
     val totalCount = candidates.size
     var checkedCount = 0
     var lastError: String? = null
+    var bestDeferredFallback: FastProbeWinner? = null
 
     val batches = candidates.chunked(safeBatchSize)
     for ((batchIndex, rawBatch) in batches.withIndex()) {
@@ -448,6 +455,7 @@ class FastNodeProber(private val context: Context) {
         attemptId = attemptId,
       )
 
+      val hasRemainingBatches = batchIndex < batches.lastIndex
       val batchResult = probeSingleBatch(
         validTargets = validTargets,
         attemptId = attemptId,
@@ -457,32 +465,52 @@ class FastNodeProber(private val context: Context) {
         realityRecordFragment = realityRecordFragment,
         probeTimeoutMs = probeTimeoutMs,
         geoTimeoutMs = geoTimeoutMs,
+        hasRemainingBatches = hasRemainingBatches,
       )
 
       when (batchResult) {
         is BatchProbeResult.Winner -> {
           val checkedAtWin = (checkedCount + validTargets.size).coerceAtMost(totalCount)
-          val winnerServer = batchResult.server.copy(
-            isAvailable = true,
-            verifyState = ServerVerifyState.VERIFIED,
-            verifiedPingMs = batchResult.latencyMs,
-            downloadKbps = batchResult.speedKbps ?: batchResult.server.downloadKbps,
-            downloadMbps = batchResult.speedKbps?.let { it * 8.0 / 1000.0 } ?: batchResult.server.downloadMbps,
-            resolvedExitIp = batchResult.exitGeo.exitIp ?: batchResult.server.resolvedExitIp,
-            resolvedCountryCode = batchResult.exitGeo.countryCode ?: batchResult.server.resolvedCountryCode,
+          val candidateWinner = buildProbeWinner(
+            server = batchResult.server,
+            latencyMs = batchResult.latencyMs,
+            exitGeo = batchResult.exitGeo,
+            speedKbps = batchResult.speedKbps,
+            checkedCount = checkedAtWin,
+            totalCount = totalCount,
           )
-          NodeCooldownStore.instance().recordSuccess(winnerServer.uniqueConnectionKey)
+          val chosenWinner = if (!isWinnerQualifiedFast(candidateWinner) &&
+            bestDeferredFallback != null &&
+            isBetterWinner(bestDeferredFallback, candidateWinner)
+          ) {
+            bestDeferredFallback.copy(checkedCount = checkedAtWin, totalCount = totalCount)
+          } else {
+            candidateWinner
+          }
+          NodeCooldownStore.instance().recordSuccess(chosenWinner.server.uniqueConnectionKey)
           onProgress(checkedAtWin, totalCount)
-          return@withContext FastProbeOutcome.Found(
-            FastProbeWinner(
-              server = winnerServer,
-              latencyMs = batchResult.latencyMs,
-              exitGeo = batchResult.exitGeo,
-              checkedCount = checkedAtWin,
-              totalCount = totalCount,
-              speedKbps = batchResult.speedKbps,
-            ),
+          return@withContext FastProbeOutcome.Found(chosenWinner)
+        }
+        is BatchProbeResult.DeferredFallback -> {
+          checkedCount = (checkedCount + validTargets.size).coerceAtMost(totalCount)
+          val candidateFallback = buildProbeWinner(
+            server = batchResult.server,
+            latencyMs = batchResult.latencyMs,
+            exitGeo = batchResult.exitGeo,
+            speedKbps = batchResult.speedKbps,
+            checkedCount = checkedCount,
+            totalCount = totalCount,
           )
+          if (isBetterWinner(candidateFallback, bestDeferredFallback)) {
+            bestDeferredFallback = candidateFallback
+          }
+          for ((srv, _) in validTargets) {
+            if (srv.id != batchResult.server.id) {
+              NodeCooldownStore.instance().recordFailure(srv.uniqueConnectionKey)
+              onNodeFailed(srv, "Не опередил порог отбора")
+            }
+          }
+          onProgress(checkedCount, totalCount)
         }
         BatchProbeResult.Cancelled -> return@withContext FastProbeOutcome.Cancelled
         is BatchProbeResult.Failed -> {
@@ -497,11 +525,71 @@ class FastNodeProber(private val context: Context) {
       }
     }
 
+    if (bestDeferredFallback != null) {
+      val fallbackWinner = bestDeferredFallback.copy(checkedCount = checkedCount, totalCount = totalCount)
+      NodeCooldownStore.instance().recordSuccess(fallbackWinner.server.uniqueConnectionKey)
+      TunnelStateHolder.addLog(
+        "Быстрых узлов (<=${MAX_QUALIFIED_PING_MS} мс и >=${MIN_FAST_SPEED_KBPS} КБ/с) не найдено — выбран резервный: ${fallbackWinner.server.protocol.shortTag} ${fallbackWinner.server.host}:${fallbackWinner.server.port} (${fallbackWinner.latencyMs} мс • ${formatSpeedSuffix(fallbackWinner.speedKbps)})",
+        LogLevel.INFO,
+        source = LogSource.APP,
+        attemptId = attemptId,
+      )
+      return@withContext FastProbeOutcome.Found(fallbackWinner)
+    }
+
     FastProbeOutcome.NoAliveNodes(
       checkedCount = checkedCount,
       totalCount = totalCount,
       lastError = lastError,
     )
+  }
+
+  private fun buildProbeWinner(
+    server: VpnServer,
+    latencyMs: Long,
+    exitGeo: ExitGeoInfo,
+    speedKbps: Long?,
+    checkedCount: Int,
+    totalCount: Int,
+  ): FastProbeWinner {
+    val updatedServer = server.copy(
+      isAvailable = true,
+      verifyState = ServerVerifyState.VERIFIED,
+      verifiedPingMs = latencyMs,
+      downloadKbps = speedKbps ?: server.downloadKbps,
+      downloadMbps = speedKbps?.let { it * 8.0 / 1000.0 } ?: server.downloadMbps,
+      resolvedExitIp = exitGeo.exitIp ?: server.resolvedExitIp,
+      resolvedCountryCode = exitGeo.countryCode ?: server.resolvedCountryCode,
+    )
+    return FastProbeWinner(
+      server = updatedServer,
+      latencyMs = latencyMs,
+      exitGeo = exitGeo,
+      checkedCount = checkedCount,
+      totalCount = totalCount,
+      speedKbps = speedKbps,
+    )
+  }
+
+  private fun isWinnerQualifiedFast(winner: FastProbeWinner): Boolean =
+    winner.speedKbps != null &&
+      winner.speedKbps >= MIN_FAST_SPEED_KBPS &&
+      winner.latencyMs <= MAX_QUALIFIED_PING_MS
+
+  private fun isBetterWinner(candidate: FastProbeWinner, existing: FastProbeWinner?): Boolean {
+    if (existing == null) return true
+    val candQualified = isWinnerQualifiedFast(candidate)
+    val existQualified = isWinnerQualifiedFast(existing)
+    if (candQualified != existQualified) return candQualified
+    val candFast = candidate.speedKbps != null && candidate.speedKbps >= MIN_FAST_SPEED_KBPS
+    val existFast = existing.speedKbps != null && existing.speedKbps >= MIN_FAST_SPEED_KBPS
+    if (candFast != existFast) return candFast
+    val candSpeed = candidate.speedKbps ?: -1L
+    val existSpeed = existing.speedKbps ?: -1L
+    if (candSpeed != existSpeed && (candidate.speedKbps != null || existing.speedKbps != null)) {
+      return candSpeed > existSpeed
+    }
+    return candidate.latencyMs < existing.latencyMs
   }
 
   private data class ProbeHit(
@@ -511,10 +599,12 @@ class FastNodeProber(private val context: Context) {
     val speedKbps: Long?,
   ) {
     val isFast: Boolean get() = speedKbps != null && speedKbps >= MIN_FAST_SPEED_KBPS
+    val isQualifiedFast: Boolean get() = isFast && latencyMs <= MAX_QUALIFIED_PING_MS
   }
 
   private fun isBetterHit(candidate: ProbeHit, existing: ProbeHit?): Boolean {
     if (existing == null) return true
+    if (candidate.isQualifiedFast != existing.isQualifiedFast) return candidate.isQualifiedFast
     if (candidate.isFast != existing.isFast) return candidate.isFast
     val candSpeed = candidate.speedKbps ?: -1L
     val existSpeed = existing.speedKbps ?: -1L
@@ -674,7 +764,7 @@ class FastNodeProber(private val context: Context) {
             return@withLock
           }
 
-          val baseClient = OkHttpClient.Builder()
+          val baseClient = sharedBaseOkHttpClient.newBuilder()
             .connectTimeout(safeTimeout, TimeUnit.MILLISECONDS)
             .readTimeout(safeTimeout, TimeUnit.MILLISECONDS)
             .callTimeout(safeTimeout, TimeUnit.MILLISECONDS)
@@ -695,7 +785,7 @@ class FastNodeProber(private val context: Context) {
                     return@async
                   }
                   if (isCancelled() || code in fastCountriesInBatch) return@async
-                  val speedKbps = miniSpeedTestThroughSocks(port, timeoutMs = 2_200L)
+                  val speedKbps = miniSpeedTestThroughSocks(port, timeoutMs = 2_200L, baseClient = baseClient)
                   onNodeOutcome(srv, true)
                   val hit = ProbeHit(srv, port, latency, speedKbps)
                   synchronized(batchHits) {
@@ -779,6 +869,12 @@ class FastNodeProber(private val context: Context) {
       val exitGeo: ExitGeoInfo,
       val speedKbps: Long? = null,
     ) : BatchProbeResult
+    data class DeferredFallback(
+      val server: VpnServer,
+      val latencyMs: Long,
+      val exitGeo: ExitGeoInfo,
+      val speedKbps: Long? = null,
+    ) : BatchProbeResult
     data class Failed(val errorDetail: String?) : BatchProbeResult
     data object Cancelled : BatchProbeResult
   }
@@ -792,6 +888,7 @@ class FastNodeProber(private val context: Context) {
     realityRecordFragment: Boolean,
     probeTimeoutMs: Long,
     geoTimeoutMs: Long,
+    hasRemainingBatches: Boolean = false,
   ): BatchProbeResult {
     val batchConfigJson = SingBoxConfigBuilder.buildBatchSocksProbeConfigJson(
       targets = validTargets,
@@ -884,7 +981,7 @@ class FastNodeProber(private val context: Context) {
         val winnerDeferred = CompletableDeferred<ProbeHit?>()
         val lastProbeErr = AtomicReference<String?>(null)
 
-        val baseClient = OkHttpClient.Builder()
+        val baseClient = sharedBaseOkHttpClient.newBuilder()
           .connectTimeout(safeTimeout, TimeUnit.MILLISECONDS)
           .readTimeout(safeTimeout, TimeUnit.MILLISECONDS)
           .callTimeout(safeTimeout, TimeUnit.MILLISECONDS)
@@ -904,10 +1001,10 @@ class FastNodeProber(private val context: Context) {
                 val latency = res.first
                 if (latency != null) {
                   if (!TunnelStateHolder.isActiveAttempt(attemptId) || fastWinnerRef.get() != null) return@async
-                  val speedKbps = miniSpeedTestThroughSocks(port, timeoutMs = 2_400L)
+                  val speedKbps = miniSpeedTestThroughSocks(port, timeoutMs = 2_400L, baseClient = baseClient)
                   if (!TunnelStateHolder.isActiveAttempt(attemptId)) return@async
                   val hit = ProbeHit(server, port, latency, speedKbps)
-                  if (hit.isFast) {
+                  if (hit.isQualifiedFast) {
                     if (fastWinnerRef.compareAndSet(null, hit)) {
                       winnerDeferred.complete(hit)
                       batchScopeCtx.cancelChildren()
@@ -943,10 +1040,11 @@ class FastNodeProber(private val context: Context) {
           return@withLock BatchProbeResult.Cancelled
         }
 
-        val winner = fastWinnerRef.get() ?: slowFallbackRef.get()
-        if (winner != null) {
+        val fastWinner = fastWinnerRef.get()
+        val fallbackHit = slowFallbackRef.get()
+        if (fastWinner != null) {
           val geo = withTimeoutOrNull(geoTimeoutMs + 300L) {
-            fetchExitGeoThroughSocks(winner.port, geoTimeoutMs)
+            fetchExitGeoThroughSocks(fastWinner.port, geoTimeoutMs)
           } ?: ExitGeoInfo()
           val geoText = buildString {
             if (!geo.countryCode.isNullOrBlank()) append("страна=${geo.countryCode}")
@@ -955,14 +1053,44 @@ class FastNodeProber(private val context: Context) {
               append("ip=${geo.exitIp}")
             }
           }.ifBlank { "GeoIP недоступен" }
-          val speedText = formatSpeedSuffix(winner.speedKbps)
+          val speedText = formatSpeedSuffix(fastWinner.speedKbps)
           TunnelStateHolder.addLog(
-            "Найден живой узел: ${winner.server.protocol.shortTag} ${winner.server.host}:${winner.server.port} (${winner.latencyMs} мс • $speedText, $geoText)",
+            "Найден живой узел: ${fastWinner.server.protocol.shortTag} ${fastWinner.server.host}:${fastWinner.server.port} (${fastWinner.latencyMs} мс • $speedText, $geoText)",
             LogLevel.INFO,
             source = LogSource.APP,
             attemptId = attemptId,
           )
-          BatchProbeResult.Winner(winner.server, winner.latencyMs, geo, winner.speedKbps)
+          BatchProbeResult.Winner(fastWinner.server, fastWinner.latencyMs, geo, fastWinner.speedKbps)
+        } else if (fallbackHit != null && hasRemainingBatches) {
+          val geo = withTimeoutOrNull(minOf(geoTimeoutMs, 1_800L) + 200L) {
+            fetchExitGeoThroughSocks(fallbackHit.port, minOf(geoTimeoutMs, 1_800L))
+          } ?: ExitGeoInfo()
+          TunnelStateHolder.addLog(
+            "Пачка дала только резервный узел ${fallbackHit.server.protocol.shortTag} ${fallbackHit.server.host}:${fallbackHit.server.port} (${fallbackHit.latencyMs} мс • ${formatSpeedSuffix(fallbackHit.speedKbps)}) — продолжаем поиск (<=${MAX_QUALIFIED_PING_MS} мс, >=${MIN_FAST_SPEED_KBPS} КБ/с)…",
+            LogLevel.INFO,
+            source = LogSource.APP,
+            attemptId = attemptId,
+          )
+          BatchProbeResult.DeferredFallback(fallbackHit.server, fallbackHit.latencyMs, geo, fallbackHit.speedKbps)
+        } else if (fallbackHit != null) {
+          val geo = withTimeoutOrNull(geoTimeoutMs + 300L) {
+            fetchExitGeoThroughSocks(fallbackHit.port, geoTimeoutMs)
+          } ?: ExitGeoInfo()
+          val geoText = buildString {
+            if (!geo.countryCode.isNullOrBlank()) append("страна=${geo.countryCode}")
+            if (!geo.exitIp.isNullOrBlank()) {
+              if (isNotEmpty()) append(", ")
+              append("ip=${geo.exitIp}")
+            }
+          }.ifBlank { "GeoIP недоступен" }
+          val speedText = formatSpeedSuffix(fallbackHit.speedKbps)
+          TunnelStateHolder.addLog(
+            "Найден резервный узел: ${fallbackHit.server.protocol.shortTag} ${fallbackHit.server.host}:${fallbackHit.server.port} (${fallbackHit.latencyMs} мс • $speedText, $geoText)",
+            LogLevel.INFO,
+            source = LogSource.APP,
+            attemptId = attemptId,
+          )
+          BatchProbeResult.Winner(fallbackHit.server, fallbackHit.latencyMs, geo, fallbackHit.speedKbps)
         } else {
           val rawCore = adapter.lastErrorMessage?.takeIf { it.isNotBlank() }
           val rawProbe = lastProbeErr.get()?.takeIf { it.isNotBlank() }

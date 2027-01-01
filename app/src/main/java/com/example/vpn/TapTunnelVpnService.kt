@@ -21,6 +21,7 @@ import com.example.model.LogLevel
 import com.example.model.LogSource
 import com.example.model.TunnelSettings
 import com.example.servers.data.AutoHopSelector
+import com.example.servers.data.ExitGeoInfo
 import com.example.servers.data.FastNodeProber
 import com.example.servers.data.GeoIpResolver
 import com.example.servers.data.NodeCooldownStore
@@ -216,6 +217,11 @@ class TapTunnelVpnService : VpnService() {
   @Volatile private var currentIsAutoFastest: Boolean = true
   private val triedHopServerIds: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
   private val isStopping = AtomicBoolean(false)
+  private val sharedProbeClient: OkHttpClient by lazy {
+    OkHttpClient.Builder()
+      .retryOnConnectionFailure(false)
+      .build()
+  }
 
   private var connectJob: Job? = null
   private var probeJob: Job? = null
@@ -604,6 +610,7 @@ class TapTunnelVpnService : VpnService() {
     generation: Long,
     isReconnect: Boolean = false,
     usedRecordFragmentRetry: Boolean = false,
+    usedTcpDnsFallbackRetry: Boolean = false,
   ) {
     val startOutcome = serviceMutex.withLock {
       if (!TunnelStateHolder.isActiveAttempt(generation)) return@withLock false
@@ -843,6 +850,7 @@ class TapTunnelVpnService : VpnService() {
         hopMax = hopMax,
         generation = generation,
         usedRecordFragmentRetry = usedRecordFragmentRetry,
+        usedTcpDnsFallbackRetry = usedTcpDnsFallbackRetry,
       )
     }
   }
@@ -855,6 +863,7 @@ class TapTunnelVpnService : VpnService() {
     hopMax: Int,
     generation: Long,
     usedRecordFragmentRetry: Boolean = false,
+    usedTcpDnsFallbackRetry: Boolean = false,
   ) {
     val probeResult = withTimeoutOrNull(AUTO_HOP_PROBE_TIMEOUT_MS + 200L) {
       probeGenerate204WithDetail(mixedPort, AUTO_HOP_PROBE_TIMEOUT_MS)
@@ -868,25 +877,164 @@ class TapTunnelVpnService : VpnService() {
     }
 
     if (latencyMs != null) {
-      recordNodeSuccess(serverId)
-      TunnelStateHolder.addLog(
-        "✓ Канал проверен ($serverLabel): HTTP 204 за $latencyMs мс",
-        LogLevel.INFO,
-        source = LogSource.APP,
-        attemptId = generation,
-      )
-      TunnelStateHolder.setChannelVerified(
-        serverId = serverId,
-        pingMs = latencyMs,
-        exitIp = lastKnownExitIp,
-        generation = generation,
-        countryCode = lastKnownExitCountry,
-      )
-      persistLastWorkingServerById(serverId, latencyMs, lastKnownExitIp, lastKnownExitCountry)
-      syncWidgetAndTile()
-      updateNotification("Канал проверен • $serverLabel")
-      verifyTunnelExitIp(mixedPort, serverId, latencyMs, generation)
-      startWatchdogLoop(mixedPort, serverId, generation)
+      val httpsResult = withTimeoutOrNull(AUTO_HOP_PROBE_TIMEOUT_MS + 250L) {
+        probeHttpsDomainWithDetail(mixedPort, AUTO_HOP_PROBE_TIMEOUT_MS)
+      } ?: (null to "Таймаут HTTPS/DNS (${AUTO_HOP_PROBE_TIMEOUT_MS} мс)")
+
+      if (isStopping.get() || !singBoxActive || !TunnelStateHolder.isActiveAttempt(generation)) {
+        return
+      }
+
+      val httpsGeo = httpsResult.first
+      val httpsError = httpsResult.second
+
+      if (httpsGeo != null) {
+        if (!httpsGeo.exitIp.isNullOrBlank()) {
+          lastKnownExitIp = httpsGeo.exitIp
+        }
+        if (!httpsGeo.countryCode.isNullOrBlank()) {
+          lastKnownExitCountry = httpsGeo.countryCode
+        }
+        recordNodeSuccess(serverId)
+        val dnsModeNote = if (usedTcpDnsFallbackRetry) " • TCP:53 DNS" else ""
+        TunnelStateHolder.addLog(
+          "✓ Канал проверен ($serverLabel): HTTP 204 за $latencyMs мс • HTTPS DNS OK$dnsModeNote",
+          LogLevel.INFO,
+          source = LogSource.APP,
+          attemptId = generation,
+        )
+        TunnelStateHolder.setChannelVerified(
+          serverId = serverId,
+          pingMs = latencyMs,
+          exitIp = lastKnownExitIp,
+          generation = generation,
+          countryCode = lastKnownExitCountry,
+        )
+        persistLastWorkingServerById(serverId, latencyMs, lastKnownExitIp, lastKnownExitCountry)
+        syncWidgetAndTile()
+        updateNotification("Канал проверен • $serverLabel")
+        if (!lastKnownExitIp.isNullOrBlank() && !lastKnownExitCountry.isNullOrBlank()) {
+          TunnelStateHolder.markPoolServerVerified(
+            serverId = serverId,
+            pingMs = latencyMs,
+            exitIp = lastKnownExitIp,
+            countryCode = lastKnownExitCountry,
+          )
+          val countryText = GeoIpResolver.countryNameRu(lastKnownExitCountry!!)
+          TunnelStateHolder.addLog(
+            "Внешний IP через туннель: $lastKnownExitIp ($countryText / $lastKnownExitCountry)",
+            LogLevel.INFO,
+            source = LogSource.APP,
+            attemptId = generation,
+          )
+        } else {
+          verifyTunnelExitIp(mixedPort, serverId, latencyMs, generation)
+        }
+        startWatchdogLoop(mixedPort, serverId, generation)
+        return
+      }
+
+      val dnsFailureDetail = httpsError ?: "HTTPS-проверка не прошла"
+      if (serverId.isBlank()) {
+        TunnelStateHolder.addLog(
+          "HTTP 204 прошёл ($serverLabel, $latencyMs мс), но DNS/HTTPS не отвечает ($dnsFailureDetail) — оставляем пользовательский конфиг без зелёного статуса",
+          LogLevel.WARN,
+          source = LogSource.APP,
+          attemptId = generation,
+          category = TunnelStateHolder.categorizeCoreError(dnsFailureDetail) ?: TunnelStateHolder.CATEGORY_DNS,
+        )
+        syncWidgetAndTile()
+        startWatchdogLoop(mixedPort, serverId, generation)
+        return
+      }
+
+      if (!usedTcpDnsFallbackRetry) {
+        val candidate = TunnelStateHolder.getCandidatePool().firstOrNull { it.id == serverId }
+          ?: buildMergedCandidatePool().firstOrNull { it.id == serverId }
+        if (candidate != null) {
+          val tcpDnsConfig = SingBoxConfigBuilder.buildConfigJson(
+            server = candidate,
+            tunMtu = currentSettings.mtu,
+            mixedProxyPort = mixedPort,
+            dnsServer = currentSettings.dnsServer,
+            bypassRuTraffic = currentSplitSettings.bypassRuTraffic,
+            tunStack = currentSettings.tunStack,
+            debugLogging = currentSettings.debugLoggingEnabled,
+            useTcpRemoteDnsFallback = true,
+            keepLegacyRealityFingerprint = currentSettings.keepLegacyRealityFingerprint,
+            realityRecordFragment = currentSettings.realityRecordFragment || usedRecordFragmentRetry,
+          )
+          if (!tcpDnsConfig.isNullOrBlank()) {
+            TunnelStateHolder.addLog(
+              "HTTP 204 прошёл на $serverLabel ($latencyMs мс), но DNS/HTTPS не отвечает ($dnsFailureDetail) — повтор с TCP:53 DNS…",
+              LogLevel.WARN,
+              source = LogSource.APP,
+              attemptId = generation,
+              category = TunnelStateHolder.categorizeCoreError(dnsFailureDetail) ?: TunnelStateHolder.CATEGORY_DNS,
+            )
+            connectJob?.cancel()
+            connectJob = serviceScope.launch {
+              startSingBoxTunnelInternal(
+                configJson = tcpDnsConfig,
+                serverLabel = serverLabel,
+                mixedPort = mixedPort,
+                serverId = serverId,
+                hopAttempt = hopAttempt,
+                hopMax = hopMax,
+                generation = generation,
+                isReconnect = true,
+                usedRecordFragmentRetry = usedRecordFragmentRetry,
+                usedTcpDnsFallbackRetry = true,
+              )
+            }
+            return
+          }
+        }
+      }
+
+      recordNodeFailure(serverId)
+      if (hopAttempt < hopMax) {
+        TunnelStateHolder.addLog(
+          "DNS/HTTPS не проходит на $serverLabel [$hopAttempt/$hopMax] ($dnsFailureDetail) — Auto-Hop на следующий узел…",
+          LogLevel.WARN,
+          source = LogSource.APP,
+          attemptId = generation,
+          category = TunnelStateHolder.categorizeCoreError(dnsFailureDetail) ?: TunnelStateHolder.CATEGORY_DNS,
+        )
+        TunnelStateHolder.emitAutoHopTimeout(
+          serverId = serverId,
+          attempt = hopAttempt,
+          maxAttempts = hopMax,
+          generation = generation,
+          strictCountryCode = currentStrictCountryCode,
+        )
+        runCatching { subscriptionPrefsRepository.markCachedServerTimeout(serverId) }
+        connectJob?.cancel()
+        connectJob = serviceScope.launch {
+          performServiceAutoHop(
+            failedServerId = serverId,
+            attempt = hopAttempt,
+            maxAttempts = hopMax,
+            generation = generation,
+            fromWatchdog = false,
+          )
+        }
+      } else {
+        val strictCountry = currentStrictCountryCode
+        val finalError = if (strictCountry != null) {
+          "${AutoHopSelector.noWorkingNodesInCountryMessage(strictCountry)} (DNS/HTTPS: $dnsFailureDetail)"
+        } else {
+          "Узел отвечает 204, но DNS/HTTPS не работает [$hopAttempt/$hopMax] ($dnsFailureDetail)"
+        }
+        TunnelStateHolder.addLog(
+          finalError,
+          LogLevel.ERROR,
+          source = LogSource.APP,
+          attemptId = generation,
+          category = TunnelStateHolder.categorizeCoreError(dnsFailureDetail) ?: TunnelStateHolder.CATEGORY_DNS,
+        )
+        disconnectAndStop(errorMessage = finalError)
+      }
     } else if (serverId.isBlank()) {
       val coreNote = if (failureDetail?.contains("SOCKS server general failure", ignoreCase = true) == true) {
         collectCoreIssueSummary(generation)
@@ -921,6 +1069,7 @@ class TapTunnelVpnService : VpnService() {
             bypassRuTraffic = currentSplitSettings.bypassRuTraffic,
             tunStack = currentSettings.tunStack,
             debugLogging = currentSettings.debugLoggingEnabled,
+            useTcpRemoteDnsFallback = usedTcpDnsFallbackRetry,
             keepLegacyRealityFingerprint = currentSettings.keepLegacyRealityFingerprint,
             realityRecordFragment = true,
           )
@@ -931,17 +1080,21 @@ class TapTunnelVpnService : VpnService() {
               source = LogSource.APP,
               attemptId = generation,
             )
-            startSingBoxTunnelInternal(
-              configJson = fragmentConfig,
-              serverLabel = serverLabel,
-              mixedPort = mixedPort,
-              serverId = serverId,
-              hopAttempt = hopAttempt,
-              hopMax = hopMax,
-              generation = generation,
-              isReconnect = true,
-              usedRecordFragmentRetry = true,
-            )
+            connectJob?.cancel()
+            connectJob = serviceScope.launch {
+              startSingBoxTunnelInternal(
+                configJson = fragmentConfig,
+                serverLabel = serverLabel,
+                mixedPort = mixedPort,
+                serverId = serverId,
+                hopAttempt = hopAttempt,
+                hopMax = hopMax,
+                generation = generation,
+                isReconnect = true,
+                usedRecordFragmentRetry = true,
+                usedTcpDnsFallbackRetry = usedTcpDnsFallbackRetry,
+              )
+            }
             return
           }
         }
@@ -962,13 +1115,16 @@ class TapTunnelVpnService : VpnService() {
         strictCountryCode = currentStrictCountryCode,
       )
       runCatching { subscriptionPrefsRepository.markCachedServerTimeout(serverId) }
-      performServiceAutoHop(
-        failedServerId = serverId,
-        attempt = hopAttempt,
-        maxAttempts = hopMax,
-        generation = generation,
-        fromWatchdog = false,
-      )
+      connectJob?.cancel()
+      connectJob = serviceScope.launch {
+        performServiceAutoHop(
+          failedServerId = serverId,
+          attempt = hopAttempt,
+          maxAttempts = hopMax,
+          generation = generation,
+          fromWatchdog = false,
+        )
+      }
     } else {
       recordNodeFailure(serverId)
       val coreNote = if (failureDetail?.contains("SOCKS server general failure", ignoreCase = true) == true) {
@@ -1201,13 +1357,16 @@ class TapTunnelVpnService : VpnService() {
               strictCountryCode = currentStrictCountryCode,
             )
             runCatching { subscriptionPrefsRepository.markCachedServerTimeout(serverId) }
-            performServiceAutoHop(
-              failedServerId = serverId,
-              attempt = 1,
-              maxAttempts = watchdogHopMax,
-              generation = generation,
-              fromWatchdog = true,
-            )
+            connectJob?.cancel()
+            connectJob = serviceScope.launch {
+              performServiceAutoHop(
+                failedServerId = serverId,
+                attempt = 1,
+                maxAttempts = watchdogHopMax,
+                generation = generation,
+                fromWatchdog = true,
+              )
+            }
             break
           }
         }
@@ -1348,7 +1507,7 @@ class TapTunnelVpnService : VpnService() {
 
   private suspend fun probeGenerate204WithDetail(mixedPort: Int, timeoutMs: Long): Pair<Long?, String?> {
     val deadline = SystemClock.elapsedRealtime() + timeoutMs
-    val client = OkHttpClient.Builder()
+    val client = sharedProbeClient.newBuilder()
       .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", mixedPort)))
       .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
       .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
@@ -1389,6 +1548,39 @@ class TapTunnelVpnService : VpnService() {
       delay(80L)
     }
     return null to lastError
+  }
+
+  private fun probeHttpsDomainWithDetail(mixedPort: Int, timeoutMs: Long): Pair<ExitGeoInfo?, String?> {
+    // Use HTTP CONNECT on local mixed-in so sing-box itself resolves the domain via remote-dns
+    val client = sharedProbeClient.newBuilder()
+      .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", mixedPort)))
+      .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+      .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+      .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+      .retryOnConnectionFailure(false)
+      .followRedirects(true)
+      .build()
+    val request = Request.Builder()
+      .url(FastNodeProber.CLOUDFLARE_TRACE_URL)
+      .header("User-Agent", "TapTunnel-Probe/1.0")
+      .header("Cache-Control", "no-cache")
+      .get()
+      .build()
+
+    return try {
+      client.newCall(request).execute().use { response ->
+        if (!response.isSuccessful) {
+          return null to "HTTPS ${response.code}"
+        }
+        val body = response.body?.string().orEmpty()
+        if (!body.contains("ip=") && !body.contains("fl=") && !body.contains("visit_scheme=")) {
+          return null to "Некорректный ответ Cloudflare trace"
+        }
+        FastNodeProber.parseCloudflareTrace(body) to null
+      }
+    } catch (e: Exception) {
+      null to "${e.javaClass.simpleName}: ${e.message ?: "error"}"
+    }
   }
 
   private suspend fun verifyTunnelExitIp(

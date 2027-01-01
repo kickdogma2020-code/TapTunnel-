@@ -229,7 +229,7 @@ object SingBoxConfigBuilder {
           }
         }
         put("final", "remote-dns")
-        put("strategy", "ipv4_only")
+        put("strategy", "prefer_ipv4")
       }
 
       putJsonArray("inbounds") {
@@ -347,7 +347,7 @@ object SingBoxConfigBuilder {
           }
         }
         put("final", "direct-dns")
-        put("strategy", "ipv4_only")
+        put("strategy", "prefer_ipv4")
       }
       putJsonArray("inbounds") {
         addJsonObject {
@@ -478,7 +478,7 @@ object SingBoxConfigBuilder {
           }
         }
         put("final", "direct-dns")
-        put("strategy", "ipv4_only")
+        put("strategy", "prefer_ipv4")
       }
       putJsonArray("inbounds") {
         validTargets.forEachIndexed { index, (_, port) ->

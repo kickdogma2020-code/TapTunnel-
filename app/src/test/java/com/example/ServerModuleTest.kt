@@ -218,7 +218,7 @@ class ServerModuleTest {
       val experimental = root["experimental"]?.jsonObject
       assertEquals("false", experimental?.get("cache_file")?.jsonObject?.get("enabled")?.jsonPrimitive?.content)
       val dnsObj = root["dns"]!!.jsonObject
-      assertEquals("ipv4_only", dnsObj["strategy"]?.jsonPrimitive?.content)
+      assertEquals("prefer_ipv4", dnsObj["strategy"]?.jsonPrimitive?.content)
       val dnsServers = dnsObj["servers"]!!.jsonArray
       assertEquals("https", dnsServers[0].jsonObject["type"]?.jsonPrimitive?.content)
       assertEquals("443", dnsServers[0].jsonObject["server_port"]?.jsonPrimitive?.content)
@@ -226,6 +226,15 @@ class ServerModuleTest {
       assertEquals("proxy", dnsServers[0].jsonObject["detour"]?.jsonPrimitive?.content)
       assertEquals("udp", dnsServers[1].jsonObject["type"]?.jsonPrimitive?.content)
       assertEquals("77.88.8.8", dnsServers[1].jsonObject["server"]?.jsonPrimitive?.content)
+
+      val tcpDnsConfig = SingBoxConfigBuilder.buildConfigJson(server, useTcpRemoteDnsFallback = true)!!
+      val tcpDnsObj = Json.parseToJsonElement(tcpDnsConfig).jsonObject["dns"]!!.jsonObject
+      assertEquals("prefer_ipv4", tcpDnsObj["strategy"]?.jsonPrimitive?.content)
+      val tcpRemoteDns = tcpDnsObj["servers"]!!.jsonArray[0].jsonObject
+      assertEquals("remote-dns", tcpRemoteDns["tag"]?.jsonPrimitive?.content)
+      assertEquals("tcp", tcpRemoteDns["type"]?.jsonPrimitive?.content)
+      assertEquals("53", tcpRemoteDns["server_port"]?.jsonPrimitive?.content)
+      assertEquals("proxy", tcpRemoteDns["detour"]?.jsonPrimitive?.content)
       val tunInbound = root["inbounds"]!!.jsonArray[0].jsonObject
       assertEquals("tun0", tunInbound["interface_name"]?.jsonPrimitive?.content)
       val tunAddresses = tunInbound["address"]!!.jsonArray.map { it.jsonPrimitive.content }
