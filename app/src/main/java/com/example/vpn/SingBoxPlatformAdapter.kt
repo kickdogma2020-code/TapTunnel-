@@ -57,11 +57,35 @@ class SingBoxPlatformAdapter(
   private val onBeforeTunOpen: () -> Unit = {},
 ) : PlatformInterface, CommandServerHandler {
 
+  companion object {
+    // Linux interface flag bitmasks (note: IFF_MULTICAST is 0x1000 on Linux/Android, not 0x8000)
+    private const val IFF_UP = 0x1
+    private const val IFF_BROADCAST = 0x2
+    private const val IFF_LOOPBACK = 0x8
+    private const val IFF_POINTOPOINT = 0x10
+    private const val IFF_RUNNING = 0x40
+    private const val IFF_MULTICAST = 0x1000
+    private const val DEFAULT_TUN_NAME = "tun0"
+  }
+
   private val connectivityManager: ConnectivityManager =
     vpnService.applicationContext.getSystemService(ConnectivityManager::class.java)
 
+  private val networkMonitorLock = Any()
+  private val trackedNonVpnNetworks = LinkedHashMap<Network, NetworkCapabilities>()
+  private var lastDispatchedIfName: String? = null
+  private var lastDispatchedIfIndex: Int = -1
+  private var lastDispatchedExpensive: Boolean = false
+  private var lastDispatchedConstrained: Boolean = false
+
+  @Volatile
+  private var monitorActive: Boolean = false
+
+  @Volatile
   private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
-  private var activeNetworkListener: InterfaceUpdateListener? = null
+
+  @Volatile
+  private var myInterfaceName: String? = null
 
   private val loggedProtectSuccess = java.util.concurrent.atomic.AtomicBoolean(false)
   private val tunEstablishLock = Any()
@@ -73,17 +97,33 @@ class SingBoxPlatformAdapter(
   override fun usePlatformAutoDetectInterfaceControl(): Boolean = true
 
   override fun autoDetectInterfaceControl(fd: Int) {
+    val currentAttemptId = attemptIdProvider()
     if (fd < 0) {
-      TunnelStateHolder.addLog("Внимание: некорректный fd=$fd для protect()", LogLevel.WARN)
+      TunnelStateHolder.addLog(
+        "Внимание: некорректный fd=$fd для protect()",
+        LogLevel.WARN,
+        source = LogSource.APP,
+        attemptId = currentAttemptId,
+      )
       return
     }
     val protected = vpnService.protect(fd)
     if (protected) {
       if (loggedProtectSuccess.compareAndSet(false, true)) {
-        TunnelStateHolder.addLog("Защита сокетов sing-box активна (protect($fd) = true)", LogLevel.INFO)
+        TunnelStateHolder.addLog(
+          "Защита сокетов sing-box активна (protect($fd) = true)",
+          LogLevel.INFO,
+          source = LogSource.APP,
+          attemptId = currentAttemptId,
+        )
       }
     } else {
-      TunnelStateHolder.addLog("Внимание: VpnService.protect($fd) вернул false", LogLevel.WARN)
+      TunnelStateHolder.addLog(
+        "Внимание: VpnService.protect($fd) вернул false",
+        LogLevel.WARN,
+        source = LogSource.APP,
+        attemptId = currentAttemptId,
+      )
     }
   }
 
@@ -91,6 +131,7 @@ class SingBoxPlatformAdapter(
     if (VpnService.prepare(vpnService) != null) {
       throw SecurityException("Требуется системное разрешение VPN")
     }
+    val currentAttemptId = attemptIdProvider()
 
     val requestedMtu = if (options.mtu in SingBoxConfigBuilder.MIN_TUN_MTU..SingBoxConfigBuilder.MAX_TUN_MTU) {
       options.mtu
@@ -151,8 +192,8 @@ class SingBoxPlatformAdapter(
           val prefix = excluded4.next()
           val addr = prefix.address()
           val pfx = prefix.prefix()
-          // Guard against accidentally excluding the default route
-          if (addr != "0.0.0.0" || pfx > 0) {
+          // Guard against accidentally excluding the default route (including non-canonical ::0)
+          if (pfx > 0) {
             runCatching {
               builder.excludeRoute(IpPrefix(InetAddress.getByName(addr), pfx))
             }
@@ -163,7 +204,7 @@ class SingBoxPlatformAdapter(
           val prefix = excluded6.next()
           val addr = prefix.address()
           val pfx = prefix.prefix()
-          if (addr != "::" || pfx > 0) {
+          if (pfx > 0) {
             runCatching {
               builder.excludeRoute(IpPrefix(InetAddress.getByName(addr), pfx))
             }
@@ -196,20 +237,31 @@ class SingBoxPlatformAdapter(
     var hasIncludePackage = false
 
     if (splitSettings.mode == SplitTunnelMode.ONLY_SELECTED && splitSettings.selectedPackages.isNotEmpty()) {
+      var skippedCount = 0
+      var addedCount = 0
       for (pkg in splitSettings.selectedPackages) {
         if (pkg.isNotBlank() && pkg != selfPackage) {
           runCatching {
             builder.addAllowedApplication(pkg)
             hasIncludePackage = true
+            addedCount++
+          }.onFailure {
+            skippedCount++
           }
         }
       }
-      if (hasIncludePackage) {
-        TunnelStateHolder.addLog(
-          "Split Tunneling (Allow): VPN только для ${splitSettings.selectedPackages.count { it != selfPackage }} прил.",
-          LogLevel.INFO,
+      if (!hasIncludePackage) {
+        throw IllegalStateException(
+          "В режиме «Только выбранные» ни одно приложение из списка недоступно на устройстве (пропущено: $skippedCount)",
         )
       }
+      val skipSuffix = if (skippedCount > 0) ", пропущено: $skippedCount" else ""
+      TunnelStateHolder.addLog(
+        "Split Tunneling (Allow): VPN только для $addedCount прил.$skipSuffix",
+        LogLevel.INFO,
+        source = LogSource.APP,
+        attemptId = currentAttemptId,
+      )
     }
 
     if (!hasIncludePackage) {
@@ -235,21 +287,28 @@ class SingBoxPlatformAdapter(
       if (splitSettings.mode == SplitTunnelMode.BYPASS_SELECTED) {
         disallowed.addAll(splitSettings.selectedPackages)
       }
-      // Always exclude TapTunnel itself when self-bypass is enabled to prevent TUN socket loops
-      if (onSelfBypassProvider()) {
+      val selfBypassEnabled = onSelfBypassProvider()
+      if (selfBypassEnabled) {
         disallowed.add(selfPackage)
       }
 
       var appliedCount = 0
+      var skippedCount = 0
       for (pkg in disallowed) {
         runCatching {
           builder.addDisallowedApplication(pkg)
           appliedCount++
+        }.onFailure {
+          skippedCount++
         }
       }
+      val selfSuffix = if (selfBypassEnabled) "включая TapTunnel" else "TapTunnel не исключён"
+      val skipSuffix = if (skippedCount > 0) ", не найдено: $skippedCount" else ""
       TunnelStateHolder.addLog(
-        "Split Tunneling (Bypass): исключено $appliedCount прил. (включая TapTunnel)",
+        "Split Tunneling (Bypass): исключено $appliedCount прил. ($selfSuffix$skipSuffix)",
         LogLevel.INFO,
+        source = LogSource.APP,
+        attemptId = currentAttemptId,
       )
     }
 
@@ -268,25 +327,32 @@ class SingBoxPlatformAdapter(
 
     val pfd = synchronized(tunEstablishLock) {
       runCatching { onBeforeTunOpen() }
-      builder.establish()
-    } ?: throw IllegalStateException("Не удалось создать TUN-интерфейс (VpnService.Builder.establish вернул null)")
+      val established = builder.establish()
+        ?: throw IllegalStateException("Не удалось создать TUN-интерфейс (VpnService.Builder.establish вернул null)")
+      onTunOpened(established)
+      established
+    }
 
     TunnelStateHolder.addLog(
       "TUN-интерфейс открыт (fd=${pfd.fd}, MTU=$requestedMtu, маршруты=0.0.0.0/0,::/0, DNS=${dnsAdded.joinToString()})",
       LogLevel.INFO,
       source = LogSource.APP,
-      attemptId = attemptIdProvider(),
+      attemptId = currentAttemptId,
     )
-    onTunOpened(pfd)
     return pfd.fd
   }
 
   override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
-    activeNetworkListener = listener
+    synchronized(networkMonitorLock) {
+      trackedNonVpnNetworks.clear()
+      lastDispatchedIfName = null
+      lastDispatchedIfIndex = -1
+      lastDispatchedExpensive = false
+      lastDispatchedConstrained = false
+      monitorActive = true
 
-    val activeNetwork = connectivityManager.activeNetwork
-    if (activeNetwork != null) {
-      dispatchNetworkUpdate(activeNetwork, listener)
+      seedExistingNonVpnNetworksLocked()
+      dispatchBestNetworkLocked(listener, force = true)
     }
 
     val request = NetworkRequest.Builder()
@@ -296,19 +362,34 @@ class SingBoxPlatformAdapter(
 
     val callback = object : ConnectivityManager.NetworkCallback() {
       override fun onAvailable(network: Network) {
-        dispatchNetworkUpdate(network, listener)
+        val caps = connectivityManager.getNetworkCapabilities(network) ?: return
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+        synchronized(networkMonitorLock) {
+          if (!monitorActive) return
+          trackedNonVpnNetworks[network] = caps
+          dispatchBestNetworkLocked(listener, force = false)
+        }
       }
 
       override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-        dispatchNetworkUpdate(network, listener)
+        if (networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+          synchronized(networkMonitorLock) {
+            trackedNonVpnNetworks.remove(network)
+          }
+          return
+        }
+        synchronized(networkMonitorLock) {
+          if (!monitorActive) return
+          trackedNonVpnNetworks[network] = networkCapabilities
+          dispatchBestNetworkLocked(listener, force = false)
+        }
       }
 
       override fun onLost(network: Network) {
-        val current = connectivityManager.activeNetwork
-        if (current != null && current != network) {
-          dispatchNetworkUpdate(current, listener)
-        } else {
-          listener.updateDefaultInterface("", -1, false, false)
+        synchronized(networkMonitorLock) {
+          if (!monitorActive) return
+          trackedNonVpnNetworks.remove(network)
+          dispatchBestNetworkLocked(listener, force = false)
         }
       }
     }
@@ -317,30 +398,141 @@ class SingBoxPlatformAdapter(
     runCatching {
       connectivityManager.registerNetworkCallback(request, callback)
     }.onFailure {
-      TunnelStateHolder.addLog("Мониторинг сети недоступен: ${it.message}", LogLevel.WARN)
+      TunnelStateHolder.addLog(
+        "Мониторинг сети недоступен: ${it.message}",
+        LogLevel.WARN,
+        source = LogSource.APP,
+        attemptId = attemptIdProvider(),
+      )
     }
   }
 
   override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener) {
-    defaultNetworkCallback?.let { callback ->
-      runCatching { connectivityManager.unregisterNetworkCallback(callback) }
+    val callback = synchronized(networkMonitorLock) {
+      monitorActive = false
+      trackedNonVpnNetworks.clear()
+      lastDispatchedIfName = null
+      lastDispatchedIfIndex = -1
+      lastDispatchedExpensive = false
+      lastDispatchedConstrained = false
+      val cb = defaultNetworkCallback
+      defaultNetworkCallback = null
+      cb
     }
-    defaultNetworkCallback = null
-    activeNetworkListener = null
+    callback?.let {
+      runCatching { connectivityManager.unregisterNetworkCallback(it) }
+    }
   }
 
-  private fun dispatchNetworkUpdate(network: Network, listener: InterfaceUpdateListener) {
+  @Suppress("DEPRECATION")
+  private fun seedExistingNonVpnNetworksLocked() {
+    val networks = runCatching { connectivityManager.allNetworks }.getOrDefault(emptyArray())
+    for (network in networks) {
+      val caps = connectivityManager.getNetworkCapabilities(network) ?: continue
+      if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+      if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+      if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue
+      trackedNonVpnNetworks[network] = caps
+    }
+  }
+
+  private fun scoreNetworkCapabilities(caps: NetworkCapabilities): Int {
+    var score = if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) 100 else 0
+    score += when {
+      caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 40
+      caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 30
+      caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 20
+      else -> 10
+    }
+    return score
+  }
+
+  private fun selectBestNonVpnNetworkLocked(): Pair<Network, NetworkCapabilities>? {
+    var best: Pair<Network, NetworkCapabilities>? = null
+    var bestScore = Int.MIN_VALUE
+    for ((network, caps) in trackedNonVpnNetworks) {
+      if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+      val score = scoreNetworkCapabilities(caps)
+      if (score > bestScore) {
+        bestScore = score
+        best = network to caps
+      }
+    }
+    return best
+  }
+
+  private fun dispatchBestNetworkLocked(listener: InterfaceUpdateListener, force: Boolean) {
+    val best = selectBestNonVpnNetworkLocked()
+    if (best == null) {
+      if (force || lastDispatchedIfName != "") {
+        lastDispatchedIfName = ""
+        lastDispatchedIfIndex = -1
+        lastDispatchedExpensive = false
+        lastDispatchedConstrained = false
+        listener.updateDefaultInterface("", -1, false, false)
+      }
+      return
+    }
+    val (network, caps) = best
     val linkProps = connectivityManager.getLinkProperties(network) ?: return
     val ifName = linkProps.interfaceName ?: return
+    if (ifName == DEFAULT_TUN_NAME || ifName == myInterfaceName) return
     val ifIndex = runCatching { JavaNetworkInterface.getByName(ifName)?.index ?: -1 }.getOrDefault(-1)
-    val caps = connectivityManager.getNetworkCapabilities(network)
-    val isExpensive = caps != null && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-    val isConstrained = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-      caps != null && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
-    } else {
-      false
+    val isExpensive = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    val isConstrained = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+
+    if (!force &&
+      ifName == lastDispatchedIfName &&
+      ifIndex == lastDispatchedIfIndex &&
+      isExpensive == lastDispatchedExpensive &&
+      isConstrained == lastDispatchedConstrained
+    ) {
+      return
     }
+    lastDispatchedIfName = ifName
+    lastDispatchedIfIndex = ifIndex
+    lastDispatchedExpensive = isExpensive
+    lastDispatchedConstrained = isConstrained
     listener.updateDefaultInterface(ifName, ifIndex, isExpensive, isConstrained)
+  }
+
+  @Suppress("DEPRECATION")
+  private fun findActiveNonVpnNetwork(): Triple<Network, NetworkCapabilities, android.net.LinkProperties>? {
+    val currentActive = connectivityManager.activeNetwork
+    if (currentActive != null) {
+      val caps = connectivityManager.getNetworkCapabilities(currentActive)
+      val link = connectivityManager.getLinkProperties(currentActive)
+      if (caps != null && link != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+        return Triple(currentActive, caps, link)
+      }
+    }
+
+    val trackedBest = synchronized(networkMonitorLock) {
+      selectBestNonVpnNetworkLocked()
+    }
+    if (trackedBest != null) {
+      val link = connectivityManager.getLinkProperties(trackedBest.first)
+      if (link != null) {
+        return Triple(trackedBest.first, trackedBest.second, link)
+      }
+    }
+
+    val all = runCatching { connectivityManager.allNetworks }.getOrDefault(emptyArray())
+    var bestEntry: Triple<Network, NetworkCapabilities, android.net.LinkProperties>? = null
+    var bestScore = Int.MIN_VALUE
+    for (network in all) {
+      val caps = connectivityManager.getNetworkCapabilities(network) ?: continue
+      if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+      if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+      if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue
+      val link = connectivityManager.getLinkProperties(network) ?: continue
+      val score = scoreNetworkCapabilities(caps)
+      if (score > bestScore) {
+        bestScore = score
+        bestEntry = Triple(network, caps, link)
+      }
+    }
+    return bestEntry
   }
 
   override fun getInterfaces(): NetworkInterfaceIterator {
@@ -349,13 +541,15 @@ class SingBoxPlatformAdapter(
       Collections.list(JavaNetworkInterface.getNetworkInterfaces())
     }.getOrDefault(emptyList())
 
-    val activeNetwork = connectivityManager.activeNetwork
-    val activeCaps = activeNetwork?.let { connectivityManager.getNetworkCapabilities(it) }
-    val activeLink = activeNetwork?.let { connectivityManager.getLinkProperties(it) }
+    val activePhysical = findActiveNonVpnNetwork()
+    val activeCaps = activePhysical?.second
+    val activeLink = activePhysical?.third
     val activeIfName = activeLink?.interfaceName
+    val currentTunName = myInterfaceName
 
     for (nif in allInterfaces) {
       if (nif.isLoopback || !nif.isUp) continue
+      if (nif.name == DEFAULT_TUN_NAME || (currentTunName != null && nif.name == currentTunName)) continue
       val addresses = nif.interfaceAddresses.mapNotNull { ia ->
         val hostAddr = ia.address?.hostAddress?.substringBefore('%') ?: return@mapNotNull null
         "$hostAddr/${ia.networkPrefixLength}"
@@ -368,7 +562,7 @@ class SingBoxPlatformAdapter(
         mtu = runCatching { nif.mtu }.getOrDefault(1500)
         flags = buildInterfaceFlags(nif)
         this.addresses = ListStringIterator(addresses)
-        val isActiveIf = nif.name == activeIfName
+        val isActiveIf = activeIfName != null && nif.name == activeIfName
         type = when {
           isActiveIf && activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ->
             Libbox.InterfaceTypeWIFI
@@ -380,8 +574,8 @@ class SingBoxPlatformAdapter(
         }
         metered = isActiveIf && activeCaps != null &&
           !activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-        if (isActiveIf) {
-          val dnsList = activeLink.dnsServers.mapNotNull { it.hostAddress }
+        if (isActiveIf && activeLink != null) {
+          val dnsList = activeLink.dnsServers.mapNotNull { it.hostAddress?.substringBefore('%') }
           if (dnsList.isNotEmpty()) {
             dnsServer = ListStringIterator(dnsList)
           }
@@ -395,10 +589,23 @@ class SingBoxPlatformAdapter(
 
   private fun buildInterfaceFlags(nif: JavaNetworkInterface): Int {
     var flags = 0
-    if (runCatching { nif.isUp }.getOrDefault(false)) flags = flags or 1
-    if (runCatching { nif.isLoopback }.getOrDefault(false)) flags = flags or 8
-    if (runCatching { nif.isPointToPoint }.getOrDefault(false)) flags = flags or 16
-    if (runCatching { nif.supportsMulticast() }.getOrDefault(false)) flags = flags or 32768
+    val isUp = runCatching { nif.isUp }.getOrDefault(false)
+    val isLoopback = runCatching { nif.isLoopback }.getOrDefault(false)
+    val isP2p = runCatching { nif.isPointToPoint }.getOrDefault(false)
+    if (isUp) {
+      flags = flags or IFF_UP or IFF_RUNNING
+    }
+    if (isLoopback) {
+      flags = flags or IFF_LOOPBACK
+    }
+    if (isP2p) {
+      flags = flags or IFF_POINTOPOINT
+    } else if (isUp && !isLoopback) {
+      flags = flags or IFF_BROADCAST
+    }
+    if (runCatching { nif.supportsMulticast() }.getOrDefault(false)) {
+      flags = flags or IFF_MULTICAST
+    }
     return flags
   }
 
@@ -444,6 +651,7 @@ class SingBoxPlatformAdapter(
   override fun readWIFIState(): WIFIState? = null
 
   override fun registerMyInterface(name: String) {
+    myInterfaceName = name.takeIf { it.isNotBlank() }
     TunnelStateHolder.addLog(
       "TUN-интерфейс зарегистрирован: $name",
       LogLevel.INFO,
@@ -456,7 +664,12 @@ class SingBoxPlatformAdapter(
     val title = notification.title.orEmpty()
     val body = notification.body.orEmpty()
     if (title.isNotBlank() || body.isNotBlank()) {
-      TunnelStateHolder.addLog("$title: $body".trim(':', ' '), LogLevel.INFO)
+      TunnelStateHolder.addLog(
+        "$title: $body".trim(':', ' '),
+        LogLevel.INFO,
+        source = LogSource.SING_BOX,
+        attemptId = attemptIdProvider(),
+      )
     }
   }
 

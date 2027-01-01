@@ -104,7 +104,9 @@ object SingBoxConfigBuilder {
         if (server.isReality) {
           val pbk = p["pbk"].orEmpty().trim()
           val sni = (p["sni"]?.ifBlank { p["peer"] } ?: "").trim()
+          val sid = p["sid"].orEmpty().trim()
           if (pbk.isEmpty() || sni.isEmpty() || ipv4Regex.matches(sni)) return false
+          if (!isValidRealityShortId(sid)) return false
         }
         true
       }
@@ -118,15 +120,25 @@ object SingBoxConfigBuilder {
         if (server.isReality) {
           val pbk = p["pbk"].orEmpty().trim()
           val sni = (p["sni"]?.ifBlank { p["peer"] } ?: "").trim()
+          val sid = p["sid"].orEmpty().trim()
           if (pbk.isEmpty() || sni.isEmpty() || ipv4Regex.matches(sni)) return false
+          if (!isValidRealityShortId(sid)) return false
         }
         true
       }
       VpnProtocol.SHADOWSOCKS -> {
         val method = p["method"]?.trim()?.lowercase().orEmpty()
-        !p["password"].isNullOrBlank() && method in supportedShadowsocksMethods
+        val plugin = p["plugin"].orEmpty().trim()
+        !p["password"].isNullOrBlank() && method in supportedShadowsocksMethods && plugin.isEmpty()
       }
-      VpnProtocol.HYSTERIA2 -> !p["password"].isNullOrBlank()
+      VpnProtocol.HYSTERIA2 -> {
+        if (p["password"].isNullOrBlank()) return false
+        val obfsType = p["obfs"].orEmpty().trim().lowercase()
+        if (obfsType.isNotEmpty() && obfsType != "none") {
+          if (obfsType != "salamander" || p["obfs-password"].isNullOrBlank()) return false
+        }
+        true
+      }
       VpnProtocol.WIREGUARD -> {
         !p["privatekey"].isNullOrBlank() && !p["publickey"].isNullOrBlank()
       }
@@ -149,9 +161,16 @@ object SingBoxConfigBuilder {
     if (!isConfigSupported(server)) return null
 
     val cleanDnsHost = sanitizeDnsHost(dnsServer)
+    val dohPath = extractDohPath(dnsServer)
     val safeMtu = tunMtu.coerceIn(MIN_TUN_MTU, MAX_TUN_MTU)
     val safeStack = sanitizeTunStack(tunStack)
-    val directDnsServer = DEFAULT_DIRECT_DNS_RU
+    val directDnsServer = when {
+      bypassRuTraffic -> DEFAULT_DIRECT_DNS_RU
+      ipv4Regex.matches(cleanDnsHost) -> cleanDnsHost
+      else -> DEFAULT_DIRECT_DNS_GLOBAL
+    }
+    val ruSuffixes = DefaultRuBypassPackages.ruDirectDomainSuffixes
+    val applyRuBypassRules = bypassRuTraffic && ruSuffixes.isNotEmpty()
 
     val isWireGuard = server.protocol == VpnProtocol.WIREGUARD
     val proxyOutbound = buildProxyOutbound(
@@ -188,7 +207,7 @@ object SingBoxConfigBuilder {
               put("type", "https")
               put("server", cleanDnsHost)
               put("server_port", 443)
-              put("path", DEFAULT_DOH_PATH)
+              put("path", dohPath)
             }
             put("detour", "proxy")
           }
@@ -199,11 +218,11 @@ object SingBoxConfigBuilder {
             put("server_port", 53)
           }
         }
-        if (bypassRuTraffic) {
+        if (applyRuBypassRules) {
           putJsonArray("rules") {
             addJsonObject {
               putJsonArray("domain_suffix") {
-                DefaultRuBypassPackages.ruDirectDomainSuffixes.forEach { add(it) }
+                ruSuffixes.forEach { add(it) }
               }
               put("server", "direct-dns")
             }
@@ -267,10 +286,10 @@ object SingBoxConfigBuilder {
             put("ip_is_private", true)
             put("outbound", "direct")
           }
-          if (bypassRuTraffic) {
+          if (applyRuBypassRules) {
             addJsonObject {
               putJsonArray("domain_suffix") {
-                DefaultRuBypassPackages.ruDirectDomainSuffixes.forEach { add(it) }
+                ruSuffixes.forEach { add(it) }
               }
               put("outbound", "direct")
             }
@@ -436,6 +455,7 @@ object SingBoxConfigBuilder {
       }
     }
     if (rules.isEmpty()) return null
+    val ruleInTags = rules.mapTo(HashSet(rules.size)) { it.first }
 
     val config = buildJsonObject {
       putJsonObject("log") {
@@ -463,7 +483,7 @@ object SingBoxConfigBuilder {
       putJsonArray("inbounds") {
         validTargets.forEachIndexed { index, (_, port) ->
           val inTag = "in_$index"
-          if (rules.any { it.first == inTag }) {
+          if (inTag in ruleInTags) {
             addJsonObject {
               put("type", inboundType)
               put("tag", inTag)
@@ -581,6 +601,7 @@ object SingBoxConfigBuilder {
       put("server_port", server.port)
       put("uuid", p["uuid"].orEmpty().trim())
       put("security", safeCipher)
+      // Note: verify p["alterId"] vs lowercase keys once URI parser source is checked
       put("alter_id", p["alterId"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0)
       put("packet_encoding", "xudp")
       putTlsObject(
@@ -692,7 +713,12 @@ object SingBoxConfigBuilder {
           put("port", server.port)
           put("public_key", publicKey)
           p["presharedkey"]?.takeIf { it.isNotBlank() }?.let { put("pre_shared_key", it.trim()) }
-          putJsonArray("allowed_ips") { add("0.0.0.0/0") }
+          putJsonArray("allowed_ips") {
+            add("0.0.0.0/0")
+            if (addresses.any { ':' in it }) {
+              add("::/0")
+            }
+          }
           if (reserved.isNotEmpty()) {
             putJsonArray("reserved") { reserved.forEach { add(it) } }
           }
@@ -749,10 +775,7 @@ object SingBoxConfigBuilder {
       if (isReality) {
         val pbk = p["pbk"].orEmpty().trim()
         val rawSid = p["sid"].orEmpty().trim()
-        val validSid = rawSid.isNotEmpty() &&
-          rawSid.length <= 16 &&
-          rawSid.length % 2 == 0 &&
-          hexRegex.matches(rawSid)
+        val validSid = rawSid.isNotEmpty() && isValidRealityShortId(rawSid)
         putJsonObject("reality") {
           put("enabled", true)
           put("public_key", pbk)
@@ -985,13 +1008,23 @@ object SingBoxConfigBuilder {
     }
   }
 
+  private fun isValidRealityShortId(rawSid: String): Boolean =
+    rawSid.isEmpty() || (rawSid.length <= 16 && rawSid.length % 2 == 0 && hexRegex.matches(rawSid))
+
   private fun parseWsEarlyData(rawPath: String): Pair<String, Int?> {
-    val edMatch = Regex("""[?&]ed=(\d+)""").find(rawPath)
-    val maxEarlyData = edMatch?.groupValues?.get(1)?.toIntOrNull()
-    val cleaned = if (edMatch != null) {
-      rawPath.substringBefore("?ed=").substringBefore("&ed=").trim()
+    val edRegex = Regex("""([?&])ed=(\d+)(?:&|$)""")
+    val edMatch = edRegex.find(rawPath) ?: return rawPath to null
+    val maxEarlyData = edMatch.groupValues[2].toIntOrNull()
+    val queryIdx = rawPath.indexOf('?')
+    if (queryIdx < 0) return rawPath to maxEarlyData
+    val basePath = rawPath.substring(0, queryIdx)
+    val query = rawPath.substring(queryIdx + 1)
+    val remainingParams = query.split('&')
+      .filter { it.isNotEmpty() && !it.startsWith("ed=") }
+    val cleaned = if (remainingParams.isEmpty()) {
+      basePath.trim()
     } else {
-      rawPath
+      "$basePath?${remainingParams.joinToString("&")}".trim()
     }
     return cleaned to maxEarlyData
   }
@@ -1020,11 +1053,29 @@ object SingBoxConfigBuilder {
     else -> DEFAULT_TUN_STACK
   }
 
-  private fun sanitizeDnsHost(raw: String): String =
-    raw.trim()
+  private fun sanitizeDnsHost(raw: String): String {
+    val authority = raw.trim()
       .removePrefix("https://")
       .removePrefix("http://")
       .substringBefore("/")
-      .substringBefore(":")
-      .ifBlank { TunnelSettings.DEFAULT_DNS_SERVER }
+      .substringBefore("?")
+      .trim()
+    if (authority.isEmpty()) return TunnelSettings.DEFAULT_DNS_SERVER
+    val host = when {
+      authority.startsWith("[") -> authority.substringAfter("[").substringBefore("]")
+      authority.count { it == ':' } == 1 -> authority.substringBefore(":")
+      else -> authority
+    }.trim()
+    return host.ifBlank { TunnelSettings.DEFAULT_DNS_SERVER }
+  }
+
+  private fun extractDohPath(raw: String): String {
+    val trimmed = raw.trim()
+      .removePrefix("https://")
+      .removePrefix("http://")
+    val slashIdx = trimmed.indexOf('/')
+    if (slashIdx < 0) return DEFAULT_DOH_PATH
+    val pathPart = trimmed.substring(slashIdx).substringBefore('#').trim()
+    return if (pathPart.startsWith("/") && pathPart.length > 1) pathPart else DEFAULT_DOH_PATH
+  }
 }
