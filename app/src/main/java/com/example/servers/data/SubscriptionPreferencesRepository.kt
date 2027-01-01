@@ -32,6 +32,8 @@ data class SubscriptionPrefs(
   val isAutoFastestSelected: Boolean = true,
   val selectedCountryCode: String = "",
   val lastUpdatedMillis: Long? = null,
+  val discoveredUrls: List<String> = emptyList(),
+  val discoveryLastUpdatedMillis: Long? = null,
 )
 
 class SubscriptionPreferencesRepository(private val context: Context) {
@@ -49,6 +51,8 @@ class SubscriptionPreferencesRepository(private val context: Context) {
     val IS_AUTO_FASTEST = booleanPreferencesKey("is_auto_fastest_selected")
     val SELECTED_COUNTRY_CODE = stringPreferencesKey("selected_country_code")
     val LAST_UPDATED_MILLIS = longPreferencesKey("servers_last_updated_millis")
+    val DISCOVERED_URLS = stringPreferencesKey("github_discovered_feed_urls_json")
+    val DISCOVERY_LAST_UPDATED_MILLIS = longPreferencesKey("github_discovery_last_updated_millis")
   }
 
   val prefsFlow: Flow<SubscriptionPrefs> = context.subscriptionDataStore.data.map { prefs ->
@@ -68,6 +72,9 @@ class SubscriptionPreferencesRepository(private val context: Context) {
       .orEmpty()
     val lastWorking = prefs[Keys.LAST_WORKING_SERVER]
       ?.let { raw -> runCatching { json.decodeFromString<VpnServer>(raw) }.getOrNull() }
+    val discovered = prefs[Keys.DISCOVERED_URLS]
+      ?.let { raw -> runCatching { json.decodeFromString<List<String>>(raw) }.getOrNull() }
+      .orEmpty()
     SubscriptionPrefs(
       customUrls = urls,
       manualLinks = manualLinks,
@@ -79,6 +86,8 @@ class SubscriptionPreferencesRepository(private val context: Context) {
       isAutoFastestSelected = prefs[Keys.IS_AUTO_FASTEST] ?: true,
       selectedCountryCode = prefs[Keys.SELECTED_COUNTRY_CODE] ?: "",
       lastUpdatedMillis = prefs[Keys.LAST_UPDATED_MILLIS],
+      discoveredUrls = discovered,
+      discoveryLastUpdatedMillis = prefs[Keys.DISCOVERY_LAST_UPDATED_MILLIS],
     )
   }
 
@@ -95,6 +104,20 @@ class SubscriptionPreferencesRepository(private val context: Context) {
     val cleaned = links.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
     context.subscriptionDataStore.edit { prefs ->
       prefs[Keys.MANUAL_LINKS] = json.encodeToString(cleaned)
+    }
+  }
+
+  suspend fun saveDiscoveredUrls(
+    urls: List<String>,
+    timestampMillis: Long = System.currentTimeMillis(),
+  ) {
+    val cleaned = urls
+      .map { it.trim() }
+      .filter { it.startsWith("http://") || it.startsWith("https://") }
+      .distinct()
+    context.subscriptionDataStore.edit { prefs ->
+      prefs[Keys.DISCOVERED_URLS] = json.encodeToString(cleaned)
+      prefs[Keys.DISCOVERY_LAST_UPDATED_MILLIS] = timestampMillis
     }
   }
 

@@ -125,7 +125,7 @@ fun SubscriptionsSettingsScreen(
             color = MaterialTheme.colorScheme.onSurface,
           )
           Text(
-            text = "Встроенные агрегаторы (Igareck, OpenRay, Zieng2, Yebekhe, Barry-Far, Tiagorrg) обновляются автоматически раз в 6 часов через CDN-зеркала.",
+            text = "Источники vpn-keys (AviaMastersGH, Luxxuria, Flaafix AetrisVPN, Subzio, Pog7x, Happ-TMN, Igareck) и автопоиск через GitHub API обновляются автоматически через CDN-зеркала.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )

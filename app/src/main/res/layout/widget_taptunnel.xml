@@ -7,7 +7,7 @@
     android:background="@drawable/widget_bg_obsidian"
     android:gravity="center_vertical"
     android:orientation="horizontal"
-    android:paddingStart="6dp"
+    android:paddingStart="8dp"
     android:paddingTop="4dp"
     android:paddingEnd="6dp"
     android:paddingBottom="4dp">
@@ -25,20 +25,21 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:ellipsize="end"
-            android:fontFamily="sans-serif-medium"
+            android:fontFamily="sans-serif"
             android:includeFontPadding="false"
             android:maxLines="1"
             android:text="• Выкл"
             android:textColor="#FF9CA3AF"
-            android:textSize="11sp" />
+            android:textSize="12sp"
+            android:textStyle="bold" />
 
         <TextView
             android:id="@+id/widget_ip_line"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="1dp"
-            android:autoSizeMaxTextSize="13sp"
-            android:autoSizeMinTextSize="10sp"
+            android:autoSizeMaxTextSize="16sp"
+            android:autoSizeMinTextSize="12sp"
             android:autoSizeStepGranularity="1sp"
             android:autoSizeTextType="uniform"
             android:fontFamily="sans-serif"
@@ -47,7 +48,7 @@
             android:maxLines="1"
             android:text="Отключено"
             android:textColor="#FFFFFFFF"
-            android:textSize="13sp"
+            android:textSize="16sp"
             android:textStyle="bold"
             tools:targetApi="o" />
 
@@ -60,17 +61,17 @@
             android:includeFontPadding="false"
             android:maxLines="1"
             android:text="⚡ Самый быстрый"
-            android:textColor="#FFE5E7EB"
-            android:textSize="12sp" />
+            android:textColor="#FFF3F4F6"
+            android:textSize="13sp" />
     </LinearLayout>
 
     <ImageView
         android:id="@+id/widget_toggle_button"
-        android:layout_width="34dp"
-        android:layout_height="34dp"
+        android:layout_width="32dp"
+        android:layout_height="32dp"
         android:background="@drawable/widget_btn_start"
         android:contentDescription="@string/widget_start"
-        android:padding="7dp"
+        android:padding="6dp"
         android:scaleType="centerInside"
         android:src="@drawable/ic_widget_power" />
 </LinearLayout>

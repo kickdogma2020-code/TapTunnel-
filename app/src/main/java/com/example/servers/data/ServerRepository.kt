@@ -11,6 +11,10 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
@@ -30,64 +34,111 @@ class ServerRepository(
   companion object {
     const val TIMEOUT_SECONDS = 15L
     const val MAX_CHECK_CANDIDATES = 500
+    const val GITHUB_TOPIC_SEARCH_URL =
+      "https://api.github.com/search/repositories?q=topic:vpn-keys+russia&sort=updated&order=desc&per_page=10"
+    const val DISCOVERY_MAX_AGE_MS = 24L * 60L * 60L * 1000L
+    private const val MAX_DISCOVERED_FEED_URLS = 10
+
+    private val discoveryCandidatePaths = listOf(
+      "sub.txt",
+      "vless.txt",
+      "all.txt",
+      "black_list.txt",
+      "subscriptions/vless.txt",
+      "subscriptions/all.txt",
+    )
+
+    private val knownFeedRepoSlugs = setOf(
+      "aviamastersgh/vpn-free-russia",
+      "luxxuria/harvester",
+      "flaafix/aetrisvpn-black-list",
+      "flaafix/aetrisvpn",
+      "subzio/subzio",
+      "pog7x/vpn-configs",
+      "happ-tmn/happ-tmn-subscriptions",
+      "igareck/vpn-configs-for-russia",
+    )
 
     val defaultFeeds: List<SubscriptionFeed> = listOf(
+      SubscriptionFeed(
+        id = "aviamasters_vless",
+        label = "AviaMastersGH VLESS (2ч)",
+        urls = listOf(
+          "https://cdn.jsdelivr.net/gh/aviamastersgh/vpn-free-russia@main/subscriptions/vless.txt",
+          "https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/subscriptions/vless.txt",
+        ),
+      ),
+      SubscriptionFeed(
+        id = "aviamasters_all",
+        label = "AviaMastersGH All (2ч)",
+        urls = listOf(
+          "https://cdn.jsdelivr.net/gh/aviamastersgh/vpn-free-russia@main/subscriptions/all.txt",
+          "https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/subscriptions/all.txt",
+        ),
+      ),
+      SubscriptionFeed(
+        id = "luxxuria_vless",
+        label = "Luxxuria Harvester VLESS",
+        urls = listOf(
+          "https://cdn.jsdelivr.net/gh/luxxuria/harvester@main/output/vless.txt",
+          "https://raw.githubusercontent.com/luxxuria/harvester/main/output/vless.txt",
+        ),
+      ),
+      SubscriptionFeed(
+        id = "luxxuria_all",
+        label = "Luxxuria Harvester All",
+        urls = listOf(
+          "https://cdn.jsdelivr.net/gh/luxxuria/harvester@main/subscriptions/all.txt",
+          "https://raw.githubusercontent.com/luxxuria/harvester/main/subscriptions/all.txt",
+        ),
+      ),
+      SubscriptionFeed(
+        id = "flaafix_aetris_blacklist",
+        label = "Flaafix AetrisVPN Black List (1ч)",
+        urls = listOf(
+          "https://cdn.jsdelivr.net/gh/flaafix/AetrisVPN-black-list@main/black_list.txt",
+          "https://raw.githubusercontent.com/flaafix/AetrisVPN-black-list/main/black_list.txt",
+        ),
+      ),
+      SubscriptionFeed(
+        id = "flaafix_aetris_vless",
+        label = "Flaafix AetrisVPN VLESS",
+        urls = listOf(
+          "https://cdn.jsdelivr.net/gh/flaafix/AetrisVPN@main/subscriptions/vless.txt",
+          "https://raw.githubusercontent.com/flaafix/AetrisVPN/main/subscriptions/vless.txt",
+        ),
+      ),
+      SubscriptionFeed(
+        id = "subzio_vless",
+        label = "Subzio VLESS",
+        urls = listOf(
+          "https://cdn.jsdelivr.net/gh/Subzio/subzio@main/subscriptions/vless.txt",
+          "https://raw.githubusercontent.com/Subzio/subzio/main/subscriptions/vless.txt",
+        ),
+      ),
+      SubscriptionFeed(
+        id = "pog7x_sub",
+        label = "Pog7x Configs",
+        urls = listOf(
+          "https://cdn.jsdelivr.net/gh/pog7x/vpn-configs@main/sub.txt",
+          "https://raw.githubusercontent.com/pog7x/vpn-configs/main/sub.txt",
+        ),
+      ),
+      SubscriptionFeed(
+        id = "happ_tmn_vless",
+        label = "Happ-TMN VLESS",
+        urls = listOf(
+          "https://cdn.jsdelivr.net/gh/happ-tmn/happ-tmn-subscriptions@main/subscriptions/vless.txt",
+          "https://raw.githubusercontent.com/happ-tmn/happ-tmn-subscriptions/main/subscriptions/vless.txt",
+        ),
+      ),
       SubscriptionFeed(
         id = "igareck_black_mobile",
         label = "Igareck Black Mobile (РФ)",
         urls = listOf(
           "https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/BLACK_VLESS_RUS_mobile.txt",
           "https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/BLACK_VLESS_RUS_mobile.txt",
-          "https://raw.githack.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS_mobile.txt",
-        ),
-      ),
-      SubscriptionFeed(
-        id = "igareck_black_all",
-        label = "Igareck Black All (РФ)",
-        urls = listOf(
-          "https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/BLACK_VLESS_RUS.txt",
-          "https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/BLACK_VLESS_RUS.txt",
-          "https://raw.githack.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS.txt",
-        ),
-      ),
-      SubscriptionFeed(
-        id = "sakha1370_openray",
-        label = "Sakha1370 OpenRay (Valid Proxies)",
-        urls = listOf(
-          "https://cdn.jsdelivr.net/gh/sakha1370/OpenRay@main/output/all_valid_proxies.txt",
-          "https://raw.githubusercontent.com/sakha1370/OpenRay/main/output/all_valid_proxies.txt",
-        ),
-      ),
-      SubscriptionFeed(
-        id = "barryfar_vless",
-        label = "Barry-far VLESS Pool",
-        urls = listOf(
-          "https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/vless.txt",
-          "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/vless.txt",
-        ),
-      ),
-      SubscriptionFeed(
-        id = "yebekhe_reality",
-        label = "Yebekhe Reality Pool",
-        urls = listOf(
-          "https://cdn.jsdelivr.net/gh/yebekhe/vpn-configs@main/subscriptions/xray/normal/reality",
-          "https://raw.githubusercontent.com/yebekhe/vpn-configs/main/subscriptions/xray/normal/reality",
-        ),
-      ),
-      SubscriptionFeed(
-        id = "zieng2_vless",
-        label = "Zieng2 VLESS Pool",
-        urls = listOf(
-          "https://cdn.jsdelivr.net/gh/zieng2/wl@main/vless.txt",
-          "https://raw.githubusercontent.com/zieng2/wl/main/vless.txt",
-        ),
-      ),
-      SubscriptionFeed(
-        id = "tiagorrg_vless_json",
-        label = "Tiagorrg Checker (JSON)",
-        urls = listOf(
-          "https://tiagorrg.github.io/vless-checker/docs/keys.json",
-          "https://cdn.jsdelivr.net/gh/tiagorrg/vless-checker@main/docs/keys.json",
+          "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS_mobile.txt",
         ),
       ),
     )
@@ -98,6 +149,29 @@ class ServerRepository(
       urls = listOf("http://www.vpngate.net/api/iphone/"),
       isOpenVpnCsv = true,
     )
+
+    fun shouldRunGitHubDiscovery(
+      lastDiscoveryMillis: Long?,
+      nowMillis: Long = System.currentTimeMillis(),
+    ): Boolean {
+      if (lastDiscoveryMillis == null || lastDiscoveryMillis <= 0L) return true
+      return (nowMillis - lastDiscoveryMillis) >= DISCOVERY_MAX_AGE_MS
+    }
+
+    internal fun parseGitHubSearchRepos(jsonPayload: String): List<Pair<String, String>> = runCatching {
+      val root = Json.parseToJsonElement(jsonPayload).jsonObject
+      val items = root["items"]?.jsonArray ?: return@runCatching emptyList()
+      items.mapNotNull { elem ->
+        val obj = elem.jsonObject
+        val fullName = obj["full_name"]?.jsonPrimitive?.content?.trim().orEmpty()
+        val branch = obj["default_branch"]?.jsonPrimitive?.content?.trim().orEmpty().ifBlank { "main" }
+        if (fullName.contains("/") && fullName.lowercase() !in knownFeedRepoSlugs) {
+          fullName to branch
+        } else {
+          null
+        }
+      }
+    }.getOrDefault(emptyList())
 
     /**
      * Converts a `raw.githubusercontent.com` URL into a `cdn.jsdelivr.net` mirror URL
@@ -120,8 +194,46 @@ class ServerRepository(
       .build()
   }
 
+  suspend fun discoverFreshFeedUrls(): List<String> = coroutineScope {
+    val searchBody = runCatching {
+      downloadText(
+        url = GITHUB_TOPIC_SEARCH_URL,
+        acceptHeader = "application/vnd.github+json",
+      )
+    }.getOrNull() ?: return@coroutineScope emptyList()
+
+    val repos = parseGitHubSearchRepos(searchBody)
+    if (repos.isEmpty()) return@coroutineScope emptyList()
+
+    val probeJobs = repos.map { (fullName, defaultBranch) ->
+      async(Dispatchers.IO) {
+        val branches = listOf(defaultBranch, "main", "master").distinct()
+        for (branch in branches) {
+          for (path in discoveryCandidatePaths) {
+            val jsDelivrUrl = "https://cdn.jsdelivr.net/gh/$fullName@$branch/$path"
+            val rawUrl = "https://raw.githubusercontent.com/$fullName/$branch/$path"
+            for (candidateUrl in listOf(jsDelivrUrl, rawUrl)) {
+              val body = runCatching { downloadText(candidateUrl) }.getOrNull() ?: continue
+              val parsed = ConfigParser.parseSubscription(body, sourceLabel = "GitHub:$fullName")
+              if (parsed.isNotEmpty()) {
+                return@async candidateUrl
+              }
+            }
+          }
+        }
+        null
+      }
+    }
+
+    probeJobs.awaitAll()
+      .filterNotNull()
+      .distinct()
+      .take(MAX_DISCOVERED_FEED_URLS)
+  }
+
   suspend fun fetchAllServers(
     customUrls: List<String> = emptyList(),
+    discoveredUrls: List<String> = emptyList(),
     includeOpenVpn: Boolean = false,
     maxCandidates: Int = MAX_CHECK_CANDIDATES,
   ): FetchResult = coroutineScope {
@@ -136,9 +248,26 @@ class ServerRepository(
       )
     }
 
+    val knownUrls = (defaultFeeds.flatMap { it.urls } + customUrls.map { it.trim() }).toSet()
+    val discoveredFeeds = discoveredUrls
+      .map { it.trim() }
+      .filter { it.startsWith("http://") || it.startsWith("https://") }
+      .filterNot { it in knownUrls }
+      .distinct()
+      .mapIndexed { index, rawUrl ->
+        val mirror = toJsDelivrMirror(rawUrl)
+        val orderedUrls = listOfNotNull(mirror, rawUrl).distinct()
+        SubscriptionFeed(
+          id = "github_discovered_$index",
+          label = "GitHub Auto #${index + 1}",
+          urls = orderedUrls,
+        )
+      }
+
     val allFeeds = buildList {
       addAll(customFeeds)
       addAll(defaultFeeds)
+      addAll(discoveredFeeds)
       if (includeOpenVpn) add(vpnGateFeed)
     }
 
@@ -229,11 +358,14 @@ class ServerRepository(
     return FeedOutcome(servers = emptyList(), error = lastError)
   }
 
-  private suspend fun downloadText(url: String): String = withContext(Dispatchers.IO) {
+  private suspend fun downloadText(
+    url: String,
+    acceptHeader: String = "application/json, text/plain, */*",
+  ): String = withContext(Dispatchers.IO) {
     val request = Request.Builder()
       .url(url)
       .header("User-Agent", "TapTunnel-Android/1.0")
-      .header("Accept", "application/json, text/plain, */*")
+      .header("Accept", acceptHeader)
       .get()
       .build()
 

@@ -81,7 +81,8 @@ class TapTunnelVpnService : VpnService() {
     const val AUTO_HOP_PROBE_TIMEOUT_MS = 5_000L
     const val WATCHDOG_INTERVAL_MS = 60_000L
     const val WATCHDOG_FAILURE_THRESHOLD = 2
-    const val DEFAULT_MAX_AUTO_HOP_ATTEMPTS = 15
+    const val DEFAULT_MAX_AUTO_HOP_ATTEMPTS = AutoHopSelector.MAX_COUNTRY_HOP_NODES
+    const val AUTO_FASTEST_MAX_HOP_ATTEMPTS = AutoHopSelector.MAX_AUTO_FASTEST_HOP_ATTEMPTS
 
     private const val NOTIFICATION_CHANNEL_ID = "taptunnel_vpn_channel"
     private const val NOTIFICATION_ID = 1042
@@ -231,12 +232,18 @@ class TapTunnelVpnService : VpnService() {
         val preExcludedIds = intent.getStringArrayListExtra(EXTRA_EXCLUDED_SERVER_IDS).orEmpty()
         if (hopAttempt == 1) {
           triedHopServerIds.clear()
+          triedHopServerIds.addAll(TunnelStateHolder.getSessionFailedKeys())
         }
         if (preExcludedIds.isNotEmpty()) {
           triedHopServerIds.addAll(preExcludedIds)
         }
         if (serverId.isNotBlank()) {
           triedHopServerIds.add(serverId)
+          TunnelStateHolder.getCandidatePool().firstOrNull { it.id == serverId }?.let { srv ->
+            if (srv.endpointKey.isNotBlank()) {
+              triedHopServerIds.add(srv.endpointKey)
+            }
+          }
         }
 
         val notifText = if (serverId.isNotBlank()) {
@@ -324,13 +331,14 @@ class TapTunnelVpnService : VpnService() {
                   ?: AutoHopSelector.normalizeCountryCode(prefs.selectedServer?.countryCode)
                   ?: TunnelStateHolder.getStrictCountryCode()
               }
+              val hopLimit = if (currentIsAutoFastest) AUTO_FASTEST_MAX_HOP_ATTEMPTS else DEFAULT_MAX_AUTO_HOP_ATTEMPTS
               startSingBoxTunnelInternal(
                 configJson = fallbackConfig,
                 serverLabel = lastSingBoxLabel,
                 mixedPort = lastMixedPort,
                 serverId = lastServerId,
                 hopAttempt = 1,
-                hopMax = DEFAULT_MAX_AUTO_HOP_ATTEMPTS,
+                hopMax = hopLimit,
                 generation = generation,
               )
             }
@@ -376,19 +384,24 @@ class TapTunnelVpnService : VpnService() {
       )
       if (!configJson.isNullOrBlank()) {
         triedHopServerIds.clear()
+        triedHopServerIds.addAll(TunnelStateHolder.getSessionFailedKeys())
         triedHopServerIds.add(candidate.id)
+        if (candidate.endpointKey.isNotBlank()) {
+          triedHopServerIds.add(candidate.endpointKey)
+        }
         TunnelStateHolder.setActiveServerDisplay(candidate)
         TunnelStateHolder.addLog(
           "Запуск из кэша (виджет/плитка): ${candidate.countryFlag} ${GeoIpResolver.countryNameRu(candidate.countryCode)}",
           LogLevel.INFO,
         )
+        val hopLimit = if (prefs.isAutoFastestSelected) AUTO_FASTEST_MAX_HOP_ATTEMPTS else DEFAULT_MAX_AUTO_HOP_ATTEMPTS
         startSingBoxTunnelInternal(
           configJson = configJson,
           serverLabel = "${candidate.countryFlag} ${candidate.name}".trim(),
           mixedPort = SingBoxConfigBuilder.DEFAULT_MIXED_PROXY_PORT,
           serverId = candidate.id,
           hopAttempt = 1,
-          hopMax = DEFAULT_MAX_AUTO_HOP_ATTEMPTS,
+          hopMax = hopLimit,
           generation = generation,
         )
         return
@@ -427,19 +440,25 @@ class TapTunnelVpnService : VpnService() {
     mergedPool: List<VpnServer>,
     strictCountry: String?,
   ): VpnServer? {
+    val failedKeys = TunnelStateHolder.getSessionFailedKeys()
+    val isAutoFastest = strictCountry == null
     val preferred = listOfNotNull(prefs.lastWorkingServer, prefs.selectedServer)
       .firstOrNull { srv ->
-        !srv.isRuRelay &&
+        srv.id !in failedKeys &&
+          srv.endpointKey !in failedKeys &&
+          !srv.isRuRelay &&
           !srv.countryCode.equals("RU", ignoreCase = true) &&
           srv.verifyState != ServerVerifyState.TIMEOUT &&
           SingBoxConfigBuilder.isConfigSupported(srv) &&
+          (!isAutoFastest || AutoHopSelector.isAutoFastestPreferredProtocol(srv)) &&
           (strictCountry == null || srv.countryCode.equals(strictCountry, ignoreCase = true))
       }
     if (preferred != null) return preferred
     return AutoHopSelector.pickNextCandidate(
       servers = mergedPool,
       strictCountryCode = strictCountry,
-      excludedIds = emptySet(),
+      excludedIds = failedKeys,
+      isAutoFastest = isAutoFastest,
     )
   }
 
@@ -741,6 +760,7 @@ class TapTunnelVpnService : VpnService() {
 
     if (failedServerId.isNotBlank()) {
       triedHopServerIds.add(failedServerId)
+      TunnelStateHolder.recordSessionFailedServerId(failedServerId)
       TunnelStateHolder.markPoolServerTimeout(failedServerId)
     }
 
@@ -754,7 +774,7 @@ class TapTunnelVpnService : VpnService() {
       val candidate = AutoHopSelector.pickNextCandidate(
         servers = pool,
         strictCountryCode = strictCountry,
-        excludedIds = triedHopServerIds,
+        excludedIds = triedHopServerIds + TunnelStateHolder.getSessionFailedKeys(),
         isAutoFastest = isAutoFastest,
       )
       if (candidate == null) {
@@ -769,6 +789,9 @@ class TapTunnelVpnService : VpnService() {
       }
 
       triedHopServerIds.add(candidate.id)
+      if (candidate.endpointKey.isNotBlank()) {
+        triedHopServerIds.add(candidate.endpointKey)
+      }
       val configJson = SingBoxConfigBuilder.buildConfigJson(
         server = candidate,
         tunMtu = currentSettings.mtu,
@@ -778,6 +801,7 @@ class TapTunnelVpnService : VpnService() {
         tunStack = currentSettings.tunStack,
       )
       if (configJson.isNullOrBlank()) {
+        TunnelStateHolder.recordSessionFailedServer(candidate)
         TunnelStateHolder.markPoolServerTimeout(candidate.id)
         currentAttempt++
         continue
@@ -864,10 +888,15 @@ class TapTunnelVpnService : VpnService() {
               "Watchdog: 2 проверки подряд не прошли — запуск Auto-Hop на резервный узел…",
               LogLevel.WARN,
             )
+            val watchdogHopMax = if (currentIsAutoFastest) {
+              AUTO_FASTEST_MAX_HOP_ATTEMPTS
+            } else {
+              DEFAULT_MAX_AUTO_HOP_ATTEMPTS
+            }
             TunnelStateHolder.emitAutoHopTimeout(
               serverId = serverId,
               attempt = 1,
-              maxAttempts = DEFAULT_MAX_AUTO_HOP_ATTEMPTS,
+              maxAttempts = watchdogHopMax,
               generation = generation,
               strictCountryCode = currentStrictCountryCode,
             )
@@ -875,7 +904,7 @@ class TapTunnelVpnService : VpnService() {
             performServiceAutoHop(
               failedServerId = serverId,
               attempt = 1,
-              maxAttempts = DEFAULT_MAX_AUTO_HOP_ATTEMPTS,
+              maxAttempts = watchdogHopMax,
               generation = generation,
               fromWatchdog = true,
             )

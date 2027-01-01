@@ -51,10 +51,17 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   private var activeHopCountryCode: String? = null
   private val triedHopServerIds = mutableSetOf<String>()
   private var manualExcludedHopIds: Set<String> = emptySet()
+  private var cachedDiscoveredUrls: List<String> = emptyList()
+  private var lastDiscoveryUpdatedMillis: Long? = null
+
+  val sessionFailedServerIds: MutableSet<String>
+    get() = TunnelStateHolder.sessionFailedServerIds
 
   init {
     viewModelScope.launch {
       prefsRepository.prefsFlow.collect { prefs ->
+        cachedDiscoveredUrls = prefs.discoveredUrls
+        lastDiscoveryUpdatedMillis = prefs.discoveryLastUpdatedMillis
         val manualParsed = parseManualLinks(prefs.manualLinks)
         if (!hasHydratedFromPrefs) {
           hasHydratedFromPrefs = true
@@ -137,6 +144,9 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
 
     cancelVerifyTop15()
     cancelSpeedTest()
+    TunnelStateHolder.clearSessionFailedServers()
+    triedHopServerIds.clear()
+    manualExcludedHopIds = emptySet()
 
     val customUrls = _uiState.value.customSubscriptionUrls
     val includeOpenVpn = _uiState.value.openVpnEnabled
@@ -148,15 +158,36 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
           errorMessage = null,
           verifyStatusMessage = "",
           speedTestStatusMessage = "",
-          fetchStatusMessage = "Загрузка подписок и зеркал jsDelivr…",
+          fetchStatusMessage = "Загрузка свежих vpn-keys и зеркал jsDelivr…",
           healthProgress = HealthCheckProgress(0, 0, 0, isRunning = false),
         )
       }
 
       try {
         speedTestManager.resetErrorLogBudget()
+        val discoveredUrls = if (ServerRepository.shouldRunGitHubDiscovery(lastDiscoveryUpdatedMillis)) {
+          val found = runCatching { repository.discoverFreshFeedUrls() }.getOrDefault(emptyList())
+          val effective = if (found.isNotEmpty()) found else cachedDiscoveredUrls
+          cachedDiscoveredUrls = effective
+          val now = System.currentTimeMillis()
+          lastDiscoveryUpdatedMillis = now
+          viewModelScope.launch {
+            prefsRepository.saveDiscoveredUrls(effective, now)
+          }
+          if (found.isNotEmpty()) {
+            TunnelStateHolder.addLog(
+              "GitHub API автопоиск: найдено ${found.size} свежих подписок из топика vpn-keys",
+              LogLevel.INFO,
+            )
+          }
+          effective
+        } else {
+          cachedDiscoveredUrls
+        }
+
         val result = repository.fetchAllServers(
           customUrls = customUrls,
+          discoveredUrls = discoveredUrls,
           includeOpenVpn = includeOpenVpn,
         )
 
@@ -705,8 +736,17 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
 
   fun selectAutoFastestRegion(): VpnServer? {
     manualExcludedHopIds = emptySet()
-    val best = _uiState.value.visibleServers
-      .firstOrNull { it.verifyState != ServerVerifyState.TIMEOUT && SingBoxConfigBuilder.isConfigSupported(it) }
+    val failedKeys = TunnelStateHolder.getSessionFailedKeys()
+    val best = AutoHopSelector.pickNextCandidate(
+      servers = _uiState.value.visibleServers,
+      strictCountryCode = null,
+      excludedIds = failedKeys,
+      isAutoFastest = true,
+    ) ?: _uiState.value.visibleServers
+      .firstOrNull {
+        AutoHopSelector.isAutoFastestPreferredProtocol(it) &&
+          SingBoxConfigBuilder.isConfigSupported(it)
+      }
       ?: _uiState.value.bestForeignServer
     _uiState.update {
       it.copy(
@@ -736,7 +776,8 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
 
   /**
    * Cancels any active Auto-Hop cycle and advances strictly to `currentIndex + 1` inside the
-   * selected country (up to 15 nodes; cross-country switching is allowed ONLY in «Самый быстрый регион»).
+   * selected country (up to 15 nodes; in «Самый быстрый регион» — up to 25 Reality/Hysteria2 nodes),
+   * strictly skipping any node whose `id` or `host:port` is in [sessionFailedServerIds].
    */
   fun selectNextServer(): VpnServer? {
     // Immediately invalidate any in-flight Auto-Hop generation before choosing next index
@@ -750,6 +791,8 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
       selectedCountryCode = state.selectedCountryCode,
       isAutoFastest = state.isAutoFastestSelected,
       maxCountryNodes = MAX_AUTO_HOP_ATTEMPTS,
+      sessionFailedIds = TunnelStateHolder.getSessionFailedKeys(),
+      maxAutoFastestNodes = AUTO_FASTEST_MAX_HOP_ATTEMPTS,
     ) ?: return null
 
     val nextServer = step.server
@@ -804,8 +847,12 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
       manualExcludedHopIds = emptySet()
     }
     triedHopServerIds.clear()
+    triedHopServerIds.addAll(TunnelStateHolder.getSessionFailedKeys())
     triedHopServerIds.addAll(manualExcludedHopIds)
     triedHopServerIds.add(server.id)
+    if (server.endpointKey.isNotBlank()) {
+      triedHopServerIds.add(server.endpointKey)
+    }
     val state = _uiState.value
     syncTunnelCandidatePool(state, preferredCountryOverride = activeHopCountryCode)
     TunnelStateHolder.setActiveServerDisplay(server)
@@ -873,7 +920,12 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
 
   fun markServerTimeout(serverId: String) {
     if (serverId.isBlank()) return
+    TunnelStateHolder.recordSessionFailedServerId(serverId)
     _uiState.update { state ->
+      val matchedEndpoint = state.allCheckedServers.firstOrNull { it.id == serverId }?.endpointKey
+      if (!matchedEndpoint.isNullOrBlank()) {
+        sessionFailedServerIds.add(matchedEndpoint)
+      }
       val markedList = state.allCheckedServers.map { s ->
         if (s.id == serverId && s.verifyState != ServerVerifyState.VERIFIED) {
           s.copy(verifyState = ServerVerifyState.TIMEOUT)
@@ -913,9 +965,12 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   fun handleAutoHopTimeout(failedServerId: String, generation: Long): VpnServer? {
     if (generation == 0L || generation != activeHopGeneration) return null
     triedHopServerIds.add(failedServerId)
+    TunnelStateHolder.recordSessionFailedServerId(failedServerId)
 
     var nextCandidate: VpnServer? = null
     _uiState.update { state ->
+      val failedSrv = state.allCheckedServers.firstOrNull { it.id == failedServerId }
+      TunnelStateHolder.recordSessionFailedServer(failedSrv)
       val markedList = state.allCheckedServers.map { s ->
         if (s.id == failedServerId && s.verifyState != ServerVerifyState.VERIFIED) {
           s.copy(verifyState = ServerVerifyState.TIMEOUT)
@@ -933,7 +988,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
       val picked = AutoHopSelector.pickNextCandidate(
         servers = markedList,
         strictCountryCode = strictCountry,
-        excludedIds = triedHopServerIds,
+        excludedIds = triedHopServerIds + TunnelStateHolder.getSessionFailedKeys(),
         isAutoFastest = state.isAutoFastestSelected,
       )
       nextCandidate = picked
@@ -956,6 +1011,9 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
     syncWidgetWithCurrentSelection(snapshot)
     if (chosen != null) {
       triedHopServerIds.add(chosen.id)
+      if (chosen.endpointKey.isNotBlank()) {
+        triedHopServerIds.add(chosen.endpointKey)
+      }
       viewModelScope.launch {
         prefsRepository.saveSelectedServer(chosen)
       }
@@ -1038,7 +1096,8 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   companion object {
     const val TARGET_VERIFIED_COUNT = SpeedTestManager.TARGET_WORKING_SERVERS
     const val MANUAL_SOURCE_LABEL = "Вручную"
-    const val MAX_AUTO_HOP_ATTEMPTS = 15
+    const val MAX_AUTO_HOP_ATTEMPTS = AutoHopSelector.MAX_COUNTRY_HOP_NODES
+    const val AUTO_FASTEST_MAX_HOP_ATTEMPTS = AutoHopSelector.MAX_AUTO_FASTEST_HOP_ATTEMPTS
     const val AUTO_REFRESH_MAX_AGE_MS = 6L * 60L * 60L * 1000L
 
     fun shouldAutoRefresh(

@@ -14,16 +14,26 @@ data class ManualStepSelection(
 /**
  * Pure Kotlin Auto-Hop and "Next node" selection helper.
  *
- * Strictly enforces country isolation: when not in «Самый быстрый регион» mode, candidates
- * are picked **exclusively** from the chosen country (up to 15 nodes), never falling back
- * to other countries (e.g. `IO` or a cached `FR` node).
+ * - Strictly enforces country isolation: when not in «Самый быстрый регион» mode, candidates
+ *   are picked **exclusively** from the chosen country (up to 15 nodes), never falling back
+ *   to other countries.
+ * - In «Самый быстрый регион» mode (`isAutoFastest = true`), expands up to 25 attempts and
+ *   strictly restricts candidates to **VLESS • REALITY** and **Hysteria2** (excluding VMESS/WS/TLS).
+ * - Deduplicates against [excludedIds] using both `server.id` and `server.endpointKey` (`host:port`).
  */
 object AutoHopSelector {
 
   const val MAX_COUNTRY_HOP_NODES = 15
+  const val MAX_AUTO_FASTEST_HOP_ATTEMPTS = 25
 
   fun normalizeCountryCode(raw: String?): String? =
     raw?.trim()?.uppercase()?.takeIf { it.isNotBlank() && it != "UN" }
+
+  fun isAutoFastestPreferredProtocol(server: VpnServer): Boolean =
+    server.isReality || server.protocol == VpnProtocol.HYSTERIA2
+
+  private fun isExcluded(server: VpnServer, excludedKeys: Set<String>): Boolean =
+    server.id in excludedKeys || (server.endpointKey.isNotBlank() && server.endpointKey in excludedKeys)
 
   private fun protocolRank(server: VpnServer): Int = when {
     server.isReality -> 0
@@ -58,11 +68,12 @@ object AutoHopSelector {
     if (!isAutoFastest && strictCountry == null) return null
 
     val cleanPool = servers.filter { server ->
-      server.id !in excludedIds &&
+      !isExcluded(server, excludedIds) &&
         !server.isRuRelay &&
         !server.countryCode.equals("RU", ignoreCase = true) &&
         server.verifyState != ServerVerifyState.TIMEOUT &&
         SingBoxConfigBuilder.isConfigSupported(server) &&
+        (!isAutoFastest || isAutoFastestPreferredProtocol(server)) &&
         (isAutoFastest || server.countryCode.equals(strictCountry, ignoreCase = true))
     }
     if (cleanPool.isEmpty()) return null
@@ -77,12 +88,9 @@ object AutoHopSelector {
   }
 
   /**
-   * Cycles strictly to `currentIndex + 1` (up to [maxCountryNodes], default `15`) within the
-   * selected country when [isAutoFastest] is `false`. Cross-country switching is allowed **only**
-   * when [isAutoFastest] is `true`.
-   *
-   * Also returns [ManualStepSelection.skippedIds] containing earlier nodes (`0 until nextIndex`)
-   * so Auto-Hop starting from the selected node advances forward instead of jumping back to `#1`.
+   * Cycles strictly to `currentIndex + 1` (up to [maxCountryNodes] = `15` within the selected country,
+   * or up to [maxAutoFastestNodes] = `25` Reality/Hysteria2 nodes in «Самый быстрый регион»).
+   * Always skips any node whose `id` or `host:port` ([VpnServer.endpointKey]) is in [sessionFailedIds].
    */
   fun pickNextStepInSelectedRegion(
     visibleServers: List<VpnServer>,
@@ -90,24 +98,31 @@ object AutoHopSelector {
     selectedCountryCode: String?,
     isAutoFastest: Boolean,
     maxCountryNodes: Int = MAX_COUNTRY_HOP_NODES,
+    sessionFailedIds: Set<String> = emptySet(),
+    maxAutoFastestNodes: Int = MAX_AUTO_FASTEST_HOP_ATTEMPTS,
   ): ManualStepSelection? {
     val supported = visibleServers.filter {
       SingBoxConfigBuilder.isConfigSupported(it) &&
         !it.isRuRelay &&
-        !it.countryCode.equals("RU", ignoreCase = true)
+        !it.countryCode.equals("RU", ignoreCase = true) &&
+        !isExcluded(it, sessionFailedIds)
     }
     if (supported.isEmpty()) return null
 
     if (isAutoFastest) {
-      val currentIdx = supported.indexOfFirst { it.id == currentServer?.id }
-      if (supported.size <= 1) {
-        val single = supported.firstOrNull()?.takeIf { it.id != currentServer?.id } ?: return null
+      val autoPool = supported
+        .filter { isAutoFastestPreferredProtocol(it) }
+        .take(maxAutoFastestNodes.coerceAtLeast(1))
+      if (autoPool.isEmpty()) return null
+      val currentIdx = autoPool.indexOfFirst { it.id == currentServer?.id }
+      if (autoPool.size <= 1) {
+        val single = autoPool.firstOrNull()?.takeIf { it.id != currentServer?.id } ?: return null
         return ManualStepSelection(server = single, nextIndex = 0, skippedIds = emptySet())
       }
-      val nextIdx = if (currentIdx >= 0) (currentIdx + 1) % supported.size else 0
-      val picked = supported[nextIdx]
+      val nextIdx = if (currentIdx >= 0) (currentIdx + 1) % autoPool.size else 0
+      val picked = autoPool[nextIdx]
       val skipped = if (nextIdx > 0) {
-        supported.subList(0, nextIdx).map { it.id }.toSet()
+        autoPool.subList(0, nextIdx).flatMap { listOfNotNull(it.id, it.endpointKey.ifBlank { null }) }.toSet()
       } else {
         emptySet()
       }
@@ -134,7 +149,7 @@ object AutoHopSelector {
     val nextIdx = if (currentIdx >= 0) (currentIdx + 1) % cappedPool.size else 0
     val picked = cappedPool[nextIdx]
     val skipped = if (nextIdx > 0) {
-      cappedPool.subList(0, nextIdx).map { it.id }.toSet()
+      cappedPool.subList(0, nextIdx).flatMap { listOfNotNull(it.id, it.endpointKey.ifBlank { null }) }.toSet()
     } else {
       emptySet()
     }
@@ -147,12 +162,14 @@ object AutoHopSelector {
     selectedCountryCode: String?,
     isAutoFastest: Boolean,
     maxCountryNodes: Int = MAX_COUNTRY_HOP_NODES,
+    sessionFailedIds: Set<String> = emptySet(),
   ): VpnServer? = pickNextStepInSelectedRegion(
     visibleServers = visibleServers,
     currentServer = currentServer,
     selectedCountryCode = selectedCountryCode,
     isAutoFastest = isAutoFastest,
     maxCountryNodes = maxCountryNodes,
+    sessionFailedIds = sessionFailedIds,
   )?.server
 
   fun noWorkingNodesInCountryMessage(countryCode: String): String {

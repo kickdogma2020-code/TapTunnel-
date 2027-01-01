@@ -41,6 +41,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.model.KnownRegions
 import com.example.model.VpnConnectionState
+import com.example.servers.data.AutoHopSelector
 import com.example.servers.data.GeoIpResolver
 import com.example.servers.model.VpnServer
 import com.example.servers.ui.RegionPickerBottomSheet
@@ -167,11 +168,16 @@ fun TapTunnelApp(
     pendingExcludedIds = emptyList()
     if (result.resultCode == Activity.RESULT_OK) {
       if (targetServer != null) {
+        val hopLimit = if (targetIsAutoFastest) {
+          TapTunnelVpnService.AUTO_FASTEST_MAX_HOP_ATTEMPTS
+        } else {
+          TapTunnelVpnService.DEFAULT_MAX_AUTO_HOP_ATTEMPTS
+        }
         viewModel.startSingBoxService(
           server = targetServer,
           bypassRuTraffic = latestBypassRu,
           hopAttempt = 1,
-          hopMaxAttempts = TapTunnelVpnService.DEFAULT_MAX_AUTO_HOP_ATTEMPTS,
+          hopMaxAttempts = hopLimit,
           hopGeneration = targetGeneration,
           strictCountryCode = targetStrictCountry,
           isAutoFastest = targetIsAutoFastest,
@@ -197,11 +203,16 @@ fun TapTunnelApp(
         )
       }
     } else {
+      val hopLimit = if (isAutoFastest) {
+        TapTunnelVpnService.AUTO_FASTEST_MAX_HOP_ATTEMPTS
+      } else {
+        TapTunnelVpnService.DEFAULT_MAX_AUTO_HOP_ATTEMPTS
+      }
       val consentIntent = viewModel.connectSingBoxOrPrepare(
         server = server,
         bypassRuTraffic = latestBypassRu,
         hopAttempt = 1,
-        hopMaxAttempts = TapTunnelVpnService.DEFAULT_MAX_AUTO_HOP_ATTEMPTS,
+        hopMaxAttempts = hopLimit,
         hopGeneration = generation,
         strictCountryCode = strictCountry,
         isAutoFastest = isAutoFastest,
@@ -243,11 +254,12 @@ fun TapTunnelApp(
       preferredCountryCode = lockedCountry,
       preserveManualExclusions = preserveManualExclusions,
     )
-    val excludedIds = if (preserveManualExclusions) {
+    val manualExcluded = if (preserveManualExclusions) {
       serverListViewModel.getManualExcludedHopIds()
     } else {
       emptyList()
     }
+    val excludedIds = (manualExcluded + TunnelStateHolder.getSessionFailedKeys()).distinct()
     val needsNotificationPerm = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
       ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
       PackageManager.PERMISSION_GRANTED
@@ -277,13 +289,24 @@ fun TapTunnelApp(
       serverListViewModel.cancelVerifyTop15()
       viewModel.stopVpnService()
     } else {
+      val failedKeys = TunnelStateHolder.getSessionFailedKeys()
       val selected = serverListState.selectedServer?.takeIf {
         !it.isRuRelay &&
           !it.countryCode.equals("RU", ignoreCase = true) &&
-          SingBoxConfigBuilder.supportsSingBox(it.protocol)
+          SingBoxConfigBuilder.supportsSingBox(it.protocol) &&
+          it.id !in failedKeys &&
+          it.endpointKey !in failedKeys
       }
       val targetServer = when {
-        serverListState.isAutoFastestSelected -> serverListState.bestForeignServer ?: selected
+        serverListState.isAutoFastestSelected -> {
+          AutoHopSelector.pickNextCandidate(
+            servers = serverListState.visibleServers,
+            strictCountryCode = null,
+            excludedIds = failedKeys,
+            isAutoFastest = true,
+          ) ?: selected?.takeIf { AutoHopSelector.isAutoFastestPreferredProtocol(it) }
+            ?: serverListState.bestForeignServer
+        }
         selected != null -> selected
         else -> serverListState.bestForeignServer
       }

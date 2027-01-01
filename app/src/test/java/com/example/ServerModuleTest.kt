@@ -532,29 +532,57 @@ class ServerModuleTest {
   }
 
   @Test
-  fun serverRepository_includesVerifiedIgareckOpenRayBarryFarYebekheZieng2AndTiagorrgFeeds() {
+  fun serverRepository_includesFreshHourlyVpnKeysFeedsAndGitHubDiscovery() {
     assertEquals(15L, ServerRepository.TIMEOUT_SECONDS)
     assertEquals(500, ServerRepository.MAX_CHECK_CANDIDATES)
     assertEquals(500, ServerHealthChecker.MAX_TCP_CANDIDATES)
     val allUrls = ServerRepository.defaultFeeds.flatMap { it.urls }
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/aviamastersgh/vpn-free-russia@main/subscriptions/vless.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/aviamastersgh/vpn-free-russia@main/subscriptions/all.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/luxxuria/harvester@main/output/vless.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/luxxuria/harvester@main/subscriptions/all.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/flaafix/AetrisVPN-black-list@main/black_list.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/flaafix/AetrisVPN@main/subscriptions/vless.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/Subzio/subzio@main/subscriptions/vless.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/pog7x/vpn-configs@main/sub.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/happ-tmn/happ-tmn-subscriptions@main/subscriptions/vless.txt"))
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/BLACK_VLESS_RUS_mobile.txt"))
     assertTrue(allUrls.contains("https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/BLACK_VLESS_RUS_mobile.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/BLACK_VLESS_RUS.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/sakha1370/OpenRay@main/output/all_valid_proxies.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/vless.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/yebekhe/vpn-configs@main/subscriptions/xray/normal/reality"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/zieng2/wl@main/vless.txt"))
-    assertTrue(allUrls.none { it.contains("ebrasha", ignoreCase = true) })
-    assertTrue(allUrls.none { it.contains("mahdibland", ignoreCase = true) })
-    assertTrue(allUrls.none { it.contains("AvenCores", ignoreCase = true) })
-    assertTrue(allUrls.none { it.contains("kort0881", ignoreCase = true) })
-    assertTrue(allUrls.contains("https://tiagorrg.github.io/vless-checker/docs/keys.json"))
+    assertEquals(
+      "https://api.github.com/search/repositories?q=topic:vpn-keys+russia&sort=updated&order=desc&per_page=10",
+      ServerRepository.GITHUB_TOPIC_SEARCH_URL,
+    )
+    assertEquals(24L * 60L * 60L * 1000L, ServerRepository.DISCOVERY_MAX_AGE_MS)
+    val now = 1_750_000_000_000L
+    assertTrue(ServerRepository.shouldRunGitHubDiscovery(null, now))
+    assertEquals(false, ServerRepository.shouldRunGitHubDiscovery(now - 3_600_000L, now))
+    assertTrue(ServerRepository.shouldRunGitHubDiscovery(now - ServerRepository.DISCOVERY_MAX_AGE_MS, now))
+
+    val parsedRepos = ServerRepository.parseGitHubSearchRepos(
+      """
+      {
+        "items": [
+          {"full_name": "aviamastersgh/vpn-free-russia", "default_branch": "main"},
+          {"full_name": "someone/fresh-vpn-keys", "default_branch": "master"},
+          {"full_name": "another/vless-russia", "default_branch": "main"}
+        ]
+      }
+      """.trimIndent(),
+    )
+    assertEquals(
+      listOf("someone/fresh-vpn-keys" to "master", "another/vless-russia" to "main"),
+      parsedRepos,
+    )
+
     assertEquals(5_000L, TapTunnelVpnService.AUTO_HOP_PROBE_TIMEOUT_MS)
     assertEquals(60_000L, TapTunnelVpnService.WATCHDOG_INTERVAL_MS)
     assertEquals(2, TapTunnelVpnService.WATCHDOG_FAILURE_THRESHOLD)
     assertEquals(15, TapTunnelVpnService.DEFAULT_MAX_AUTO_HOP_ATTEMPTS)
+    assertEquals(25, TapTunnelVpnService.AUTO_FASTEST_MAX_HOP_ATTEMPTS)
     assertEquals(15, ServerListViewModel.MAX_AUTO_HOP_ATTEMPTS)
+    assertEquals(25, ServerListViewModel.AUTO_FASTEST_MAX_HOP_ATTEMPTS)
     assertEquals(15, AutoHopSelector.MAX_COUNTRY_HOP_NODES)
+    assertEquals(25, AutoHopSelector.MAX_AUTO_FASTEST_HOP_ATTEMPTS)
     assertEquals("КАНАЛ ПРОВЕРЕН • ИНТЕРНЕТ РАБОТАЕТ", TunnelStateHolder.VERIFIED_STATUS_MESSAGE)
   }
 
@@ -708,22 +736,25 @@ class ServerModuleTest {
 
   @Test
   fun autoHopCandidatePicker_enforcesStrictCountryIsolationAndCrossCountryOnlyInAutoMode() {
+    val vmessWsTlsJson = """
+      {"v":"2","ps":"🇩🇪 DE VMess","add":"de-vmess.example.net","port":"443","id":"11111111-1111-1111-1111-111111111111","aid":"0","net":"ws","type":"none","host":"cdn.example.net","path":"/ws","tls":"tls","sni":"de-vmess.example.net"}
+    """.trimIndent()
     val parsed = ConfigParser.parseSubscription(
       listOf(
         "vless://22222222-2222-2222-2222-222222222222@us-dead.example.net:443?security=reality&sni=www.microsoft.com&pbk=pubKey&type=tcp#%F0%9F%87%BA%F0%9F%87%B8%20US1",
         "vless://22222222-2222-2222-2222-222222222222@us-next.example.net:443?security=reality&sni=www.microsoft.com&pbk=pubKey&type=tcp#%F0%9F%87%BA%F0%9F%87%B8%20US2",
-        "trojan://p3@de-fast.example.net:443?security=tls&sni=de-fast.example.net#%F0%9F%87%A9%F0%9F%87%AA%20DE1",
-        "trojan://p4@fr-verified.example.net:443?security=tls&sni=fr-verified.example.net#%F0%9F%87%AB%F0%9F%87%B7%20FR1",
+        "vmess://${b64(vmessWsTlsJson)}",
+        "hy2://hyPass@fr-verified.example.net:8443?sni=fr-verified.example.net#%F0%9F%87%AB%F0%9F%87%B7%20FR1",
       ).joinToString("\n"),
     )
     val servers = listOf(
       parsed[0].copy(isAvailable = true, pingMs = 20L, verifyState = ServerVerifyState.TIMEOUT),
       parsed[1].copy(isAvailable = true, pingMs = 95L, verifyState = ServerVerifyState.UNCHECKED),
-      parsed[2].copy(isAvailable = true, pingMs = 25L, verifyState = ServerVerifyState.UNCHECKED),
+      parsed[2].copy(isAvailable = true, pingMs = 10L, verifyState = ServerVerifyState.VERIFIED, verifiedPingMs = 12L),
       parsed[3].copy(isAvailable = true, pingMs = 15L, verifyState = ServerVerifyState.VERIFIED, verifiedPingMs = 30L),
     )
 
-    // With strict country US, skips us-dead (TIMEOUT) and picks us-next even though de-fast/fr-verified have lower ping
+    // With strict country US, skips us-dead (TIMEOUT) and picks us-next even though de-vmess/fr-verified have lower ping
     val nextSameCountry = ServerListViewModel.pickNextAutoHopCandidate(
       servers = servers,
       preferredCountryCode = "US",
@@ -752,13 +783,25 @@ class ServerModuleTest {
     )
     assertNull(blockedWithoutAutoFastest)
 
-    // Only when isAutoFastest = true & strictCountryCode == null (Самый быстрый регион), cross-country fallback is allowed
+    // In «Самый быстрый регион», skips VMESS • WS • TLS (even if verified/low ping!) and picks only Reality / Hysteria2
     val autoFastest = ServerListViewModel.pickNextAutoHopCandidate(
       servers = servers,
       preferredCountryCode = null,
       excludedIds = setOf(servers[0].id, servers[1].id),
     )
     assertEquals("fr-verified.example.net", autoFastest?.host)
+
+    // Excluding by host:port (endpointKey) blocks duplicate endpoints in sessionFailedServerIds
+    TunnelStateHolder.clearSessionFailedServers()
+    TunnelStateHolder.recordSessionFailedServer(servers[3])
+    val skippedByEndpoint = AutoHopSelector.pickNextCandidate(
+      servers = listOf(servers[3].copy(id = "different_id_same_host_port"), servers[2]),
+      strictCountryCode = null,
+      excludedIds = TunnelStateHolder.getSessionFailedKeys(),
+      isAutoFastest = true,
+    )
+    assertNull(skippedByEndpoint)
+    TunnelStateHolder.clearSessionFailedServers()
 
     // "Следующий ↻" strictly cycles to currentIndex + 1 (up to 15 nodes within DE) and never jumps back to #1 or to FR/US
     val dePool = (1..18).map { i ->

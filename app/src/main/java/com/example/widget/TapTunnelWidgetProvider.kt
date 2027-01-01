@@ -92,7 +92,7 @@ class TapTunnelWidgetProvider : AppWidgetProvider() {
       views.setTextColor(R.id.widget_ip_line, Color.parseColor("#FFFFFFFF"))
 
       views.setTextViewText(R.id.widget_country_line, snapshot.regionDisplayText)
-      views.setTextColor(R.id.widget_country_line, Color.parseColor("#FFE5E7EB"))
+      views.setTextColor(R.id.widget_country_line, Color.parseColor("#FFF3F4F6"))
 
       views.setImageViewResource(R.id.widget_toggle_button, R.drawable.ic_widget_power)
       views.setInt(

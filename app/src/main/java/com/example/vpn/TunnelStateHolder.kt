@@ -10,6 +10,7 @@ import com.example.model.VpnConnectionState
 import com.example.servers.data.GeoIpResolver
 import com.example.servers.model.ServerVerifyState
 import com.example.servers.model.VpnServer
+import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -46,6 +47,7 @@ object TunnelStateHolder {
   private val candidatePoolRef = AtomicReference<List<VpnServer>>(emptyList())
   private val strictCountryRef = AtomicReference<String?>(null)
   private val isAutoFastestRef = AtomicBoolean(true)
+  val sessionFailedServerIds: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
   @Volatile private var activeFlagValue: String = "⚡"
   @Volatile private var activeCountryNameRuValue: String = "Самый быстрый"
 
@@ -82,8 +84,41 @@ object TunnelStateHolder {
 
   fun isAutoFastestMode(): Boolean = isAutoFastestRef.get()
 
+  fun recordSessionFailedServer(server: VpnServer?) {
+    if (server == null) return
+    if (server.id.isNotBlank()) {
+      sessionFailedServerIds.add(server.id)
+    }
+    if (server.endpointKey.isNotBlank()) {
+      sessionFailedServerIds.add(server.endpointKey)
+    }
+  }
+
+  fun recordSessionFailedServerId(serverId: String) {
+    if (serverId.isBlank()) return
+    sessionFailedServerIds.add(serverId)
+    candidatePoolRef.get().firstOrNull { it.id == serverId }?.let { srv ->
+      if (srv.endpointKey.isNotBlank()) {
+        sessionFailedServerIds.add(srv.endpointKey)
+      }
+    }
+  }
+
+  fun getSessionFailedKeys(): Set<String> = synchronized(sessionFailedServerIds) {
+    sessionFailedServerIds.toSet()
+  }
+
+  fun isSessionFailed(server: VpnServer): Boolean = synchronized(sessionFailedServerIds) {
+    server.id in sessionFailedServerIds || server.endpointKey in sessionFailedServerIds
+  }
+
+  fun clearSessionFailedServers() {
+    sessionFailedServerIds.clear()
+  }
+
   fun markPoolServerTimeout(serverId: String) {
     if (serverId.isBlank()) return
+    recordSessionFailedServerId(serverId)
     candidatePoolRef.updateAndGet { pool ->
       pool.map { srv ->
         if (srv.id == serverId && srv.verifyState != ServerVerifyState.VERIFIED) {
