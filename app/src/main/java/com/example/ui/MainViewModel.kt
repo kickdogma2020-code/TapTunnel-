@@ -110,6 +110,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     hopGeneration: Long = 0L,
     strictCountryCode: String? = null,
     isAutoFastest: Boolean = strictCountryCode.isNullOrBlank(),
+    excludedServerIds: List<String> = emptyList(),
   ): Intent? {
     val currentSettings = settings.value
     val mixedPort = SingBoxConfigBuilder.DEFAULT_MIXED_PROXY_PORT
@@ -140,6 +141,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       hopGeneration = hopGeneration,
       strictCountryCode = strictCountryCode,
       isAutoFastest = isAutoFastest,
+      excludedServerIds = excludedServerIds,
     )
     return null
   }
@@ -153,6 +155,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     hopGeneration: Long = 0L,
     strictCountryCode: String? = null,
     isAutoFastest: Boolean = strictCountryCode.isNullOrBlank(),
+    excludedServerIds: List<String> = emptyList(),
   ) {
     val currentSettings = settings.value
     val mixedPort = SingBoxConfigBuilder.DEFAULT_MIXED_PROXY_PORT
@@ -178,6 +181,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       hopGeneration = hopGeneration,
       strictCountryCode = strictCountryCode,
       isAutoFastest = isAutoFastest,
+      excludedServerIds = excludedServerIds,
     )
     ContextCompat.startForegroundService(context, intent)
   }

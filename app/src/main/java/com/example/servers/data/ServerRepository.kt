@@ -51,19 +51,27 @@ class ServerRepository(
         ),
       ),
       SubscriptionFeed(
-        id = "ebrasha_vless",
-        label = "Ebrasha VLESS Pool",
+        id = "sakha1370_openray",
+        label = "Sakha1370 OpenRay (Valid Proxies)",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/ebrasha/free-v2ray-public-list@main/vless_configs.txt",
-          "https://raw.githubusercontent.com/ebrasha/free-v2ray-public-list/main/vless_configs.txt",
+          "https://cdn.jsdelivr.net/gh/sakha1370/OpenRay@main/output/all_valid_proxies.txt",
+          "https://raw.githubusercontent.com/sakha1370/OpenRay/main/output/all_valid_proxies.txt",
         ),
       ),
       SubscriptionFeed(
-        id = "mahdibland_vless",
-        label = "Mahdibland VLESS Aggregator",
+        id = "barryfar_vless",
+        label = "Barry-far VLESS Pool",
         urls = listOf(
-          "https://cdn.jsdelivr.net/gh/mahdibland/V2RayAggregator@master/sub/splitted/vless.txt",
-          "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/sub/splitted/vless.txt",
+          "https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/vless.txt",
+          "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/vless.txt",
+        ),
+      ),
+      SubscriptionFeed(
+        id = "yebekhe_reality",
+        label = "Yebekhe Reality Pool",
+        urls = listOf(
+          "https://cdn.jsdelivr.net/gh/yebekhe/vpn-configs@main/subscriptions/xray/normal/reality",
+          "https://raw.githubusercontent.com/yebekhe/vpn-configs/main/subscriptions/xray/normal/reality",
         ),
       ),
       SubscriptionFeed(

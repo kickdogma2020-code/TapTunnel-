@@ -80,25 +80,20 @@ class TapTunnelWidgetProvider : AppWidgetProvider() {
     ) {
       val snapshot = resolveSnapshot(context)
       val views = RemoteViews(context.packageName, R.layout.widget_taptunnel)
+      val isActive = snapshot.isConnected || snapshot.isConnecting
 
-      val dotRes = when {
-        snapshot.isConnected -> R.drawable.widget_dot_green
-        snapshot.isConnecting -> R.drawable.widget_dot_amber
-        else -> R.drawable.widget_dot_gray
-      }
-      views.setImageViewResource(R.id.widget_status_dot, dotRes)
       views.setTextViewText(R.id.widget_status_line, snapshot.topStatusText)
       views.setTextColor(
         R.id.widget_status_line,
-        when {
-          snapshot.isConnected -> Color.parseColor("#FFE8FBF3")
-          snapshot.isConnecting -> Color.parseColor("#FFFFD166")
-          else -> Color.parseColor("#FFF4F7FB")
-        },
+        if (isActive) Color.parseColor("#FFFACC15") else Color.parseColor("#FF9CA3AF"),
       )
-      views.setTextViewText(R.id.widget_country_line, snapshot.regionDisplayText)
 
-      val isActive = snapshot.isConnected || snapshot.isConnecting
+      views.setTextViewText(R.id.widget_ip_line, snapshot.ipDisplayText)
+      views.setTextColor(R.id.widget_ip_line, Color.parseColor("#FFFFFFFF"))
+
+      views.setTextViewText(R.id.widget_country_line, snapshot.regionDisplayText)
+      views.setTextColor(R.id.widget_country_line, Color.parseColor("#FFE5E7EB"))
+
       views.setImageViewResource(R.id.widget_toggle_button, R.drawable.ic_widget_power)
       views.setInt(
         R.id.widget_toggle_button,
@@ -108,7 +103,7 @@ class TapTunnelWidgetProvider : AppWidgetProvider() {
       views.setInt(
         R.id.widget_toggle_button,
         "setColorFilter",
-        if (isActive) Color.parseColor("#FFFF5C6C") else Color.parseColor("#FF38BDF8"),
+        Color.parseColor("#FFFFFFFF"),
       )
       views.setContentDescription(
         R.id.widget_toggle_button,

@@ -144,6 +144,7 @@ fun TapTunnelApp(
   var pendingHopGeneration by remember { mutableLongStateOf(0L) }
   var pendingStrictCountryCode by remember { mutableStateOf<String?>(null) }
   var pendingIsAutoFastest by remember { mutableStateOf(true) }
+  var pendingExcludedIds by remember { mutableStateOf<List<String>>(emptyList()) }
   val latestBypassRu by rememberUpdatedState(splitTunnelState.settings.bypassRuTraffic)
 
   LaunchedEffect(Unit) {
@@ -178,10 +179,12 @@ fun TapTunnelApp(
     val targetGeneration = pendingHopGeneration
     val targetStrictCountry = pendingStrictCountryCode
     val targetIsAutoFastest = pendingIsAutoFastest
+    val targetExcludedIds = pendingExcludedIds
     pendingSingBoxServer = null
     pendingHopGeneration = 0L
     pendingStrictCountryCode = null
     pendingIsAutoFastest = true
+    pendingExcludedIds = emptyList()
     if (result.resultCode == Activity.RESULT_OK) {
       if (targetServer != null) {
         viewModel.startSingBoxService(
@@ -192,6 +195,7 @@ fun TapTunnelApp(
           hopGeneration = targetGeneration,
           strictCountryCode = targetStrictCountry,
           isAutoFastest = targetIsAutoFastest,
+          excludedServerIds = targetExcludedIds,
         )
       } else {
         viewModel.startVpnService()
@@ -204,7 +208,7 @@ fun TapTunnelApp(
     }
   }
 
-  val launchSingBoxConnect: (VpnServer, Long, String?, Boolean) -> Unit = { server, generation, strictCountry, isAutoFastest ->
+  val launchSingBoxConnect: (VpnServer, Long, String?, Boolean, List<String>) -> Unit = { server, generation, strictCountry, isAutoFastest, excludedIds ->
     if (!SingBoxConfigBuilder.supportsSingBox(server.protocol)) {
       serverListViewModel.cancelAutoHop()
       scope.launch {
@@ -221,12 +225,14 @@ fun TapTunnelApp(
         hopGeneration = generation,
         strictCountryCode = strictCountry,
         isAutoFastest = isAutoFastest,
+        excludedServerIds = excludedIds,
       )
       if (consentIntent != null) {
         pendingSingBoxServer = server
         pendingHopGeneration = generation
         pendingStrictCountryCode = strictCountry
         pendingIsAutoFastest = isAutoFastest
+        pendingExcludedIds = excludedIds
         vpnConsentLauncher.launch(consentIntent)
       }
     }
@@ -239,21 +245,29 @@ fun TapTunnelApp(
     val targetGen = pendingHopGeneration
     val targetStrictCountry = pendingStrictCountryCode
     val targetIsAutoFastest = pendingIsAutoFastest
+    val targetExcludedIds = pendingExcludedIds
     if (targetServer != null) {
       pendingSingBoxServer = null
       pendingHopGeneration = 0L
       pendingStrictCountryCode = null
       pendingIsAutoFastest = true
-      launchSingBoxConnect(targetServer, targetGen, targetStrictCountry, targetIsAutoFastest)
+      pendingExcludedIds = emptyList()
+      launchSingBoxConnect(targetServer, targetGen, targetStrictCountry, targetIsAutoFastest, targetExcludedIds)
     }
   }
 
-  val requestConnectWithNotifications: (VpnServer, String?, Boolean) -> Unit = { server, preferredCountryCode, isAutoFastest ->
+  val requestConnectWithNotifications: (VpnServer, String?, Boolean, Boolean) -> Unit = { server, preferredCountryCode, isAutoFastest, preserveManualExclusions ->
     val lockedCountry = if (isAutoFastest) null else preferredCountryCode
     val generation = serverListViewModel.beginAutoHopSession(
       server = server,
       preferredCountryCode = lockedCountry,
+      preserveManualExclusions = preserveManualExclusions,
     )
+    val excludedIds = if (preserveManualExclusions) {
+      serverListViewModel.getManualExcludedHopIds()
+    } else {
+      emptyList()
+    }
     val needsNotificationPerm = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
       ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
       PackageManager.PERMISSION_GRANTED
@@ -263,14 +277,15 @@ fun TapTunnelApp(
       pendingHopGeneration = generation
       pendingStrictCountryCode = lockedCountry
       pendingIsAutoFastest = isAutoFastest
+      pendingExcludedIds = excludedIds
       notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
     } else {
-      launchSingBoxConnect(server, generation, lockedCountry, isAutoFastest)
+      launchSingBoxConnect(server, generation, lockedCountry, isAutoFastest, excludedIds)
     }
   }
 
   val connectImmediately: (VpnServer, String?, Boolean) -> Unit = { server, preferredCountryCode, isAutoFastest ->
-    requestConnectWithNotifications(server, preferredCountryCode, isAutoFastest)
+    requestConnectWithNotifications(server, preferredCountryCode, isAutoFastest, false)
   }
 
   val executeConnectOrDisconnect: () -> Unit = {
@@ -451,7 +466,7 @@ fun TapTunnelApp(
                 if (next != null && SingBoxConfigBuilder.supportsSingBox(next.protocol)) {
                   val isAuto = latestState.isAutoFastestSelected
                   val preferredCountry = if (isAuto) null else (latestState.selectedCountryCode ?: next.countryCode)
-                  connectImmediately(next, preferredCountry, isAuto)
+                  requestConnectWithNotifications(next, preferredCountry, isAuto, true)
                 } else {
                   scope.launch {
                     snackbarHostState.showSnackbar("В выбранном регионе больше нет доступных узлов")

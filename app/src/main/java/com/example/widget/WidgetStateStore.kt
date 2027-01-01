@@ -2,6 +2,9 @@ package com.example.widget
 
 import android.content.Context
 import com.example.model.VpnConnectionState
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 data class WidgetStateSnapshot(
   val isConnected: Boolean = false,
@@ -11,7 +14,8 @@ data class WidgetStateSnapshot(
   val countryLabel: String = "Самый быстрый",
   val exitIp: String = "",
   val statusSubtitle: String = "Отключено",
-  val topStatusText: String = "Выкл",
+  val topStatusText: String = "• Выкл",
+  val ipDisplayText: String = "Отключено",
   val regionDisplayText: String = "⚡ Самый быстрый",
 )
 
@@ -25,6 +29,7 @@ object WidgetStateStore {
   private const val KEY_EXIT_IP = "exit_ip"
   private const val KEY_STATUS_SUBTITLE = "status_subtitle"
   private const val KEY_TOP_STATUS = "top_status_text"
+  private const val KEY_IP_DISPLAY = "ip_display_text"
   private const val KEY_REGION_DISPLAY = "region_display_text"
 
   fun save(context: Context, snapshot: WidgetStateSnapshot) {
@@ -39,6 +44,7 @@ object WidgetStateStore {
       .putString(KEY_EXIT_IP, snapshot.exitIp)
       .putString(KEY_STATUS_SUBTITLE, snapshot.statusSubtitle)
       .putString(KEY_TOP_STATUS, snapshot.topStatusText)
+      .putString(KEY_IP_DISPLAY, snapshot.ipDisplayText)
       .putString(KEY_REGION_DISPLAY, snapshot.regionDisplayText)
       .apply()
   }
@@ -54,6 +60,12 @@ object WidgetStateStore {
       connected = isConnected,
       connecting = isConnecting,
       isError = false,
+      timeText = formatClock(System.currentTimeMillis()),
+    )
+    val defaultIpDisplay = formatIpDisplay(
+      connected = isConnected,
+      connecting = isConnecting,
+      isError = false,
       cleanIp = exitIp,
     )
     return WidgetStateSnapshot(
@@ -65,6 +77,7 @@ object WidgetStateStore {
       exitIp = exitIp,
       statusSubtitle = prefs.getString(KEY_STATUS_SUBTITLE, "Отключено").orEmpty().ifBlank { "Отключено" },
       topStatusText = prefs.getString(KEY_TOP_STATUS, defaultTopStatus).orEmpty().ifBlank { defaultTopStatus },
+      ipDisplayText = prefs.getString(KEY_IP_DISPLAY, defaultIpDisplay).orEmpty().ifBlank { defaultIpDisplay },
       regionDisplayText = prefs.getString(KEY_REGION_DISPLAY, "$flag $countryLabel").orEmpty().ifBlank { "$flag $countryLabel" },
     )
   }
@@ -77,10 +90,12 @@ object WidgetStateStore {
     flag: String,
     countryLabel: String,
     exitIp: String?,
+    timestampMillis: Long = System.currentTimeMillis(),
   ): WidgetStateSnapshot {
     val connected = connectionState == VpnConnectionState.CONNECTED
     val connecting = connectionState == VpnConnectionState.CONNECTING ||
       connectionState == VpnConnectionState.DISCONNECTING
+    val isError = connectionState == VpnConnectionState.ERROR
     val cleanIp = exitIp?.trim().orEmpty()
     val safeFlag = flag.ifBlank { "⚡" }
     val safeLabel = countryLabel.ifBlank { "Самый быстрый" }
@@ -91,13 +106,20 @@ object WidgetStateStore {
       connected -> "Защищено"
       connecting && autoHopAttempt > 0 -> "Подбор $autoHopAttempt/$autoHopMaxAttempts"
       connecting -> "Подключение…"
-      connectionState == VpnConnectionState.ERROR -> "Ошибка канала"
+      isError -> "Ошибка канала"
       else -> "Отключено"
     }
+    val timeText = formatClock(timestampMillis)
     val topStatus = formatTopStatus(
       connected = connected,
       connecting = connecting,
-      isError = connectionState == VpnConnectionState.ERROR,
+      isError = isError,
+      timeText = timeText,
+    )
+    val ipDisplay = formatIpDisplay(
+      connected = connected,
+      connecting = connecting,
+      isError = isError,
       cleanIp = cleanIp,
     )
     return WidgetStateSnapshot(
@@ -109,20 +131,38 @@ object WidgetStateStore {
       exitIp = cleanIp,
       statusSubtitle = subtitle,
       topStatusText = topStatus,
+      ipDisplayText = ipDisplay,
       regionDisplayText = "$safeFlag $safeLabel",
     )
+  }
+
+  internal fun formatClock(timestampMillis: Long): String {
+    val formatter = SimpleDateFormat("HH:mm", Locale.getDefault())
+    return formatter.format(Date(timestampMillis))
   }
 
   private fun formatTopStatus(
     connected: Boolean,
     connecting: Boolean,
     isError: Boolean,
+    timeText: String,
+  ): String = when {
+    connected -> "• VPN • $timeText"
+    connecting -> "• Подкл • $timeText"
+    isError -> "• Ошибка • $timeText"
+    else -> "• Выкл • $timeText"
+  }
+
+  private fun formatIpDisplay(
+    connected: Boolean,
+    connecting: Boolean,
+    isError: Boolean,
     cleanIp: String,
   ): String = when {
-    connected && cleanIp.isNotEmpty() -> "VPN $cleanIp"
-    connected -> "VPN"
-    connecting -> "Подкл…"
+    (connected || connecting) && cleanIp.isNotEmpty() -> cleanIp
+    connected -> "Подключено"
+    connecting -> "Подбор…"
     isError -> "Ошибка"
-    else -> "Выкл"
+    else -> "Отключено"
   }
 }

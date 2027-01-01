@@ -75,6 +75,7 @@ class TapTunnelVpnService : VpnService() {
     const val EXTRA_HOP_GENERATION = "extra_hop_generation"
     const val EXTRA_STRICT_COUNTRY = "extra_strict_country"
     const val EXTRA_IS_AUTO_FASTEST = "extra_is_auto_fastest"
+    const val EXTRA_EXCLUDED_SERVER_IDS = "extra_excluded_server_ids"
     const val EXTRA_ERROR_MESSAGE = "extra_error_message"
 
     const val AUTO_HOP_PROBE_TIMEOUT_MS = 5_000L
@@ -102,6 +103,7 @@ class TapTunnelVpnService : VpnService() {
       hopGeneration: Long = 0L,
       strictCountryCode: String? = null,
       isAutoFastest: Boolean = strictCountryCode.isNullOrBlank(),
+      excludedServerIds: List<String> = emptyList(),
     ): Intent =
       Intent(context, TapTunnelVpnService::class.java).apply {
         action = ACTION_CONNECT_SINGBOX
@@ -115,6 +117,9 @@ class TapTunnelVpnService : VpnService() {
         putExtra(EXTRA_IS_AUTO_FASTEST, isAutoFastest)
         if (!strictCountryCode.isNullOrBlank()) {
           putExtra(EXTRA_STRICT_COUNTRY, strictCountryCode)
+        }
+        if (excludedServerIds.isNotEmpty()) {
+          putStringArrayListExtra(EXTRA_EXCLUDED_SERVER_IDS, ArrayList(excludedServerIds))
         }
       }
 
@@ -223,8 +228,12 @@ class TapTunnelVpnService : VpnService() {
 
         currentIsAutoFastest = isAutoFastest
         currentStrictCountryCode = strictCountry
+        val preExcludedIds = intent.getStringArrayListExtra(EXTRA_EXCLUDED_SERVER_IDS).orEmpty()
         if (hopAttempt == 1) {
           triedHopServerIds.clear()
+        }
+        if (preExcludedIds.isNotEmpty()) {
+          triedHopServerIds.addAll(preExcludedIds)
         }
         if (serverId.isNotBlank()) {
           triedHopServerIds.add(serverId)

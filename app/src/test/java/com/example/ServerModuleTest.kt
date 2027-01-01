@@ -532,7 +532,7 @@ class ServerModuleTest {
   }
 
   @Test
-  fun serverRepository_includesVerifiedIgareckEbrashaMahdiblandZieng2AndTiagorrgFeeds() {
+  fun serverRepository_includesVerifiedIgareckOpenRayBarryFarYebekheZieng2AndTiagorrgFeeds() {
     assertEquals(15L, ServerRepository.TIMEOUT_SECONDS)
     assertEquals(500, ServerRepository.MAX_CHECK_CANDIDATES)
     assertEquals(500, ServerHealthChecker.MAX_TCP_CANDIDATES)
@@ -540,9 +540,12 @@ class ServerModuleTest {
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/BLACK_VLESS_RUS_mobile.txt"))
     assertTrue(allUrls.contains("https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/BLACK_VLESS_RUS_mobile.txt"))
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/BLACK_VLESS_RUS.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/ebrasha/free-v2ray-public-list@main/vless_configs.txt"))
-    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/mahdibland/V2RayAggregator@master/sub/splitted/vless.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/sakha1370/OpenRay@main/output/all_valid_proxies.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/vless.txt"))
+    assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/yebekhe/vpn-configs@main/subscriptions/xray/normal/reality"))
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/zieng2/wl@main/vless.txt"))
+    assertTrue(allUrls.none { it.contains("ebrasha", ignoreCase = true) })
+    assertTrue(allUrls.none { it.contains("mahdibland", ignoreCase = true) })
     assertTrue(allUrls.none { it.contains("AvenCores", ignoreCase = true) })
     assertTrue(allUrls.none { it.contains("kort0881", ignoreCase = true) })
     assertTrue(allUrls.contains("https://tiagorrg.github.io/vless-checker/docs/keys.json"))
@@ -757,21 +760,46 @@ class ServerModuleTest {
     )
     assertEquals("fr-verified.example.net", autoFastest?.host)
 
-    // "Следующий ↻" strictly cycles up to 15 nodes within DE and never jumps to FR or US
+    // "Следующий ↻" strictly cycles to currentIndex + 1 (up to 15 nodes within DE) and never jumps back to #1 or to FR/US
     val dePool = (1..18).map { i ->
       ConfigParser.parseSubscription(
         "trojan://p$i@de-$i.example.net:443?security=tls&sni=de-$i.example.net#%F0%9F%87%A9%F0%9F%87%AA%20DE$i",
       ).first().copy(isAvailable = true, pingMs = i * 10L)
     } + listOf(servers[3], servers[1])
-    val dePicked = AutoHopSelector.pickNextServerInSelectedRegion(
+    val deStep = AutoHopSelector.pickNextStepInSelectedRegion(
       visibleServers = dePool,
       currentServer = dePool.first(),
       selectedCountryCode = "DE",
       isAutoFastest = false,
       maxCountryNodes = 15,
     )
-    assertEquals("DE", dePicked?.countryCode)
-    assertEquals("de-2.example.net", dePicked?.host)
+    assertNotNull(deStep)
+    assertEquals("DE", deStep!!.server.countryCode)
+    assertEquals("de-2.example.net", deStep.server.host)
+    assertEquals(1, deStep.nextIndex)
+    assertTrue(deStep.skippedIds.contains(dePool.first().id))
+
+    // If de-2 fails Auto-Hop while de-1 is still UNCHECKED, excludedIds ensures Auto-Hop continues forward to de-3 (never back to de-1!)
+    val forwardCandidate = AutoHopSelector.pickNextCandidate(
+      servers = dePool,
+      strictCountryCode = "DE",
+      excludedIds = deStep.skippedIds + deStep.server.id,
+      isAutoFastest = false,
+    )
+    assertEquals("de-3.example.net", forwardCandidate?.host)
+
+    // Even when de-1 timed out earlier, pressing Next from de-1 still steps to de-2 (not skipping indices)
+    val dePoolWithTimeoutFirst = dePool.mapIndexed { idx, s ->
+      if (idx == 0) s.copy(verifyState = ServerVerifyState.TIMEOUT) else s
+    }
+    val deStepAfterTimeout = AutoHopSelector.pickNextStepInSelectedRegion(
+      visibleServers = dePoolWithTimeoutFirst,
+      currentServer = dePoolWithTimeoutFirst.first(),
+      selectedCountryCode = "DE",
+      isAutoFastest = false,
+      maxCountryNodes = 15,
+    )
+    assertEquals("de-2.example.net", deStepAfterTimeout?.server?.host)
 
     // 15th DE node wraps around to 1st DE node, never picking de-16..de-18 or FR/US
     val deWrapPicked = AutoHopSelector.pickNextServerInSelectedRegion(
@@ -783,9 +811,9 @@ class ServerModuleTest {
     )
     assertEquals("de-1.example.net", deWrapPicked?.host)
 
-    // Selected server numbering inside country returns clean 1-based index
+    // Selected server numbering inside country remains stable (us-dead = #1, us-next = #2)
     val uiState = ServerListUiState(allCheckedServers = servers, selectedCountryCode = "US")
-    assertEquals(1, uiState.selectedServerNumberInCountry(servers[1]))
+    assertEquals(2, uiState.selectedServerNumberInCountry(servers[1]))
   }
 
   @Test
@@ -795,6 +823,9 @@ class ServerModuleTest {
     assertEquals(true, TapTunnelVpnService.shouldWatchdogTriggerAutoHop(2))
     assertEquals(true, TapTunnelVpnService.shouldWatchdogTriggerAutoHop(3))
 
+    val fixedTimestamp = 1_700_000_000_000L
+    val expectedClock = WidgetStateStore.formatClock(fixedTimestamp)
+
     val connectedSnap = WidgetStateStore.fromTunnelState(
       connectionState = VpnConnectionState.CONNECTED,
       isVerified = true,
@@ -803,12 +834,14 @@ class ServerModuleTest {
       flag = "🇩🇪",
       countryLabel = "Германия",
       exitIp = "185.220.101.4",
+      timestampMillis = fixedTimestamp,
     )
     assertTrue(connectedSnap.isConnected)
     assertEquals("🇩🇪", connectedSnap.flag)
     assertEquals("Германия", connectedSnap.countryLabel)
     assertEquals("185.220.101.4", connectedSnap.statusSubtitle)
-    assertEquals("VPN 185.220.101.4", connectedSnap.topStatusText)
+    assertEquals("• VPN • $expectedClock", connectedSnap.topStatusText)
+    assertEquals("185.220.101.4", connectedSnap.ipDisplayText)
     assertEquals("🇩🇪 Германия", connectedSnap.regionDisplayText)
 
     val disconnectedSnap = WidgetStateStore.fromTunnelState(
@@ -819,10 +852,12 @@ class ServerModuleTest {
       flag = "⚡",
       countryLabel = "Самый быстрый",
       exitIp = null,
+      timestampMillis = fixedTimestamp,
     )
     assertEquals(false, disconnectedSnap.isConnected)
     assertEquals("Отключено", disconnectedSnap.statusSubtitle)
-    assertEquals("Выкл", disconnectedSnap.topStatusText)
+    assertEquals("• Выкл • $expectedClock", disconnectedSnap.topStatusText)
+    assertEquals("Отключено", disconnectedSnap.ipDisplayText)
     assertEquals("⚡ Самый быстрый", disconnectedSnap.regionDisplayText)
   }
 

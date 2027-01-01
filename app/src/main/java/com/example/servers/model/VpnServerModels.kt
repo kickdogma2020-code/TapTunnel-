@@ -204,9 +204,9 @@ data class ServerListUiState(
               if (it.verifyState == ServerVerifyState.VERIFIED) it.verifiedPingMs ?: Long.MAX_VALUE
               else Long.MAX_VALUE
             }
-            .thenBy { it.verifyState == ServerVerifyState.TIMEOUT }
             .thenBy { protocolRank(it) }
-            .thenBy { it.pingMs ?: Long.MAX_VALUE },
+            .thenBy { it.pingMs ?: Long.MAX_VALUE }
+            .thenBy { it.id },
         )
         val flag = sortedMembers.firstOrNull { it.countryFlag != "🌐" }?.countryFlag
           ?: CountryFlagResolver.codeToFlag(code)

@@ -1,12 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
     android:id="@+id/widget_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@drawable/widget_bg_obsidian"
     android:gravity="center_vertical"
     android:orientation="horizontal"
-    android:paddingStart="10dp"
+    android:paddingStart="8dp"
     android:paddingTop="4dp"
     android:paddingEnd="8dp"
     android:paddingBottom="4dp">
@@ -14,59 +15,62 @@
     <LinearLayout
         android:layout_width="0dp"
         android:layout_height="wrap_content"
-        android:layout_marginEnd="6dp"
+        android:layout_marginEnd="4dp"
         android:layout_weight="1"
         android:gravity="center_vertical"
         android:orientation="vertical">
 
-        <LinearLayout
+        <TextView
+            android:id="@+id/widget_status_line"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
+            android:ellipsize="end"
+            android:fontFamily="sans-serif-medium"
+            android:includeFontPadding="false"
+            android:maxLines="1"
+            android:text="• Выкл"
+            android:textColor="#FF9CA3AF"
+            android:textSize="11sp" />
 
-            <ImageView
-                android:id="@+id/widget_status_dot"
-                android:layout_width="7dp"
-                android:layout_height="7dp"
-                android:layout_marginEnd="5dp"
-                android:contentDescription="@null"
-                android:src="@drawable/widget_dot_gray" />
-
-            <TextView
-                android:id="@+id/widget_status_line"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:ellipsize="end"
-                android:fontFamily="sans-serif-medium"
-                android:includeFontPadding="false"
-                android:maxLines="1"
-                android:text="Выкл"
-                android:textColor="#FFF4F7FB"
-                android:textSize="12sp" />
-        </LinearLayout>
+        <TextView
+            android:id="@+id/widget_ip_line"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="1dp"
+            android:autoSizeMaxTextSize="15sp"
+            android:autoSizeMinTextSize="11sp"
+            android:autoSizeStepGranularity="1sp"
+            android:autoSizeTextType="uniform"
+            android:fontFamily="sans-serif"
+            android:includeFontPadding="false"
+            android:letterSpacing="-0.01"
+            android:maxLines="1"
+            android:text="Отключено"
+            android:textColor="#FFFFFFFF"
+            android:textSize="15sp"
+            android:textStyle="bold"
+            tools:targetApi="o" />
 
         <TextView
             android:id="@+id/widget_country_line"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
+            android:layout_marginTop="1dp"
             android:ellipsize="end"
             android:includeFontPadding="false"
             android:maxLines="1"
             android:text="⚡ Самый быстрый"
-            android:textColor="#CCFFFFFF"
-            android:textSize="11sp" />
+            android:textColor="#FFE5E7EB"
+            android:textSize="12sp" />
     </LinearLayout>
 
     <ImageView
         android:id="@+id/widget_toggle_button"
-        android:layout_width="36dp"
-        android:layout_height="36dp"
+        android:layout_width="34dp"
+        android:layout_height="34dp"
         android:background="@drawable/widget_btn_start"
         android:contentDescription="@string/widget_start"
-        android:padding="8dp"
+        android:padding="7dp"
         android:scaleType="centerInside"
         android:src="@drawable/ic_widget_power" />
 </LinearLayout>

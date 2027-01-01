@@ -50,6 +50,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   private var activeHopGeneration: Long = 0L
   private var activeHopCountryCode: String? = null
   private val triedHopServerIds = mutableSetOf<String>()
+  private var manualExcludedHopIds: Set<String> = emptySet()
 
   init {
     viewModelScope.launch {
@@ -664,6 +665,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   }
 
   fun selectServer(server: VpnServer) {
+    manualExcludedHopIds = emptySet()
     val lockedCountry = AutoHopSelector.normalizeCountryCode(server.countryCode)
       ?: server.countryCode.trim().uppercase().takeIf { it.isNotBlank() }
     _uiState.update {
@@ -698,6 +700,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   }
 
   fun selectAutoFastestRegion(): VpnServer? {
+    manualExcludedHopIds = emptySet()
     val best = _uiState.value.visibleServers
       .firstOrNull { it.verifyState != ServerVerifyState.TIMEOUT && SingBoxConfigBuilder.isConfigSupported(it) }
       ?: _uiState.value.bestForeignServer
@@ -728,18 +731,29 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   }
 
   /**
-   * Picks the next node strictly inside the selected country (cycling up to 15 nodes within that country;
-   * cross-country switching is allowed ONLY in «Самый быстрый регион» mode).
+   * Cancels any active Auto-Hop cycle and advances strictly to `currentIndex + 1` inside the
+   * selected country (up to 15 nodes; cross-country switching is allowed ONLY in «Самый быстрый регион»).
    */
   fun selectNextServer(): VpnServer? {
+    // Immediately invalidate any in-flight Auto-Hop generation before choosing next index
+    activeHopGeneration = 0L
+    TunnelStateHolder.nextGeneration()
+
     val state = _uiState.value
-    val nextServer = AutoHopSelector.pickNextServerInSelectedRegion(
+    val step = AutoHopSelector.pickNextStepInSelectedRegion(
       visibleServers = state.visibleServers,
       currentServer = state.selectedServer,
       selectedCountryCode = state.selectedCountryCode,
       isAutoFastest = state.isAutoFastestSelected,
       maxCountryNodes = MAX_AUTO_HOP_ATTEMPTS,
     ) ?: return null
+
+    val nextServer = step.server
+    manualExcludedHopIds = if (step.nextIndex == 0) {
+      emptySet()
+    } else {
+      manualExcludedHopIds + step.skippedIds
+    }
 
     val preservedCountry = if (state.isAutoFastestSelected) {
       null
@@ -766,17 +780,27 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
       )
     }
     TunnelStateHolder.addLog(
-      "Быстрая смена узла → ${nextServer.countryFlag} ${GeoIpResolver.countryNameRu(nextServer.countryCode)}: ${nextServer.name} (${nextServer.verifiedPingMs ?: nextServer.pingMs ?: "—"} мс)",
+      "Быстрая смена узла → ${nextServer.countryFlag} ${GeoIpResolver.countryNameRu(nextServer.countryCode)} #${step.nextIndex + 1}: ${nextServer.name} (${nextServer.verifiedPingMs ?: nextServer.pingMs ?: "—"} мс)",
       LogLevel.INFO,
     )
     return nextServer
   }
 
-  fun beginAutoHopSession(server: VpnServer, preferredCountryCode: String? = null): Long {
+  fun getManualExcludedHopIds(): List<String> = manualExcludedHopIds.toList()
+
+  fun beginAutoHopSession(
+    server: VpnServer,
+    preferredCountryCode: String? = null,
+    preserveManualExclusions: Boolean = false,
+  ): Long {
     val gen = TunnelStateHolder.nextGeneration()
     activeHopGeneration = gen
     activeHopCountryCode = AutoHopSelector.normalizeCountryCode(preferredCountryCode)
+    if (!preserveManualExclusions) {
+      manualExcludedHopIds = emptySet()
+    }
     triedHopServerIds.clear()
+    triedHopServerIds.addAll(manualExcludedHopIds)
     triedHopServerIds.add(server.id)
     val state = _uiState.value
     syncTunnelCandidatePool(state, preferredCountryOverride = activeHopCountryCode)
@@ -788,6 +812,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
     activeHopGeneration = 0L
     activeHopCountryCode = null
     triedHopServerIds.clear()
+    manualExcludedHopIds = emptySet()
   }
 
   fun markServerVerified(serverId: String, pingMs: Long) {
