@@ -15,4 +15,10 @@ object LogsRoute
 object ConfigRoute
 
 @Serializable
+object SubscriptionsSettingsRoute
+
+@Serializable
+object ConnectionSettingsRoute
+
+@Serializable
 object SplitTunnelingRoute

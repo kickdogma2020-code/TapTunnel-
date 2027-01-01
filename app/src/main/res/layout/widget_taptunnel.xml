@@ -7,9 +7,9 @@
     android:background="@drawable/widget_bg_obsidian"
     android:gravity="center_vertical"
     android:orientation="horizontal"
-    android:paddingStart="8dp"
+    android:paddingStart="6dp"
     android:paddingTop="4dp"
-    android:paddingEnd="8dp"
+    android:paddingEnd="6dp"
     android:paddingBottom="4dp">
 
     <LinearLayout
@@ -37,17 +37,17 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="1dp"
-            android:autoSizeMaxTextSize="15sp"
-            android:autoSizeMinTextSize="11sp"
+            android:autoSizeMaxTextSize="13sp"
+            android:autoSizeMinTextSize="10sp"
             android:autoSizeStepGranularity="1sp"
             android:autoSizeTextType="uniform"
             android:fontFamily="sans-serif"
             android:includeFontPadding="false"
-            android:letterSpacing="-0.01"
+            android:letterSpacing="-0.02"
             android:maxLines="1"
             android:text="Отключено"
             android:textColor="#FFFFFFFF"
-            android:textSize="15sp"
+            android:textSize="13sp"
             android:textStyle="bold"
             tools:targetApi="o" />
 

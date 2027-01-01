@@ -2,22 +2,22 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Luxury Velvet Obsidian Palette
-val ObsidianBg = Color(0xFF06090F)
-val ObsidianSurface = Color(0xFF0C121B)
-val ObsidianSurfaceHigh = Color(0xFF111A26)
-val ObsidianSurfaceHighest = Color(0xFF182334)
-val ObsidianOutline = Color(0xFF263549)
+// Minimalist Psiphon-inspired Dark Palette (#0A0D10)
+val ObsidianBg = Color(0xFF0A0D10)
+val ObsidianSurface = Color(0xFF11161C)
+val ObsidianSurfaceHigh = Color(0xFF171E26)
+val ObsidianSurfaceHighest = Color(0xFF1E2833)
+val ObsidianOutline = Color(0xFF283442)
 
 val ElectricCyan = Color(0xFF38BDF8)
 val DeepCobalt = Color(0xFF0284C7)
 val EmeraldSignal = Color(0xFF10E896)
-val AmberPulse = Color(0xFFF5B841)
+val AmberPulse = Color(0xFFFACC15)
 val CoralAlert = Color(0xFFFF5C6C)
 val ChampagneAccent = Color(0xFFE5C17B)
 
 val SlateTextPrimary = Color(0xFFF4F7FB)
-val SlateTextSecondary = Color(0xFF8FA2B8)
+val SlateTextSecondary = Color(0xFF9CA3AF)
 
 // Clean Light Palette for system light mode
 val IceBg = Color(0xFFF3F7FB)

@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.servers.model.ServerVerifyState
@@ -30,6 +31,7 @@ data class SubscriptionPrefs(
   val lastWorkingServer: VpnServer? = null,
   val isAutoFastestSelected: Boolean = true,
   val selectedCountryCode: String = "",
+  val lastUpdatedMillis: Long? = null,
 )
 
 class SubscriptionPreferencesRepository(private val context: Context) {
@@ -46,6 +48,7 @@ class SubscriptionPreferencesRepository(private val context: Context) {
     val LAST_WORKING_SERVER = stringPreferencesKey("last_working_vpn_server_json")
     val IS_AUTO_FASTEST = booleanPreferencesKey("is_auto_fastest_selected")
     val SELECTED_COUNTRY_CODE = stringPreferencesKey("selected_country_code")
+    val LAST_UPDATED_MILLIS = longPreferencesKey("servers_last_updated_millis")
   }
 
   val prefsFlow: Flow<SubscriptionPrefs> = context.subscriptionDataStore.data.map { prefs ->
@@ -75,6 +78,7 @@ class SubscriptionPreferencesRepository(private val context: Context) {
       lastWorkingServer = lastWorking,
       isAutoFastestSelected = prefs[Keys.IS_AUTO_FASTEST] ?: true,
       selectedCountryCode = prefs[Keys.SELECTED_COUNTRY_CODE] ?: "",
+      lastUpdatedMillis = prefs[Keys.LAST_UPDATED_MILLIS],
     )
   }
 
@@ -147,6 +151,7 @@ class SubscriptionPreferencesRepository(private val context: Context) {
     context.subscriptionDataStore.edit { prefs ->
       prefs[Keys.VERIFIED_SERVERS] = json.encodeToString(cleanVerified)
       prefs[Keys.CACHED_SERVERS] = json.encodeToString(cleanCached)
+      prefs[Keys.LAST_UPDATED_MILLIS] = System.currentTimeMillis()
     }
   }
 

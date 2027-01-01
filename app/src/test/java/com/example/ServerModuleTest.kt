@@ -901,4 +901,30 @@ class ServerModuleTest {
     assertEquals("jp-hy2.example.net", jpGroup.bestServer.host)
     assertEquals("jp-ws.example.net", jpGroup.servers.last().host)
   }
+
+  @Test
+  fun serverListViewModel_shouldAutoRefresh_triggersWhenEmptyOrOlderThanSixHours() {
+    val now = 1_750_000_000_000L
+    val sixHoursMs = ServerListViewModel.AUTO_REFRESH_MAX_AGE_MS
+    assertEquals(6L * 60L * 60L * 1000L, sixHoursMs)
+
+    assertTrue(ServerListViewModel.shouldAutoRefresh(serverCount = 0, lastUpdatedMillis = now, nowMillis = now))
+    assertTrue(ServerListViewModel.shouldAutoRefresh(serverCount = 15, lastUpdatedMillis = null, nowMillis = now))
+    assertTrue(ServerListViewModel.shouldAutoRefresh(serverCount = 15, lastUpdatedMillis = 0L, nowMillis = now))
+    assertEquals(
+      false,
+      ServerListViewModel.shouldAutoRefresh(
+        serverCount = 15,
+        lastUpdatedMillis = now - (sixHoursMs - 60_000L),
+        nowMillis = now,
+      ),
+    )
+    assertTrue(
+      ServerListViewModel.shouldAutoRefresh(
+        serverCount = 15,
+        lastUpdatedMillis = now - sixHoursMs,
+        nowMillis = now,
+      ),
+    )
+  }
 }

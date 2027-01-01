@@ -102,12 +102,16 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
               selectedCountryCode = if (prefs.isAutoFastestSelected) null else preferredCountry,
               allCheckedServers = if (current.allCheckedServers.isEmpty()) hydratedList else mergeManualServers(current.allCheckedServers, manualParsed),
               selectedServer = current.selectedServer ?: restoredSelected,
+              lastUpdatedMillis = current.lastUpdatedMillis ?: prefs.lastUpdatedMillis,
               fetchStatusMessage = if (current.allCheckedServers.isEmpty()) statusHint else current.fetchStatusMessage,
             )
           }
           val currentState = _uiState.value
           syncTunnelCandidatePool(currentState)
           syncWidgetWithCurrentSelection(currentState)
+          if (shouldAutoRefresh(hydratedList.size, prefs.lastUpdatedMillis) && refreshJob?.isActive != true) {
+            refreshAndCheckServers()
+          }
         } else {
           _uiState.update { current ->
             val mergedServers = mergeManualServers(current.allCheckedServers, manualParsed)
@@ -1035,6 +1039,17 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
     const val TARGET_VERIFIED_COUNT = SpeedTestManager.TARGET_WORKING_SERVERS
     const val MANUAL_SOURCE_LABEL = "Вручную"
     const val MAX_AUTO_HOP_ATTEMPTS = 15
+    const val AUTO_REFRESH_MAX_AGE_MS = 6L * 60L * 60L * 1000L
+
+    fun shouldAutoRefresh(
+      serverCount: Int,
+      lastUpdatedMillis: Long?,
+      nowMillis: Long = System.currentTimeMillis(),
+    ): Boolean {
+      if (serverCount <= 0) return true
+      if (lastUpdatedMillis == null || lastUpdatedMillis <= 0L) return true
+      return (nowMillis - lastUpdatedMillis) >= AUTO_REFRESH_MAX_AGE_MS
+    }
 
     fun pickNextAutoHopCandidate(
       servers: List<VpnServer>,

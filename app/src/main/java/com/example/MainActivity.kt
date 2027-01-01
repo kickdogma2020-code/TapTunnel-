@@ -10,31 +10,15 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Public
-import androidx.compose.material.icons.outlined.Shield
-import androidx.compose.material.icons.outlined.Terminal
-import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material.icons.rounded.Public
-import androidx.compose.material.icons.rounded.Shield
-import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationRail
-import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -45,37 +29,38 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination.Companion.hasRoute
-import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
-import com.example.model.LogLevel
+import com.example.model.KnownRegions
 import com.example.model.VpnConnectionState
+import com.example.servers.data.GeoIpResolver
 import com.example.servers.model.VpnServer
-import com.example.servers.ui.ServerListScreen
+import com.example.servers.ui.RegionPickerBottomSheet
 import com.example.servers.ui.ServerListViewModel
 import com.example.servers.vpn.SingBoxConfigBuilder
 import com.example.splittunnel.SplitTunnelingScreen
 import com.example.splittunnel.SplitTunnelingViewModel
 import com.example.ui.MainViewModel
 import com.example.ui.navigation.ConfigRoute
+import com.example.ui.navigation.ConnectionSettingsRoute
 import com.example.ui.navigation.HomeRoute
 import com.example.ui.navigation.LogsRoute
-import com.example.ui.navigation.RegionsRoute
 import com.example.ui.navigation.SplitTunnelingRoute
+import com.example.ui.navigation.SubscriptionsSettingsRoute
 import com.example.ui.screens.ConfigScreen
+import com.example.ui.screens.ConnectionSettingsScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.LogsScreen
+import com.example.ui.screens.StatsBottomSheet
+import com.example.ui.screens.SubscriptionsSettingsScreen
 import com.example.ui.theme.TapTunnelTheme
 import com.example.vpn.TapTunnelVpnService
 import com.example.vpn.TunnelStateHolder
@@ -111,14 +96,6 @@ class MainActivity : ComponentActivity() {
   }
 }
 
-private data class NavTab(
-  val route: Any,
-  val labelRes: Int,
-  val selectedIcon: ImageVector,
-  val unselectedIcon: ImageVector,
-  val testTag: String,
-)
-
 @Composable
 fun TapTunnelApp(
   autoStartRequested: Boolean = false,
@@ -140,6 +117,9 @@ fun TapTunnelApp(
 
   val snackbarHostState = remember { SnackbarHostState() }
   val scope = rememberCoroutineScope()
+  var showRegionSheet by remember { mutableStateOf(false) }
+  var showStatsSheet by remember { mutableStateOf(false) }
+
   var pendingSingBoxServer by remember { mutableStateOf<VpnServer?>(null) }
   var pendingHopGeneration by remember { mutableLongStateOf(0L) }
   var pendingStrictCountryCode by remember { mutableStateOf<String?>(null) }
@@ -213,7 +193,7 @@ fun TapTunnelApp(
       serverListViewModel.cancelAutoHop()
       scope.launch {
         snackbarHostState.showSnackbar(
-          "OpenVPN не запускается через ядро sing-box. Скопируйте .ovpn конфиг в карточке сервера.",
+          "OpenVPN не запускается через ядро sing-box. Выберите VLESS/VMess/Trojan/SS/Hy2 узел.",
         )
       }
     } else {
@@ -321,15 +301,15 @@ fun TapTunnelApp(
           vpnConsentLauncher.launch(consentIntent)
         }
       } else {
+        showRegionSheet = true
+        if (!serverListState.isFetching) {
+          serverListViewModel.refreshAndCheckServers()
+        }
         scope.launch {
-          snackbarHostState.showSnackbar("Сначала откройте «Серверы» и обновите список узлов")
+          snackbarHostState.showSnackbar("Загружаем список узлов, выберите регион…")
         }
       }
     }
-  }
-
-  val handleSingleTapToggle: () -> Unit = {
-    executeConnectOrDisconnect()
   }
 
   LaunchedEffect(autoStartRequested, serverListState.selectedServer, serverListState.bestForeignServer) {
@@ -342,26 +322,7 @@ fun TapTunnelApp(
     }
   }
 
-  val tabs = remember {
-    listOf(
-      NavTab(HomeRoute, R.string.nav_home, Icons.Rounded.Shield, Icons.Outlined.Shield, "nav_home"),
-      NavTab(RegionsRoute, R.string.nav_regions, Icons.Rounded.Public, Icons.Outlined.Public, "nav_regions"),
-      NavTab(LogsRoute, R.string.nav_logs, Icons.Rounded.Terminal, Icons.Outlined.Terminal, "nav_logs"),
-      NavTab(ConfigRoute, R.string.nav_config, Icons.Rounded.Tune, Icons.Outlined.Tune, "nav_config"),
-    )
-  }
-
-  val navigateToTab: (Any) -> Unit = { route ->
-    navController.navigate(route) {
-      popUpTo(navController.graph.findStartDestination().id) {
-        saveState = true
-      }
-      launchSingleTop = true
-      restoreState = true
-    }
-  }
-
-  val isSubScreen = currentDestination?.hasRoute(SplitTunnelingRoute::class) == true
+  val isOnHome = currentDestination == null || currentDestination.hasRoute(HomeRoute::class)
   val splitSummary = buildString {
     append(splitTunnelState.settings.mode.shortLabel)
     append(": ")
@@ -370,231 +331,192 @@ fun TapTunnelApp(
     append(if (splitTunnelState.settings.bypassRuTraffic) "РФ напрямую" else "весь трафик в VPN")
   }
 
-  BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-    val useNavRail = maxWidth >= 600.dp
-
-    Scaffold(
-      modifier = Modifier.fillMaxSize(),
-      containerColor = MaterialTheme.colorScheme.background,
-      contentWindowInsets = WindowInsets.safeDrawing,
-      snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-      bottomBar = {
-        if (!useNavRail && !isSubScreen) {
-          androidx.compose.foundation.layout.Column {
-            androidx.compose.material3.HorizontalDivider(
-              thickness = 1.dp,
-              color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
-            )
-            NavigationBar(
-              containerColor = MaterialTheme.colorScheme.surface,
-              tonalElevation = 0.dp,
-            ) {
-              tabs.forEach { tab ->
-                val selected = currentDestination?.hasRoute(tab.route::class) == true
-                NavigationBarItem(
-                  selected = selected,
-                  onClick = { navigateToTab(tab.route) },
-                  icon = {
-                    Icon(
-                      imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                      contentDescription = stringResource(tab.labelRes),
-                    )
-                  },
-                  label = { Text(stringResource(tab.labelRes)) },
-                  modifier = Modifier.testTag(tab.testTag),
-                )
-              }
-            }
-          }
-        }
-      },
-    ) { innerPadding ->
-      Row(
+  Scaffold(
+    modifier = Modifier.fillMaxSize(),
+    containerColor = MaterialTheme.colorScheme.background,
+    contentWindowInsets = WindowInsets(0, 0, 0, 0),
+    snackbarHost = {
+      SnackbarHost(
+        hostState = snackbarHostState,
         modifier = Modifier
-          .fillMaxSize()
-          .padding(innerPadding),
+          .navigationBarsPadding()
+          .padding(bottom = if (isOnHome) 88.dp else 12.dp),
+      )
+    },
+  ) { innerPadding ->
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .padding(innerPadding),
+    ) {
+      NavHost(
+        navController = navController,
+        startDestination = HomeRoute,
+        modifier = Modifier.fillMaxSize(),
       ) {
-        if (useNavRail && !isSubScreen) {
-          NavigationRail(
-            containerColor = MaterialTheme.colorScheme.surface,
-          ) {
-            tabs.forEach { tab ->
-              val selected = currentDestination?.hasRoute(tab.route::class) == true
-              NavigationRailItem(
-                selected = selected,
-                onClick = { navigateToTab(tab.route) },
-                icon = {
-                  Icon(
-                    imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                    contentDescription = stringResource(tab.labelRes),
-                  )
-                },
-                label = { Text(stringResource(tab.labelRes)) },
-                modifier = Modifier.testTag(tab.testTag),
-              )
-            }
+        composable<HomeRoute> {
+          val activeCountry = serverListState.selectedCountryCode ?: serverListState.selectedServer?.countryCode
+          val canSwitchNext = if (serverListState.isAutoFastestSelected) {
+            serverListState.visibleServers.size > 1
+          } else {
+            !activeCountry.isNullOrBlank() && serverListState.visibleServers.count {
+              it.countryCode.equals(activeCountry, ignoreCase = true)
+            } > 1
           }
+          HomeScreen(
+            tunnelState = tunnelState,
+            settings = settings,
+            onSingleTapToggle = executeConnectOrDisconnect,
+            onOpenRegions = { showRegionSheet = true },
+            onOpenStats = { showStatsSheet = true },
+            onOpenSettings = { navController.navigate(ConfigRoute) },
+            selectedServer = serverListState.selectedServer,
+            selectedServerNumber = serverListState.selectedServerNumberInCountry(serverListState.selectedServer),
+            isAutoFastestSelected = serverListState.isAutoFastestSelected,
+            selectedCountryCode = serverListState.selectedCountryCode,
+            hasServersToSwitch = canSwitchNext,
+            onNextServer = {
+              val latestState = serverListViewModel.uiState.value
+              val next = serverListViewModel.selectNextServer()
+              if (next != null && SingBoxConfigBuilder.supportsSingBox(next.protocol)) {
+                val isAuto = latestState.isAutoFastestSelected
+                val preferredCountry = if (isAuto) null else (latestState.selectedCountryCode ?: next.countryCode)
+                requestConnectWithNotifications(next, preferredCountry, isAuto, true)
+              } else {
+                scope.launch {
+                  snackbarHostState.showSnackbar("В выбранном регионе больше нет доступных узлов")
+                }
+              }
+            },
+          )
         }
 
-        NavHost(
-          navController = navController,
-          startDestination = HomeRoute,
-          modifier = Modifier.fillMaxSize(),
-        ) {
-          composable<HomeRoute> {
-              val activeCountry = serverListState.selectedCountryCode ?: serverListState.selectedServer?.countryCode
-              val canSwitchNext = if (serverListState.isAutoFastestSelected) {
-                serverListState.visibleServers.size > 1
-              } else {
-                !activeCountry.isNullOrBlank() && serverListState.visibleServers.count {
-                  it.countryCode.equals(activeCountry, ignoreCase = true)
-                } > 1
-              }
-              HomeScreen(
-              tunnelState = tunnelState,
-              settings = settings,
-              onSingleTapToggle = handleSingleTapToggle,
-              onOpenRegions = { navigateToTab(RegionsRoute) },
-              onOpenConfig = { navigateToTab(ConfigRoute) },
-              selectedServer = serverListState.selectedServer,
-              selectedServerNumber = serverListState.selectedServerNumberInCountry(serverListState.selectedServer),
-              isAutoFastestSelected = serverListState.isAutoFastestSelected,
-              hasServersToSwitch = canSwitchNext,
-              onNextServer = {
-                val latestState = serverListViewModel.uiState.value
-                val next = serverListViewModel.selectNextServer()
-                if (next != null && SingBoxConfigBuilder.supportsSingBox(next.protocol)) {
-                  val isAuto = latestState.isAutoFastestSelected
-                  val preferredCountry = if (isAuto) null else (latestState.selectedCountryCode ?: next.countryCode)
-                  requestConnectWithNotifications(next, preferredCountry, isAuto, true)
-                } else {
-                  scope.launch {
-                    snackbarHostState.showSnackbar("В выбранном регионе больше нет доступных узлов")
-                  }
-                }
-              },
-              onOpenSplitTunneling = { navController.navigate(SplitTunnelingRoute) },
-              splitTunnelBadge = splitSummary,
-            )
-          }
-          composable<RegionsRoute> {
-            val isVpnActive = tunnelState.connectionState == VpnConnectionState.CONNECTED ||
-              tunnelState.connectionState == VpnConnectionState.CONNECTING
-            ServerListScreen(
-              uiState = serverListState,
-              isVpnActive = isVpnActive,
-              onRefreshClick = serverListViewModel::refreshAndCheckServers,
-              onSelectFilter = serverListViewModel::selectFilter,
-              onSearchQueryChange = serverListViewModel::updateSearchQuery,
-              onSelectServer = serverListViewModel::selectServer,
-              onSelectRegionGroup = { group ->
-                val chosen = serverListViewModel.selectRegionGroup(group)
-                navigateToTab(HomeRoute)
-                if (SingBoxConfigBuilder.supportsSingBox(chosen.protocol)) {
-                  connectImmediately(chosen, group.countryCode, false)
-                } else {
-                  scope.launch {
-                    snackbarHostState.showSnackbar("OpenVPN: скопируйте .ovpn конфиг в списке узлов.")
-                  }
-                }
-              },
-              onSelectAutoFastest = {
-                val best = serverListViewModel.selectAutoFastestRegion()
-                navigateToTab(HomeRoute)
-                if (best != null && SingBoxConfigBuilder.supportsSingBox(best.protocol)) {
-                  connectImmediately(best, null, true)
-                } else {
-                  scope.launch {
-                    snackbarHostState.showSnackbar("Сначала обновите список серверов")
-                  }
-                }
-              },
-              onApplyRegion = {
-                val latestState = serverListViewModel.uiState.value
-                val target = if (latestState.isAutoFastestSelected) {
-                  latestState.bestForeignServer
-                } else {
-                  latestState.selectedServer ?: latestState.bestForeignServer
-                }
-                navigateToTab(HomeRoute)
-                if (target != null && SingBoxConfigBuilder.supportsSingBox(target.protocol)) {
-                  val isAuto = latestState.isAutoFastestSelected
-                  val preferredCountry = if (isAuto) null else (latestState.selectedCountryCode ?: target.countryCode)
-                  connectImmediately(target, preferredCountry, isAuto)
-                } else {
-                  scope.launch {
-                    snackbarHostState.showSnackbar("Сначала обновите список серверов")
-                  }
-                }
-              },
-              onConnectServer = { server ->
-                serverListViewModel.selectServer(server)
-                navigateToTab(HomeRoute)
-                if (SingBoxConfigBuilder.supportsSingBox(server.protocol)) {
-                  connectImmediately(server, server.countryCode, false)
-                } else {
-                  scope.launch {
-                    snackbarHostState.showSnackbar(
-                      "OpenVPN: скопируйте .ovpn конфиг в списке узлов.",
-                    )
-                  }
-                }
-              },
-              onAddSubscriptionUrl = serverListViewModel::addCustomSubscriptionUrl,
-              onRemoveSubscriptionUrl = serverListViewModel::removeCustomSubscriptionUrl,
-              onToggleOpenVpn = serverListViewModel::setOpenVpnEnabled,
-              onBuildConfigPreview = serverListViewModel::buildConfigPreview,
-              onShowMessage = { msg ->
-                scope.launch { snackbarHostState.showSnackbar(msg) }
-              },
-              onVerifyTop15 = { serverListViewModel.verifyTop15Servers() },
-              onRunSpeedTest = serverListViewModel::runTop10SpeedTest,
-            )
-          }
-          composable<LogsRoute> {
-            LogsScreen(
-              logs = logs,
-              onClearLogs = viewModel::clearLogs,
-              onShowMessage = { msg ->
-                scope.launch { snackbarHostState.showSnackbar(msg) }
-              },
-            )
-          }
-          composable<ConfigRoute> {
-            ConfigScreen(
-              settings = settings,
-              onSaveSettings = viewModel::saveSettings,
-              onResetSettings = viewModel::resetSettings,
-              onShowMessage = { msg ->
-                scope.launch { snackbarHostState.showSnackbar(msg) }
-              },
-              tunnelState = tunnelState,
-              splitTunnelSummary = splitSummary,
-              onOpenSplitTunneling = { navController.navigate(SplitTunnelingRoute) },
-              customSubscriptionUrls = serverListState.customSubscriptionUrls,
-              manualLinks = serverListState.manualLinks,
-              openVpnEnabled = serverListState.openVpnEnabled,
-              onAddSubscriptionUrl = serverListViewModel::addCustomSubscriptionUrl,
-              onRemoveSubscriptionUrl = serverListViewModel::removeCustomSubscriptionUrl,
-              onAddManualLink = serverListViewModel::addManualServerLink,
-              onRemoveManualLink = serverListViewModel::removeManualServerLink,
-              onToggleOpenVpn = serverListViewModel::setOpenVpnEnabled,
-            )
-          }
-          composable<SplitTunnelingRoute> {
-            SplitTunnelingScreen(
-              uiState = splitTunnelState,
-              onBack = { navController.popBackStack() },
-              onModeChange = splitTunnelViewModel::setMode,
-              onBypassRuToggle = splitTunnelViewModel::setBypassRuTraffic,
-              onTogglePackage = splitTunnelViewModel::togglePackage,
-              onSearchQueryChange = splitTunnelViewModel::updateSearchQuery,
-              onToggleShowSystemApps = splitTunnelViewModel::setShowSystemApps,
-              onSelectRuDefaults = splitTunnelViewModel::selectRecommendedRuApps,
-              onClearAll = splitTunnelViewModel::clearSelectedApps,
-            )
-          }
+        composable<ConfigRoute> {
+          ConfigScreen(
+            settings = settings,
+            splitTunnelSummary = splitSummary,
+            subscriptionsCount = serverListState.customSubscriptionUrls.size,
+            manualLinksCount = serverListState.manualLinks.size,
+            availableServersCount = serverListState.visibleServers.size,
+            logsCount = logs.size,
+            onBack = { navController.popBackStack() },
+            onOpenSplitTunneling = { navController.navigate(SplitTunnelingRoute) },
+            onOpenSubscriptions = { navController.navigate(SubscriptionsSettingsRoute) },
+            onOpenConnectionSettings = { navController.navigate(ConnectionSettingsRoute) },
+            onOpenLogs = { navController.navigate(LogsRoute) },
+          )
         }
+
+        composable<SubscriptionsSettingsRoute> {
+          SubscriptionsSettingsScreen(
+            customSubscriptionUrls = serverListState.customSubscriptionUrls,
+            manualLinks = serverListState.manualLinks,
+            openVpnEnabled = serverListState.openVpnEnabled,
+            availableServersCount = serverListState.visibleServers.size,
+            isRefreshing = serverListState.isFetching || serverListState.healthProgress.isRunning,
+            onBack = { navController.popBackStack() },
+            onRefreshNow = serverListViewModel::refreshAndCheckServers,
+            onAddSubscriptionUrl = serverListViewModel::addCustomSubscriptionUrl,
+            onRemoveSubscriptionUrl = serverListViewModel::removeCustomSubscriptionUrl,
+            onAddManualLink = serverListViewModel::addManualServerLink,
+            onRemoveManualLink = serverListViewModel::removeManualServerLink,
+            onToggleOpenVpn = serverListViewModel::setOpenVpnEnabled,
+            onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+          )
+        }
+
+        composable<ConnectionSettingsRoute> {
+          ConnectionSettingsScreen(
+            settings = settings,
+            tunnelState = tunnelState,
+            onBack = { navController.popBackStack() },
+            onSaveSettings = viewModel::saveSettings,
+            onResetSettings = viewModel::resetSettings,
+            onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+          )
+        }
+
+        composable<LogsRoute> {
+          LogsScreen(
+            logs = logs,
+            onClearLogs = viewModel::clearLogs,
+            onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+            onBack = { navController.popBackStack() },
+          )
+        }
+
+        composable<SplitTunnelingRoute> {
+          SplitTunnelingScreen(
+            uiState = splitTunnelState,
+            onBack = { navController.popBackStack() },
+            onModeChange = splitTunnelViewModel::setMode,
+            onBypassRuToggle = splitTunnelViewModel::setBypassRuTraffic,
+            onTogglePackage = splitTunnelViewModel::togglePackage,
+            onSearchQueryChange = splitTunnelViewModel::updateSearchQuery,
+            onToggleShowSystemApps = splitTunnelViewModel::setShowSystemApps,
+            onSelectRuDefaults = splitTunnelViewModel::selectRecommendedRuApps,
+            onClearAll = splitTunnelViewModel::clearSelectedApps,
+          )
+        }
+      }
+
+      if (showRegionSheet) {
+        RegionPickerBottomSheet(
+          uiState = serverListState,
+          onDismiss = { showRegionSheet = false },
+          onSelectAutoFastest = {
+            val best = serverListViewModel.selectAutoFastestRegion()
+            showRegionSheet = false
+            if (best != null && SingBoxConfigBuilder.supportsSingBox(best.protocol)) {
+              connectImmediately(best, null, true)
+            } else {
+              scope.launch {
+                snackbarHostState.showSnackbar("Загружаем список серверов…")
+              }
+            }
+          },
+          onSelectRegionGroup = { group ->
+            val chosen = serverListViewModel.selectRegionGroup(group)
+            showRegionSheet = false
+            if (SingBoxConfigBuilder.supportsSingBox(chosen.protocol)) {
+              connectImmediately(chosen, group.countryCode, false)
+            } else {
+              scope.launch {
+                snackbarHostState.showSnackbar("Этот узел использует OpenVPN и не поддерживается ядром sing-box")
+              }
+            }
+          },
+          onSelectServer = { server ->
+            serverListViewModel.selectServer(server)
+            showRegionSheet = false
+            if (SingBoxConfigBuilder.supportsSingBox(server.protocol)) {
+              connectImmediately(server, server.countryCode, false)
+            } else {
+              scope.launch {
+                snackbarHostState.showSnackbar("Этот узел использует OpenVPN и не поддерживается ядром sing-box")
+              }
+            }
+          },
+        )
+      }
+
+      if (showStatsSheet) {
+        val activeServer = serverListState.selectedServer
+        val regionDisplay = when {
+          serverListState.isAutoFastestSelected && activeServer == null -> "🌐 Самый быстрый регион"
+          activeServer != null -> "${activeServer.countryFlag} ${GeoIpResolver.countryNameRu(activeServer.countryCode)}"
+          serverListState.selectedCountryCode != null -> {
+            val code = serverListState.selectedCountryCode!!
+            "${KnownRegions.findByCode(code).flagEmoji} ${GeoIpResolver.countryNameRu(code)}"
+          }
+          else -> "🌐 Самый быстрый регион"
+        }
+        StatsBottomSheet(
+          tunnelState = tunnelState,
+          settings = settings,
+          regionDisplay = regionDisplay,
+          onDismiss = { showStatsSheet = false },
+        )
       }
     }
   }
