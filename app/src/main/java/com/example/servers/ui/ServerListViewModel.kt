@@ -3,16 +3,19 @@ package com.example.servers.ui
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.TunnelSettingsRepository
 import com.example.model.LogLevel
 import com.example.servers.data.AutoHopSelector
 import com.example.servers.data.CachedFeedEntry
 import com.example.servers.data.ConfigParser
+import com.example.servers.data.FastNodeProber
 import com.example.servers.data.GeoIpResolver
 import com.example.servers.data.NodeCooldownStore
 import com.example.servers.data.ServerHealthChecker
 import com.example.servers.data.ServerRepository
 import com.example.servers.data.SpeedTestManager
 import com.example.servers.data.SubscriptionPreferencesRepository
+import com.example.servers.model.CountryCheckStatus
 import com.example.servers.model.HealthCheckProgress
 import com.example.servers.model.ProtocolFilter
 import com.example.servers.model.RegionGroup
@@ -40,6 +43,8 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   private val speedTestManager = SpeedTestManager(application)
   private val healthChecker = ServerHealthChecker()
   private val prefsRepository = SubscriptionPreferencesRepository(application)
+  private val tunnelSettingsRepository = TunnelSettingsRepository(application)
+  private val fastNodeProber = FastNodeProber(application)
 
   private val _uiState = MutableStateFlow(ServerListUiState())
   val uiState: StateFlow<ServerListUiState> = _uiState.asStateFlow()
@@ -47,6 +52,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   private var refreshJob: Job? = null
   private var verifyJob: Job? = null
   private var speedTestJob: Job? = null
+  private var countryCheckJob: Job? = null
 
   private var hasHydratedFromPrefs = false
   private var activeHopGeneration: Long = 0L
@@ -258,10 +264,9 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
           onStageMessage = { stageText ->
             _uiState.update { state -> state.copy(fetchStatusMessage = stageText) }
           },
-        ) { progress, snapshot ->
+        ) { progress, _ ->
           _uiState.update { state ->
             state.copy(
-              allCheckedServers = snapshot,
               healthProgress = progress,
               fetchStatusMessage = if (!progress.isRunning) {
                 "Определение стран для ${progress.alive} живых серверов…"
@@ -284,6 +289,8 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
               verifyState = ServerVerifyState.VERIFIED,
               verifiedPingMs = prevVerified.verifiedPingMs,
               downloadMbps = prevVerified.downloadMbps ?: srv.downloadMbps,
+              resolvedExitIp = prevVerified.resolvedExitIp ?: srv.resolvedExitIp,
+              resolvedCountryCode = prevVerified.resolvedCountryCode ?: srv.resolvedCountryCode,
             )
           } else {
             srv
@@ -293,7 +300,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
           mergedWithVerified.none { it.id == pv.id }
         }
         val liveServers = extraPersistedVerified + mergedWithVerified
-        val regionCount = liveServers.map { it.countryCode.uppercase() }.distinct().size
+        val regionCount = liveServers.map { GeoIpResolver.sanitizeCountryCode(it.effectiveCountryCode) }.distinct().size
 
         _uiState.update { state ->
           val currentSelectedId = state.selectedServer?.id
@@ -596,6 +603,136 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
   fun cancelVerifyTop15() {
     verifyJob?.cancel()
     verifyJob = null
+  }
+
+  /**
+   * Probes 2–3 best candidate nodes per country using headless sing-box batches (no `tun0`).
+   * Alive countries rise to the top with a green verified HTTP 204 badge; dead countries move
+   * to the bottom as "нет рабочих". Nodes whose exit GeoIP belongs to another country are
+   * reassigned via `resolvedCountryCode`.
+   */
+  fun checkCountries(cancelIfRunning: Boolean = true) {
+    if (countryCheckJob?.isActive == true) {
+      if (cancelIfRunning) {
+        cancelCountryCheck()
+      }
+      return
+    }
+    val snapshotGroups = _uiState.value.regionGroups
+      .sortedBy { if (it.countryCode == "UN") 1 else 0 }
+    if (snapshotGroups.isEmpty()) return
+
+    countryCheckJob = viewModelScope.launch {
+      val settings = tunnelSettingsRepository.getCurrentSettings()
+      val initialMap = snapshotGroups.associate {
+        GeoIpResolver.sanitizeCountryCode(it.countryCode) to CountryCheckStatus.CHECKING
+      }
+      _uiState.update {
+        it.copy(
+          isCheckingCountries = true,
+          countryCheckChecked = 0,
+          countryCheckTotal = snapshotGroups.size,
+          countryCheckStates = initialMap,
+        )
+      }
+      TunnelStateHolder.addLog(
+        "Проверка доступности стран: ${snapshotGroups.size} регионов (до 3 лучших узлов на страну, без tun0)…",
+        LogLevel.INFO,
+      )
+
+      var aliveCount = 0
+      var deadCount = 0
+      try {
+        fastNodeProber.probeCountryRepresentatives(
+          countryGroups = snapshotGroups,
+          dnsServer = settings.dnsServer,
+          debugLogging = settings.debugLoggingEnabled,
+          perCountryLimit = 3,
+          batchSize = 18,
+          probeTimeoutMs = 3_200L,
+          geoTimeoutMs = 2_400L,
+          isCancelled = { countryCheckJob?.isCancelled == true },
+        ) { countryCode, winner, latencyMs, geo ->
+          val sanitizedRequested = GeoIpResolver.sanitizeCountryCode(countryCode)
+          val sanitizedGeo = geo.countryCode?.let { GeoIpResolver.sanitizeCountryCode(it) }
+            ?.takeIf { it != "UN" }
+
+          if (winner != null && latencyMs != null) {
+            val realCountry = sanitizedGeo ?: sanitizedRequested
+            val reassigned = sanitizedGeo != null && sanitizedGeo != sanitizedRequested
+            if (reassigned) {
+              TunnelStateHolder.addLog(
+                "GeoIP: узел ${winner.name} перенесён из $sanitizedRequested → $realCountry (${latencyMs} мс)",
+                LogLevel.INFO,
+              )
+            }
+            aliveCount++
+            _uiState.update { state ->
+              val updatedServers = state.allCheckedServers.map { srv ->
+                if (srv.id == winner.id) {
+                  srv.copy(
+                    isAvailable = true,
+                    verifyState = ServerVerifyState.VERIFIED,
+                    verifiedPingMs = latencyMs,
+                    resolvedExitIp = geo.exitIp ?: srv.resolvedExitIp,
+                    resolvedCountryCode = sanitizedGeo ?: srv.resolvedCountryCode,
+                  )
+                } else {
+                  srv
+                }
+              }
+              val nextStates = state.countryCheckStates.toMutableMap()
+              nextStates[realCountry] = CountryCheckStatus.ALIVE
+              if (reassigned && nextStates[sanitizedRequested] != CountryCheckStatus.ALIVE) {
+                nextStates[sanitizedRequested] = CountryCheckStatus.DEAD
+              }
+              state.copy(
+                allCheckedServers = updatedServers,
+                countryCheckStates = nextStates,
+                countryCheckChecked = (state.countryCheckChecked + 1).coerceAtMost(state.countryCheckTotal),
+              )
+            }
+          } else {
+            deadCount++
+            _uiState.update { state ->
+              val nextStates = state.countryCheckStates.toMutableMap()
+              if (nextStates[sanitizedRequested] != CountryCheckStatus.ALIVE) {
+                nextStates[sanitizedRequested] = CountryCheckStatus.DEAD
+              }
+              state.copy(
+                countryCheckStates = nextStates,
+                countryCheckChecked = (state.countryCheckChecked + 1).coerceAtMost(state.countryCheckTotal),
+              )
+            }
+          }
+        }
+
+        val latest = _uiState.value
+        syncTunnelCandidatePool(latest)
+        persistServerCache(latest.allCheckedServers)
+        TunnelStateHolder.addLog(
+          "Проверка стран завершена: $aliveCount живых, $deadCount недоступных",
+          if (aliveCount > 0) LogLevel.INFO else LogLevel.WARN,
+        )
+      } catch (_: CancellationException) {
+        TunnelStateHolder.addLog("Проверка стран остановлена", LogLevel.INFO)
+      } finally {
+        _uiState.update { state ->
+          val cleaned = state.countryCheckStates.mapValues { (_, st) ->
+            if (st == CountryCheckStatus.CHECKING) CountryCheckStatus.UNCHECKED else st
+          }
+          state.copy(
+            isCheckingCountries = false,
+            countryCheckStates = cleaned,
+          )
+        }
+      }
+    }
+  }
+
+  fun cancelCountryCheck() {
+    countryCheckJob?.cancel()
+    countryCheckJob = null
   }
 
   fun runTop10SpeedTest() {
@@ -1384,6 +1521,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
     refreshJob?.cancel()
     verifyJob?.cancel()
     speedTestJob?.cancel()
+    countryCheckJob?.cancel()
     super.onCleared()
   }
 }

@@ -25,6 +25,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -50,6 +52,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.servers.model.CountryCheckStatus
 import com.example.servers.model.RegionGroup
 import com.example.servers.model.ServerListUiState
 import com.example.servers.model.ServerVerifyState
@@ -67,11 +70,13 @@ fun RegionPickerBottomSheet(
   onSelectManualKeys: () -> Unit,
   onSelectRegionGroup: (RegionGroup) -> Unit,
   onSelectServer: (VpnServer) -> Unit,
+  onCheckCountries: () -> Unit = {},
 ) {
   val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
   var expandedCountryCode by remember { mutableStateOf<String?>(null) }
 
   val isAutoRefreshing = uiState.isFetching || uiState.healthProgress.isRunning
+  val isCheckingCountries = uiState.isCheckingCountries
   val regionGroups = uiState.regionGroups
   val bestFastestPing = uiState.bestForeignServer?.let { it.verifiedPingMs ?: it.pingMs }
   val manualServers = uiState.allCheckedServers.filter { it.sourceLabel == "Вручную" }
@@ -89,16 +94,17 @@ fun RegionPickerBottomSheet(
         .navigationBarsPadding()
         .heightIn(max = 560.dp),
     ) {
-      if (isAutoRefreshing) {
-        val progress = uiState.healthProgress
-        if (progress.isRunning && progress.total > 0) {
+      if (isAutoRefreshing || isCheckingCountries) {
+        val checked = if (isCheckingCountries) uiState.countryCheckChecked else uiState.healthProgress.checked
+        val total = if (isCheckingCountries) uiState.countryCheckTotal else uiState.healthProgress.total
+        if (total > 0) {
           LinearProgressIndicator(
-            progress = { (progress.checked.toFloat() / progress.total.toFloat()).coerceIn(0f, 1f) },
+            progress = { (checked.toFloat() / total.toFloat()).coerceIn(0f, 1f) },
             modifier = Modifier
               .fillMaxWidth()
               .height(2.dp)
               .testTag("region_sheet_progress"),
-            color = ElectricCyan,
+            color = if (isCheckingCountries) EmeraldSignal else ElectricCyan,
             trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
           )
         } else {
@@ -107,7 +113,7 @@ fun RegionPickerBottomSheet(
               .fillMaxWidth()
               .height(2.dp)
               .testTag("region_sheet_progress"),
-            color = ElectricCyan,
+            color = if (isCheckingCountries) EmeraldSignal else ElectricCyan,
             trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
           )
         }
@@ -116,21 +122,85 @@ fun RegionPickerBottomSheet(
       Row(
         modifier = Modifier
           .fillMaxWidth()
-          .padding(horizontal = 20.dp, vertical = 12.dp),
+          .padding(horizontal = 20.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        Text(
-          text = "Выбор региона",
-          style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-          color = MaterialTheme.colorScheme.onSurface,
-        )
-        if (regionGroups.isNotEmpty()) {
+        Column(modifier = Modifier.weight(1f)) {
           Text(
-            text = "${regionGroups.size} стран",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            text = "Выбор региона",
+            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
           )
+          if (regionGroups.isNotEmpty()) {
+            val subtitleText = if (isCheckingCountries && uiState.countryCheckTotal > 0) {
+              "Проверка стран: ${uiState.countryCheckChecked}/${uiState.countryCheckTotal}"
+            } else {
+              "${regionGroups.size} стран"
+            }
+            Text(
+              text = subtitleText,
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
+        if (regionGroups.isNotEmpty()) {
+          Spacer(modifier = Modifier.width(8.dp))
+          Surface(
+            modifier = Modifier
+              .minimumInteractiveComponentSize()
+              .clip(RoundedCornerShape(999.dp))
+              .clickable(onClick = onCheckCountries)
+              .testTag("check_countries_button"),
+            shape = RoundedCornerShape(999.dp),
+            color = if (isCheckingCountries) {
+              EmeraldSignal.copy(alpha = 0.16f)
+            } else {
+              MaterialTheme.colorScheme.surfaceContainerHigh
+            },
+            border = BorderStroke(
+              1.dp,
+              if (isCheckingCountries) EmeraldSignal.copy(alpha = 0.55f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
+            ),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              if (isCheckingCountries) {
+                CircularProgressIndicator(
+                  modifier = Modifier.size(13.dp),
+                  strokeWidth = 2.dp,
+                  color = EmeraldSignal,
+                )
+                Text(
+                  text = "Стоп",
+                  style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                  color = EmeraldSignal,
+                  maxLines = 1,
+                  softWrap = false,
+                )
+              } else {
+                Icon(
+                  imageVector = Icons.Rounded.Refresh,
+                  contentDescription = null,
+                  tint = ElectricCyan,
+                  modifier = Modifier.size(15.dp),
+                )
+                Text(
+                  text = "Проверить страны",
+                  style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                  color = MaterialTheme.colorScheme.onSurface,
+                  maxLines = 1,
+                  softWrap = false,
+                )
+              }
+            }
+          }
         }
       }
 
@@ -224,7 +294,7 @@ fun RegionPickerBottomSheet(
             val isSelected = !uiState.isAutoFastestSelected &&
               (uiState.selectedCountryCode?.equals(group.countryCode, ignoreCase = true) == true ||
                 (uiState.selectedCountryCode.isNullOrBlank() &&
-                  uiState.selectedServer?.countryCode.equals(group.countryCode, ignoreCase = true)))
+                  uiState.selectedServer?.effectiveCountryCode.equals(group.countryCode, ignoreCase = true)))
             val isExpanded = expandedCountryCode == group.countryCode
             val best = group.bestServer
 
@@ -233,7 +303,9 @@ fun RegionPickerBottomSheet(
                 flag = group.countryFlag,
                 title = group.countryNameRu,
                 pingMs = group.bestLatencyMs,
-                isVerifiedPing = best.verifyState == ServerVerifyState.VERIFIED,
+                isVerifiedPing = best.verifyState == ServerVerifyState.VERIFIED || group.checkStatus == CountryCheckStatus.ALIVE,
+                checkStatus = group.checkStatus,
+                isDead = group.isDead,
                 isSelected = isSelected,
                 isExpanded = isExpanded,
                 showExpandArrow = group.servers.size > 1,
@@ -289,6 +361,8 @@ private fun RegionRowSurface(
   onToggleExpand: () -> Unit,
   onClick: () -> Unit,
   modifier: Modifier = Modifier,
+  checkStatus: CountryCheckStatus = CountryCheckStatus.UNCHECKED,
+  isDead: Boolean = false,
 ) {
   Surface(
     modifier = modifier
@@ -326,19 +400,69 @@ private fun RegionRowSurface(
         style = MaterialTheme.typography.bodyLarge.copy(
           fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
         ),
-        color = MaterialTheme.colorScheme.onSurface,
+        color = if (isDead) {
+          MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
+        } else {
+          MaterialTheme.colorScheme.onSurface
+        },
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
         modifier = Modifier.weight(1f),
       )
 
-      if (pingMs != null) {
-        Spacer(modifier = Modifier.width(8.dp))
-        Text(
-          text = "$pingMs мс",
-          style = MaterialTheme.typography.labelMedium,
-          color = if (isVerifiedPing) EmeraldSignal else MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+      when {
+        checkStatus == CountryCheckStatus.CHECKING -> {
+          Spacer(modifier = Modifier.width(8.dp))
+          CircularProgressIndicator(
+            modifier = Modifier.size(12.dp),
+            strokeWidth = 1.8.dp,
+            color = ElectricCyan,
+          )
+          Spacer(modifier = Modifier.width(4.dp))
+          Text(
+            text = "проверка…",
+            style = MaterialTheme.typography.labelSmall,
+            color = ElectricCyan,
+            maxLines = 1,
+            softWrap = false,
+          )
+        }
+        isDead || checkStatus == CountryCheckStatus.DEAD -> {
+          Spacer(modifier = Modifier.width(8.dp))
+          Text(
+            text = "нет рабочих",
+            style = MaterialTheme.typography.labelSmall,
+            color = CoralAlert.copy(alpha = 0.8f),
+            maxLines = 1,
+            softWrap = false,
+          )
+        }
+        pingMs != null && isVerifiedPing -> {
+          Spacer(modifier = Modifier.width(8.dp))
+          Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = EmeraldSignal.copy(alpha = 0.14f),
+          ) {
+            Text(
+              text = "✓ $pingMs мс",
+              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+              color = EmeraldSignal,
+              maxLines = 1,
+              softWrap = false,
+              modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+            )
+          }
+        }
+        pingMs != null -> {
+          Spacer(modifier = Modifier.width(8.dp))
+          Text(
+            text = "$pingMs мс",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            softWrap = false,
+          )
+        }
       }
 
       if (isSelected) {

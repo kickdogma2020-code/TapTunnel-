@@ -7,6 +7,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
+import com.example.model.SearchProgressState
 import com.example.model.TunnelSettings
 import com.example.model.TunnelUiState
 import com.example.model.VpnConnectionState
@@ -53,7 +54,10 @@ class ExampleRobolectricTest {
     composeTestRule.onNodeWithTag("vpn_toggle_button").assertIsDisplayed()
     composeTestRule.onNodeWithTag("region_selector_card").assertIsDisplayed()
     composeTestRule.onNodeWithText("Запустите соединение").assertIsDisplayed()
-    composeTestRule.onNodeWithText("Подключить").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("next_server_button").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("stats_sheet_button").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("settings_button").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("bottom_connect_button").assertDoesNotExist()
 
     composeTestRule.onNodeWithTag("vpn_toggle_button").performClick()
     assertEquals(1, tappedCount)
@@ -68,6 +72,12 @@ class ExampleRobolectricTest {
             connectionState = VpnConnectionState.CONNECTING,
             autoHopAttempt = 2,
             autoHopMaxAttempts = 15,
+            searchProgress = SearchProgressState(
+              targetRegionName = "США",
+              targetCountryCode = "US",
+              attemptIndex = 2,
+              attemptTotal = 15,
+            ),
           ),
           settings = TunnelSettings(),
           onSingleTapToggle = {},
@@ -82,7 +92,35 @@ class ExampleRobolectricTest {
 
     composeTestRule.onNodeWithText("Подключение...").assertIsDisplayed()
     composeTestRule.onNodeWithText("Проверка узла в США (2/15)…").assertIsDisplayed()
-    composeTestRule.onNodeWithText("Отключить").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("bottom_connect_button").assertDoesNotExist()
+  }
+
+  @Test
+  fun `auto fastest search shows searching all countries without stale region ping`() {
+    composeTestRule.setContent {
+      TapTunnelTheme {
+        HomeScreen(
+          tunnelState = TunnelUiState(
+            connectionState = VpnConnectionState.CONNECTING,
+            phaseLabel = "Поиск по всем странам…",
+            searchProgress = SearchProgressState(
+              targetRegionName = "Все страны",
+              targetCountryCode = null,
+              checkedCount = 25,
+              totalCount = 120,
+            ),
+          ),
+          settings = TunnelSettings(),
+          onSingleTapToggle = {},
+          onOpenRegions = {},
+          onOpenStats = {},
+          onOpenSettings = {},
+          isAutoFastestSelected = true,
+        )
+      }
+    }
+
+    composeTestRule.onNodeWithText("Поиск по всем странам… проверено 25/120").assertIsDisplayed()
   }
 
   @Test

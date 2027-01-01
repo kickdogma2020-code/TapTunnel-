@@ -41,7 +41,8 @@ class ServerRepository(
 
   companion object {
     const val TIMEOUT_SECONDS = 15L
-    const val MAX_CHECK_CANDIDATES = 500
+    const val MAX_CHECK_CANDIDATES = 1200
+    const val MIN_QUOTA_PER_COUNTRY = 15
     const val GITHUB_TOPIC_SEARCH_URL =
       "https://api.github.com/search/repositories?q=topic:vpn-keys+russia&sort=updated&order=desc&per_page=10"
     const val DISCOVERY_MAX_AGE_MS = 24L * 60L * 60L * 1000L
@@ -342,29 +343,72 @@ class ServerRepository(
     )
   }
 
+  internal fun feedPriorityRank(server: VpnServer): Int {
+    val label = server.sourceLabel.lowercase()
+    return when {
+      label.contains("verified") -> 0
+      label.contains("speed tested") || label.contains("speed_tested") -> 1
+      label.contains("ping tested") || label.contains("ping_tested") -> 2
+      label.contains("hysteria2") || server.protocol == VpnProtocol.HYSTERIA2 -> 3
+      label.contains("trojan") || server.protocol == VpnProtocol.TROJAN -> 4
+      label.contains("non-ru") || label.contains("non_ru") -> 5
+      else -> 6
+    }
+  }
+
+  private fun candidateQualityComparator(): Comparator<VpnServer> =
+    compareBy<VpnServer> { ConfigParser.protocolDisguiseRank(it) }
+      .thenBy { feedPriorityRank(it) }
+
   internal fun selectPriorityShuffledCandidates(servers: List<VpnServer>, limit: Int): List<VpnServer> {
+    if (servers.isEmpty() || limit <= 0) return emptyList()
     val supported = ConfigParser.prioritizeAndFilterByCountry(
       servers.filter { SingBoxConfigBuilder.isConfigSupported(it) },
       hideWsTlsWhenCountryHasReality = true,
     )
+    if (supported.size <= limit) return supported
 
-    val reality = supported.filter { it.isReality }.shuffled()
-    val hysteria2 = supported.filter { it.protocol == VpnProtocol.HYSTERIA2 }.shuffled()
-    val nonWsTrojan = supported.filter {
-      it.protocol == VpnProtocol.TROJAN && !it.isReality && !ConfigParser.isPlainWsTls(it)
-    }.shuffled()
-    val nonWsOthers = supported.filter {
-      !it.isReality &&
-        it.protocol != VpnProtocol.HYSTERIA2 &&
-        it.protocol != VpnProtocol.TROJAN &&
-        !ConfigParser.isPlainWsTls(it)
-    }.shuffled()
-    val plainWsTlsFallback = supported.filter { ConfigParser.isPlainWsTls(it) }.shuffled()
+    // Group by sanitized ISO country code and rank each country's nodes by freshness/protocol quality
+    val buckets = LinkedHashMap<String, MutableList<VpnServer>>()
+    for (server in supported) {
+      val code = GeoIpResolver.sanitizeCountryCode(server.effectiveCountryCode)
+      buckets.getOrPut(code) { mutableListOf() }.add(server)
+    }
+    val orderedQueues = LinkedHashMap<String, ArrayDeque<VpnServer>>(buckets.size)
+    for ((code, list) in buckets) {
+      val ranked = list.shuffled().sortedWith(candidateQualityComparator())
+      orderedQueues[code] = ArrayDeque(ranked)
+    }
 
-    val priorityPool = (reality + hysteria2 + nonWsTrojan + nonWsOthers + plainWsTlsFallback)
-      .distinctBy { it.id }
+    val selected = LinkedHashMap<String, VpnServer>(minOf(limit, supported.size))
 
-    return if (priorityPool.size <= limit) priorityPool else priorityPool.take(limit)
+    // Pass 1: reserve balanced per-country quota (up to MIN_QUOTA_PER_COUNTRY = 15 per country)
+    // Prioritizing known countries before UN so small countries (DK, ES, PL, FR) keep rich pools.
+    val knownCodesFirst = orderedQueues.keys.sortedBy { it == "UN" }
+    for (round in 0 until MIN_QUOTA_PER_COUNTRY) {
+      if (selected.size >= limit) break
+      for (code in knownCodesFirst) {
+        if (selected.size >= limit) break
+        val queue = orderedQueues[code] ?: continue
+        val next = queue.removeFirstOrNull() ?: continue
+        selected.putIfAbsent(next.uniqueConnectionKey, next)
+      }
+    }
+
+    // Pass 2: fill remaining capacity round-robin across countries with leftover high-priority nodes
+    var progressed = true
+    while (selected.size < limit && progressed) {
+      progressed = false
+      for (code in knownCodesFirst) {
+        if (selected.size >= limit) break
+        val queue = orderedQueues[code] ?: continue
+        val next = queue.removeFirstOrNull() ?: continue
+        selected.putIfAbsent(next.uniqueConnectionKey, next)
+        progressed = true
+      }
+    }
+
+    return selected.values.toList()
   }
 
   private suspend fun fetchFeedWithFallback(feed: SubscriptionFeed): FeedFetchOutcome {

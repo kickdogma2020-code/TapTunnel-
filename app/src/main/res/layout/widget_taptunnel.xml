@@ -6,15 +6,15 @@
     android:background="@drawable/widget_bg_obsidian"
     android:gravity="center_vertical"
     android:orientation="horizontal"
-    android:paddingStart="8dp"
-    android:paddingTop="4dp"
-    android:paddingEnd="6dp"
-    android:paddingBottom="4dp">
+    android:paddingStart="12dp"
+    android:paddingTop="6dp"
+    android:paddingEnd="8dp"
+    android:paddingBottom="6dp">
 
     <LinearLayout
         android:layout_width="0dp"
         android:layout_height="wrap_content"
-        android:layout_marginEnd="4dp"
+        android:layout_marginEnd="6dp"
         android:layout_weight="1"
         android:gravity="center_vertical"
         android:orientation="vertical">
@@ -27,44 +27,44 @@
             android:fontFamily="sans-serif-medium"
             android:includeFontPadding="false"
             android:maxLines="1"
-            android:text="• Выкл"
-            android:textColor="#FF9CA3AF"
+            android:text="● Прямое"
+            android:textColor="#FFFACC15"
             android:textSize="11sp" />
 
         <TextView
             android:id="@+id/widget_ip_line"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="1dp"
+            android:layout_marginTop="2dp"
             android:ellipsize="end"
             android:fontFamily="sans-serif"
             android:includeFontPadding="false"
             android:maxLines="1"
             android:text="Отключено"
             android:textColor="#FFFFFFFF"
-            android:textSize="16sp"
+            android:textSize="15sp"
             android:textStyle="bold" />
 
         <TextView
             android:id="@+id/widget_country_line"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="1dp"
+            android:layout_marginTop="2dp"
             android:ellipsize="end"
             android:includeFontPadding="false"
             android:maxLines="1"
-            android:text="⚡ Самый быстрый"
-            android:textColor="#FFD1D5DB"
-            android:textSize="12sp" />
+            android:text="🌐 Ожидание"
+            android:textColor="#FFE5E7EB"
+            android:textSize="11sp" />
     </LinearLayout>
 
     <ImageView
         android:id="@+id/widget_toggle_button"
-        android:layout_width="32dp"
-        android:layout_height="32dp"
+        android:layout_width="34dp"
+        android:layout_height="34dp"
         android:background="@drawable/widget_btn_start"
         android:contentDescription="@string/widget_start"
-        android:padding="6dp"
+        android:padding="8dp"
         android:scaleType="centerInside"
         android:src="@drawable/ic_widget_power" />
 </LinearLayout>

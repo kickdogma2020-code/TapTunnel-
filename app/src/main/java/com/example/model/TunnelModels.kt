@@ -54,6 +54,15 @@ data class TunnelSettings(
   }
 }
 
+data class SearchProgressState(
+  val targetRegionName: String = "",
+  val targetCountryCode: String? = null,
+  val checkedCount: Int = 0,
+  val totalCount: Int = 0,
+  val attemptIndex: Int = 0,
+  val attemptTotal: Int = 0,
+)
+
 data class TunnelUiState(
   val connectionState: VpnConnectionState = VpnConnectionState.DISCONNECTED,
   val attemptId: Long = 0L,
@@ -74,6 +83,7 @@ data class TunnelUiState(
   val autoHopMaxAttempts: Int = 8,
   val probeChecked: Int = 0,
   val probeTotal: Int = 0,
+  val searchProgress: SearchProgressState = SearchProgressState(),
   val exitIp: String? = null,
   val resolvedCountryCode: String? = null,
   val resolvedCountryFlag: String? = null,

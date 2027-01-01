@@ -6,6 +6,7 @@ import com.example.model.ChannelVerifiedEvent
 import com.example.model.DiagnosticLogEntry
 import com.example.model.LogLevel
 import com.example.model.LogSource
+import com.example.model.SearchProgressState
 import com.example.model.TunnelUiState
 import com.example.model.VpnConnectionState
 import com.example.servers.data.GeoIpResolver
@@ -28,8 +29,11 @@ object TunnelStateHolder {
   const val MAX_LOGS = 800
   const val VERIFIED_STATUS_MESSAGE = "КАНАЛ ПРОВЕРЕН • ИНТЕРНЕТ РАБОТАЕТ"
 
-  const val CATEGORY_TCP = "TCP timeout / refused"
-  const val CATEGORY_TLS_REALITY = "REALITY / TLS error"
+  const val CATEGORY_CONNECTION_RESET = "Разрыв соединения / DPI или неверный ключ"
+  const val CATEGORY_OUTBOUND_FAILURE = "Ошибка outbound sing-box (см. лог sing-box)"
+  const val CATEGORY_HTTP_TIMEOUT = "Таймаут HTTP 204"
+  const val CATEGORY_TCP = "Соединение отклонено (TCP refused)"
+  const val CATEGORY_TLS_REALITY = "Ошибка TLS / REALITY"
   const val CATEGORY_DNS = "Ошибка DNS"
   const val CATEGORY_CONFIG = "Ошибка JSON-конфига"
   const val CATEGORY_CANCELLED = "Отмена по новому attemptId"
@@ -83,9 +87,15 @@ object TunnelStateHolder {
     val lower = raw.lowercase()
     return when {
       lower.contains("cancel") || lower.contains("attemptid") -> CATEGORY_CANCELLED
+      lower.contains("socks server general failure") || lower.contains("general socks server failure") ->
+        CATEGORY_OUTBOUND_FAILURE
+      lower.contains("unexpected end of stream") || lower.contains("eof") ||
+        lower.contains("connection reset") || lower.contains("reset by peer") ||
+        lower.contains("broken pipe") ->
+        CATEGORY_CONNECTION_RESET
       lower.contains("reality") || lower.contains("tls") || lower.contains("handshake") ||
         lower.contains("certificate") || lower.contains("x509") || lower.contains("bad record mac") ||
-        lower.contains("eof") || lower.contains("short_id") || lower.contains("public_key") ->
+        lower.contains("short_id") || lower.contains("public_key") ->
         CATEGORY_TLS_REALITY
       lower.contains("checkconfig") || lower.contains("decode config") || lower.contains("json") ||
         lower.contains("invalid option") || lower.contains("unknown field") || lower.contains("missing") ->
@@ -93,13 +103,26 @@ object TunnelStateHolder {
       lower.contains("dns") || lower.contains("lookup") || lower.contains("no such host") ||
         lower.contains("nxdomain") || lower.contains("resolve") ->
         CATEGORY_DNS
-      lower.contains("timeout") || lower.contains("deadline exceeded") ||
-        lower.contains("connection refused") || lower.contains("reset by peer") ||
-        lower.contains("unreachable") || lower.contains("dial tcp") || lower.contains("i/o timeout") ->
+      lower.contains("interruptedioexception") || lower.contains("timeout") ||
+        lower.contains("timed out") || lower.contains("deadline exceeded") ||
+        lower.contains("i/o timeout") ->
+        CATEGORY_HTTP_TIMEOUT
+      lower.contains("connection refused") || lower.contains("unreachable") || lower.contains("dial tcp") ->
         CATEGORY_TCP
       else -> null
     }
   }
+
+  fun recentCoreIssues(attemptId: Long? = null, limit: Int = 2): List<String> =
+    _logs.value
+      .asReversed()
+      .asSequence()
+      .filter { it.source == LogSource.SING_BOX && it.level != LogLevel.INFO }
+      .filter { attemptId == null || it.attemptId == null || it.attemptId == attemptId }
+      .map { it.message }
+      .distinct()
+      .take(limit)
+      .toList()
 
   fun setCandidatePool(
     servers: List<VpnServer>,
@@ -214,18 +237,31 @@ object TunnelStateHolder {
     checked: Int,
     total: Int,
     attemptId: Long,
+    targetCountryCode: String? = null,
+    targetRegionName: String = "",
   ) {
     if (!isActiveAttempt(attemptId)) return
+    val cleanCode = targetCountryCode?.trim()?.uppercase()?.takeIf { it.length == 2 && it != "UN" && it.all { c -> c in 'A'..'Z' } }
+    val resolvedTargetName = targetRegionName.ifBlank {
+      when {
+        cleanCode != null -> GeoIpResolver.countryNameRu(cleanCode)
+        else -> "Все страны"
+      }
+    }
     val status = if (total > 0) {
-      "Поиск узла… проверено $checked/$total"
+      if (cleanCode != null) {
+        "Поиск ${GeoIpResolver.countryInPhraseRu(cleanCode)}: проверено $checked/$total"
+      } else {
+        "Поиск по всем странам… проверено $checked/$total"
+      }
     } else {
-      "Поиск узла…"
+      if (cleanCode != null) "Поиск ${GeoIpResolver.countryInPhraseRu(cleanCode)}…" else "Поиск по всем странам…"
     }
     _state.update {
       it.copy(
         connectionState = VpnConnectionState.CONNECTING,
         attemptId = attemptId,
-        phaseLabel = "Поиск узла…",
+        phaseLabel = if (cleanCode != null) "Поиск в $resolvedTargetName…" else "Поиск по всем странам…",
         connectedSinceMillis = null,
         elapsedSeconds = 0L,
         activeRegionCode = regionCode,
@@ -239,6 +275,14 @@ object TunnelStateHolder {
         probeTotal = total,
         autoHopAttempt = checked,
         autoHopMaxAttempts = total.coerceAtLeast(1),
+        searchProgress = SearchProgressState(
+          targetRegionName = resolvedTargetName,
+          targetCountryCode = cleanCode,
+          checkedCount = checked,
+          totalCount = total,
+          attemptIndex = checked,
+          attemptTotal = total.coerceAtLeast(1),
+        ),
         exitIp = null,
         resolvedCountryCode = null,
         resolvedCountryFlag = null,
@@ -253,8 +297,14 @@ object TunnelStateHolder {
     autoHopAttempt: Int = 0,
     autoHopMaxAttempts: Int = 8,
     attemptId: Long = currentAttemptId,
+    targetCountryCode: String? = null,
+    targetRegionName: String = "",
   ) {
     if (attemptId > 0L && !isActiveAttempt(attemptId)) return
+    val cleanCode = targetCountryCode?.trim()?.uppercase()?.takeIf { it.length == 2 && it != "UN" && it.all { c -> c in 'A'..'Z' } }
+    val resolvedTargetName = targetRegionName.ifBlank {
+      cleanCode?.let { GeoIpResolver.countryNameRu(it) } ?: regionCode
+    }
     val msg = if (autoHopAttempt > 0) {
       "Подключение… ($autoHopAttempt/$autoHopMaxAttempts)"
     } else {
@@ -278,6 +328,14 @@ object TunnelStateHolder {
         isChannelVerified = false,
         autoHopAttempt = autoHopAttempt,
         autoHopMaxAttempts = autoHopMaxAttempts,
+        searchProgress = SearchProgressState(
+          targetRegionName = resolvedTargetName,
+          targetCountryCode = cleanCode ?: it.searchProgress.targetCountryCode,
+          checkedCount = it.probeChecked,
+          totalCount = it.probeTotal,
+          attemptIndex = autoHopAttempt,
+          attemptTotal = autoHopMaxAttempts,
+        ),
         errorMessage = null,
         statusMessage = msg,
       )
@@ -293,8 +351,14 @@ object TunnelStateHolder {
     autoHopAttempt: Int = 0,
     autoHopMaxAttempts: Int = 8,
     attemptId: Long = currentAttemptId,
+    targetCountryCode: String? = null,
+    targetRegionName: String = "",
   ) {
     if (attemptId > 0L && !isActiveAttempt(attemptId)) return
+    val cleanCode = targetCountryCode?.trim()?.uppercase()?.takeIf { it.length == 2 && it != "UN" && it.all { c -> c in 'A'..'Z' } }
+    val resolvedTargetName = targetRegionName.ifBlank {
+      cleanCode?.let { GeoIpResolver.countryNameRu(it) } ?: regionCode
+    }
     val msg = if (autoHopAttempt > 0) {
       "Проверка узла… ($autoHopAttempt/$autoHopMaxAttempts)"
     } else {
@@ -309,6 +373,14 @@ object TunnelStateHolder {
         isChannelVerified = false,
         autoHopAttempt = autoHopAttempt,
         autoHopMaxAttempts = autoHopMaxAttempts,
+        searchProgress = SearchProgressState(
+          targetRegionName = resolvedTargetName,
+          targetCountryCode = cleanCode ?: it.searchProgress.targetCountryCode,
+          checkedCount = it.probeChecked,
+          totalCount = it.probeTotal,
+          attemptIndex = autoHopAttempt,
+          attemptTotal = autoHopMaxAttempts,
+        ),
         errorMessage = null,
         statusMessage = msg,
       )
@@ -465,6 +537,7 @@ object TunnelStateHolder {
         autoHopAttempt = 0,
         probeChecked = 0,
         probeTotal = 0,
+        searchProgress = SearchProgressState(),
         exitIp = null,
         resolvedCountryCode = null,
         resolvedCountryFlag = null,
@@ -488,6 +561,7 @@ object TunnelStateHolder {
         autoHopAttempt = 0,
         probeChecked = 0,
         probeTotal = 0,
+        searchProgress = SearchProgressState(),
         exitIp = null,
         resolvedCountryCode = null,
         resolvedCountryFlag = null,

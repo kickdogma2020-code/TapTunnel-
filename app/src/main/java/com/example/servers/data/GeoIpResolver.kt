@@ -4,6 +4,7 @@ import com.example.servers.model.CountryFlagResolver
 import com.example.servers.model.VpnServer
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
@@ -106,13 +107,68 @@ object GeoIpResolver {
     "AL" to "Албания",
     "BA" to "Босния и Герцеговина",
     "MK" to "Северная Македония",
+    "CR" to "Коста-Рика",
+    "SA" to "Саудовская Аравия",
+    "SV" to "Сальвадор",
+    "PA" to "Панама",
+    "CO" to "Колумбия",
+    "PE" to "Перу",
+    "EC" to "Эквадор",
+    "UY" to "Уругвай",
+    "PY" to "Парагвай",
+    "EG" to "Египет",
+    "MA" to "Марокко",
+    "NG" to "Нигерия",
+    "KE" to "Кения",
+    "PK" to "Пакистан",
+    "BD" to "Бангладеш",
+    "LK" to "Шри-Ланка",
+    "NP" to "Непал",
+    "UZ" to "Узбекистан",
+    "KG" to "Кыргызстан",
+    "TJ" to "Таджикистан",
+    "TM" to "Туркменистан",
+    "QA" to "Катар",
+    "KW" to "Кувейт",
+    "BH" to "Бахрейн",
+    "OM" to "Оман",
+    "JO" to "Иордания",
+    "LB" to "Ливан",
+    "IQ" to "Ирак",
+    "ME" to "Черногория",
     "RU" to "Россия",
     "CN" to "Китай",
   )
 
+  private val russianLocale = Locale("ru")
+
+  fun sanitizeCountryCode(raw: String?): String {
+    val upper = raw?.trim()?.uppercase().orEmpty()
+    if (upper.length == 2 && upper.all { it in 'A'..'Z' }) {
+      return if (upper == "UK") "GB" else upper
+    }
+    return "UN"
+  }
+
+  fun flagEmoji(countryCode: String?): String {
+    val clean = sanitizeCountryCode(countryCode)
+    return if (clean == "UN") "🌐" else CountryFlagResolver.codeToFlag(clean)
+  }
+
   fun countryNameRu(countryCode: String): String {
-    val upper = countryCode.trim().uppercase()
-    return russianCountryNames[upper] ?: if (upper.isBlank() || upper == "UN") "Другие регионы" else upper
+    val rawUpper = countryCode.trim().uppercase()
+    if (rawUpper.isBlank() || rawUpper == "UN") return "Другие регионы"
+    val clean = sanitizeCountryCode(rawUpper)
+    if (clean == "UN") return "Другие регионы"
+    russianCountryNames[clean]?.let { return it }
+    russianCountryNames[rawUpper]?.let { return it }
+    val localized = runCatching {
+      Locale("", clean).getDisplayCountry(russianLocale).trim()
+    }.getOrDefault("")
+    if (localized.isNotEmpty() && !localized.equals(clean, ignoreCase = true)) {
+      return localized
+    }
+    return "Регион $clean"
   }
 
   private val russianCountryInPhrases: Map<String, String> = mapOf(

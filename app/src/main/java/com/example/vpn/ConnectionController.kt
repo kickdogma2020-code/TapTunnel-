@@ -112,11 +112,14 @@ object ConnectionController {
           return@withLock
         }
 
+        val targetRegionLabel = if (isAutoFastest) "Все страны" else regionLabel
         TunnelStateHolder.setSearching(
           regionCode = regionLabel,
           checked = 0,
           total = orderedCandidates.size,
           attemptId = attemptId,
+          targetCountryCode = normalizedStrict,
+          targetRegionName = targetRegionLabel,
         )
         syncWidgetAndTile(appCtx)
 
@@ -136,6 +139,8 @@ object ConnectionController {
                 checked = checked,
                 total = total,
                 attemptId = attemptId,
+                targetCountryCode = normalizedStrict,
+                targetRegionName = targetRegionLabel,
               )
               syncWidgetAndTile(appCtx)
             },
@@ -344,11 +349,20 @@ object ConnectionController {
       return
     }
 
+    val resolvedCountryCode = GeoIpResolver.sanitizeCountryCode(
+      exitCountryCode ?: strictCountryCode ?: server.effectiveCountryCode,
+    ).takeIf { it != "UN" }
+    val resolvedCountryName = resolvedCountryCode?.let { GeoIpResolver.countryNameRu(it) } ?: server.name
+    val shownAttempt = attemptIndex.coerceAtLeast(1)
+    val shownTotal = totalCandidates.coerceAtLeast(shownAttempt)
+
     TunnelStateHolder.setConnecting(
       regionCode = "${server.effectiveCountryFlag} ${server.name}".trim(),
-      autoHopAttempt = attemptIndex.coerceAtLeast(1),
-      autoHopMaxAttempts = totalCandidates.coerceAtLeast(1),
+      autoHopAttempt = shownAttempt,
+      autoHopMaxAttempts = shownTotal,
       attemptId = attemptId,
+      targetCountryCode = resolvedCountryCode,
+      targetRegionName = resolvedCountryName,
     )
     syncWidgetAndTile(appCtx)
 

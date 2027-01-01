@@ -137,17 +137,28 @@ data class HealthCheckProgress(
   val isRunning: Boolean = false,
 )
 
+enum class CountryCheckStatus {
+  UNCHECKED,
+  CHECKING,
+  ALIVE,
+  DEAD,
+}
+
 data class RegionGroup(
   val countryCode: String,
   val countryNameRu: String,
   val countryFlag: String,
   val servers: List<VpnServer>,
+  val checkStatus: CountryCheckStatus = CountryCheckStatus.UNCHECKED,
 ) {
   val bestServer: VpnServer
-    get() = servers.firstOrNull { it.verifyState != ServerVerifyState.TIMEOUT } ?: servers.first()
-  val verifiedCount: Int get() = servers.count { it.verifyState == ServerVerifyState.VERIFIED }
-  val hasVerified: Boolean get() = verifiedCount > 0
-  val hasUncheckedOrVerified: Boolean get() = servers.any { it.verifyState != ServerVerifyState.TIMEOUT }
+    get() = servers.firstOrNull { it.verifyState == ServerVerifyState.VERIFIED && !it.isConfirmedRuExit }
+      ?: servers.firstOrNull { it.verifyState != ServerVerifyState.TIMEOUT }
+      ?: servers.first()
+  val verifiedCount: Int get() = servers.count { it.verifyState == ServerVerifyState.VERIFIED && !it.isConfirmedRuExit }
+  val hasVerified: Boolean get() = verifiedCount > 0 || checkStatus == CountryCheckStatus.ALIVE
+  val isDead: Boolean get() = checkStatus == CountryCheckStatus.DEAD && verifiedCount == 0
+  val hasUncheckedOrVerified: Boolean get() = servers.any { it.verifyState != ServerVerifyState.TIMEOUT } && !isDead
   val bestLatencyMs: Long?
     get() = bestServer.verifiedPingMs ?: bestServer.pingMs
 }
@@ -178,13 +189,17 @@ data class ServerListUiState(
   val totalParsedCount: Int = 0,
   val succeededSources: Int = 0,
   val totalSources: Int = 0,
+  val isCheckingCountries: Boolean = false,
+  val countryCheckChecked: Int = 0,
+  val countryCheckTotal: Int = 0,
+  val countryCheckStates: Map<String, CountryCheckStatus> = emptyMap(),
 ) {
   val visibleServers: List<VpnServer>
     get() {
       val query = searchQuery.trim().lowercase()
       return allCheckedServers
         .asSequence()
-        .filter { !it.isRuRelay && !it.countryCode.equals("RU", ignoreCase = true) }
+        .filter { !it.isRuRelay && !it.effectiveCountryCode.equals("RU", ignoreCase = true) }
         .filter {
           it.isAvailable == true && (
             it.pingMs != null ||
@@ -198,11 +213,11 @@ data class ServerListUiState(
         .filter { server ->
           if (query.isEmpty()) true
           else {
-            val ruName = GeoIpResolver.countryNameRu(server.countryCode).lowercase()
+            val ruName = GeoIpResolver.countryNameRu(server.effectiveCountryCode).lowercase()
             server.name.lowercase().contains(query) ||
               ruName.contains(query) ||
               server.host.lowercase().contains(query) ||
-              server.countryCode.lowercase().contains(query) ||
+              server.effectiveCountryCode.lowercase().contains(query) ||
               server.protocolBadge.lowercase().contains(query)
           }
         }
@@ -226,27 +241,35 @@ data class ServerListUiState(
   val regionGroups: List<RegionGroup>
     get() {
       val grouped = visibleServers.groupBy { server ->
-        val code = server.countryCode.trim().uppercase()
-        if (code.isBlank()) "UN" else code
+        GeoIpResolver.sanitizeCountryCode(server.effectiveCountryCode)
       }
       return grouped.entries.map { (code, list) ->
         val sortedMembers = list.sortedWith(
-          compareByDescending<VpnServer> { it.verifyState == ServerVerifyState.VERIFIED }
+          compareByDescending<VpnServer> { it.verifyState == ServerVerifyState.VERIFIED && !it.isConfirmedRuExit }
             .thenBy {
               if (it.verifyState == ServerVerifyState.VERIFIED) it.verifiedPingMs ?: Long.MAX_VALUE
               else Long.MAX_VALUE
             }
+            .thenBy { it.verifyState == ServerVerifyState.TIMEOUT }
+            .thenBy { it.isSuspiciousLowPing }
             .thenBy { protocolRank(it) }
             .thenBy { it.pingMs ?: Long.MAX_VALUE }
             .thenBy { it.id },
         )
-        val flag = sortedMembers.firstOrNull { it.countryFlag != "🌐" }?.countryFlag
-          ?: CountryFlagResolver.codeToFlag(code)
+        val flag = GeoIpResolver.flagEmoji(code)
+        val explicitStatus = countryCheckStates[code]
+        val status = when {
+          sortedMembers.any { it.verifyState == ServerVerifyState.VERIFIED && !it.isConfirmedRuExit } ->
+            CountryCheckStatus.ALIVE
+          explicitStatus != null -> explicitStatus
+          else -> CountryCheckStatus.UNCHECKED
+        }
         RegionGroup(
           countryCode = code,
           countryNameRu = GeoIpResolver.countryNameRu(code),
           countryFlag = flag,
           servers = sortedMembers,
+          checkStatus = status,
         )
       }.sortedWith(
         compareByDescending<RegionGroup> { it.hasVerified }
@@ -254,6 +277,8 @@ data class ServerListUiState(
             if (it.hasVerified) it.bestServer.verifiedPingMs ?: Long.MAX_VALUE
             else Long.MAX_VALUE
           }
+          .thenBy { it.isDead }
+          .thenByDescending { it.checkStatus == CountryCheckStatus.CHECKING }
           .thenByDescending { it.hasUncheckedOrVerified }
           .thenBy { it.countryCode == "UN" }
           .thenBy { it.bestLatencyMs ?: Long.MAX_VALUE }
@@ -293,9 +318,16 @@ data class ServerListUiState(
 
   fun selectedServerNumberInCountry(server: VpnServer?): Int {
     if (server == null) return 1
-    val group = regionGroups.firstOrNull { it.countryCode.equals(server.countryCode, ignoreCase = true) }
-      ?: return 1
-    val idx = group.servers.indexOfFirst { it.id == server.id }
+    val targetCode = GeoIpResolver.sanitizeCountryCode(server.effectiveCountryCode)
+    val countryNodes = visibleServers
+      .filter { GeoIpResolver.sanitizeCountryCode(it.effectiveCountryCode) == targetCode }
+      .sortedWith(
+        compareBy<VpnServer> { it.isSuspiciousLowPing }
+          .thenBy { protocolRank(it) }
+          .thenBy { it.pingMs ?: Long.MAX_VALUE }
+          .thenBy { it.id },
+      )
+    val idx = countryNodes.indexOfFirst { it.id == server.id }
     return if (idx >= 0) idx + 1 else 1
   }
 

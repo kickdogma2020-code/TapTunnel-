@@ -536,13 +536,14 @@ fun TapTunnelApp(
           onSelectServer = { server ->
             showRegionSheet = false
             if (SingBoxConfigBuilder.supportsSingBox(server.protocol)) {
-              fastVerifyAndConnect(listOf(server), server.countryCode, false)
+              fastVerifyAndConnect(listOf(server), server.effectiveCountryCode, false)
             } else {
               scope.launch {
                 snackbarHostState.showSnackbar("Этот узел использует OpenVPN и не поддерживается ядром sing-box")
               }
             }
           },
+          onCheckCountries = { serverListViewModel.checkCountries() },
         )
       }
 

@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import com.example.model.LogLevel
 import com.example.model.LogSource
+import com.example.servers.model.RegionGroup
 import com.example.servers.model.ServerVerifyState
 import com.example.servers.model.VpnServer
 import com.example.servers.vpn.SingBoxConfigBuilder
@@ -94,10 +95,12 @@ class FastNodeProber(private val context: Context) {
   companion object {
     const val GENERATE_204_URL = "http://connectivitycheck.gstatic.com/generate_204"
     const val CLOUDFLARE_TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
+    const val IP_INFO_URL = "https://ipinfo.io/json"
     const val IP_API_URL = "http://ip-api.com/json/?fields=status,countryCode,query"
+    const val IPIFY_URL = "https://api.ipify.org"
     const val DEFAULT_BATCH_SIZE = 25
     const val DEFAULT_PROBE_TIMEOUT_MS = 3_500L
-    const val DEFAULT_GEO_TIMEOUT_MS = 2_500L
+    const val DEFAULT_GEO_TIMEOUT_MS = 3_000L
     private const val BATCH_CLOSE_SETTLE_MS = 100L
 
     private val probeServerMutex = Mutex()
@@ -137,71 +140,128 @@ class FastNodeProber(private val context: Context) {
       ExitGeoInfo(exitIp = ip, countryCode = code)
     }.getOrDefault(ExitGeoInfo())
 
-    fun fetchExitGeoThroughSocks(
-      localProxyPort: Int,
-      timeoutMs: Long = DEFAULT_GEO_TIMEOUT_MS,
+    fun parseIpInfoJson(body: String): ExitGeoInfo = runCatching {
+      val obj = jsonParser.parseToJsonElement(body).jsonObject
+      val ip = obj["ip"]?.jsonPrimitive?.content?.trim()?.takeIf { it.isNotEmpty() }
+      val code = obj["country"]?.jsonPrimitive?.content?.trim()?.uppercase()
+        ?.takeIf { it.length == 2 && it.all { ch -> ch.isLetter() } && !it.equals("XX", ignoreCase = true) }
+      ExitGeoInfo(exitIp = ip, countryCode = code)
+    }.getOrDefault(ExitGeoInfo())
+
+    private fun fetchGeoWithClient(
+      baseClient: OkHttpClient,
+      timeoutMs: Long,
     ): ExitGeoInfo {
       val safeTimeout = timeoutMs.coerceIn(1_000L, 6_000L)
       val deadlineNanos = System.nanoTime() + safeTimeout * 1_000_000L
-      val client = OkHttpClient.Builder()
-        .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", localProxyPort)))
-        .connectTimeout(safeTimeout, TimeUnit.MILLISECONDS)
-        .readTimeout(safeTimeout, TimeUnit.MILLISECONDS)
-        .callTimeout(safeTimeout, TimeUnit.MILLISECONDS)
+      fun remainingMs(): Long = (deadlineNanos - System.nanoTime()) / 1_000_000L
+      fun clientForBudget(ms: Long): OkHttpClient = baseClient.newBuilder()
+        .connectTimeout(ms, TimeUnit.MILLISECONDS)
+        .readTimeout(ms, TimeUnit.MILLISECONDS)
+        .callTimeout(ms, TimeUnit.MILLISECONDS)
         .retryOnConnectionFailure(false)
         .followRedirects(true)
         .build()
 
-      // Primary: Cloudflare trace (HTTPS, returns ip= and loc= without extra rate limits)
-      val traceReq = Request.Builder()
-        .url(CLOUDFLARE_TRACE_URL)
-        .header("User-Agent", "TapTunnel-Geo/1.0")
-        .header("Cache-Control", "no-cache")
-        .get()
-        .build()
-      val traceResult = runCatching {
-        client.newCall(traceReq).execute().use { response ->
-          if (response.isSuccessful) {
-            parseCloudflareTrace(response.body?.string().orEmpty())
-          } else {
-            ExitGeoInfo()
-          }
-        }
-      }.getOrDefault(ExitGeoInfo())
+      var ip: String? = null
+      var country: String? = null
 
-      if (!traceResult.exitIp.isNullOrBlank() && !traceResult.countryCode.isNullOrBlank()) {
-        return traceResult
+      fun merge(info: ExitGeoInfo) {
+        if (ip.isNullOrBlank() && !info.exitIp.isNullOrBlank()) ip = info.exitIp
+        if (country.isNullOrBlank() && !info.countryCode.isNullOrBlank()) country = info.countryCode
       }
 
-      // Fallback: ip-api.com if time remains in the budget
-      val remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L
-      if (remainingMs < 500L) return traceResult
+      // 1) Cloudflare trace (HTTPS, returns ip= and loc=)
+      val firstBudget = remainingMs().coerceAtMost((safeTimeout * 0.55).toLong().coerceAtLeast(1_200L))
+      runCatching {
+        val req = Request.Builder()
+          .url(CLOUDFLARE_TRACE_URL)
+          .header("User-Agent", "TapTunnel-Geo/1.0")
+          .header("Cache-Control", "no-cache")
+          .get()
+          .build()
+        clientForBudget(firstBudget).newCall(req).execute().use { resp ->
+          if (resp.isSuccessful) merge(parseCloudflareTrace(resp.body?.string().orEmpty()))
+        }
+      }
+      if (!ip.isNullOrBlank() && !country.isNullOrBlank()) return ExitGeoInfo(ip, country)
 
-      val fallbackClient = client.newBuilder()
-        .connectTimeout(remainingMs, TimeUnit.MILLISECONDS)
-        .readTimeout(remainingMs, TimeUnit.MILLISECONDS)
-        .callTimeout(remainingMs, TimeUnit.MILLISECONDS)
-        .build()
-      val ipApiReq = Request.Builder()
-        .url(IP_API_URL)
-        .header("User-Agent", "TapTunnel-Geo/1.0")
-        .header("Cache-Control", "no-cache")
-        .get()
-        .build()
-      val fallbackResult = runCatching {
-        fallbackClient.newCall(ipApiReq).execute().use { response ->
-          if (response.isSuccessful) {
-            parseIpApiJson(response.body?.string().orEmpty())
-          } else {
-            ExitGeoInfo()
+      // 2) ipinfo.io (HTTPS JSON, returns ip and country)
+      val b2 = remainingMs()
+      if (b2 >= 600L) {
+        runCatching {
+          val req = Request.Builder()
+            .url(IP_INFO_URL)
+            .header("User-Agent", "TapTunnel-Geo/1.0")
+            .header("Cache-Control", "no-cache")
+            .get()
+            .build()
+          clientForBudget(b2.coerceAtMost(2_500L)).newCall(req).execute().use { resp ->
+            if (resp.isSuccessful) merge(parseIpInfoJson(resp.body?.string().orEmpty()))
           }
         }
-      }.getOrDefault(ExitGeoInfo())
+      }
+      if (!ip.isNullOrBlank() && !country.isNullOrBlank()) return ExitGeoInfo(ip, country)
 
-      return ExitGeoInfo(
-        exitIp = fallbackResult.exitIp ?: traceResult.exitIp,
-        countryCode = fallbackResult.countryCode ?: traceResult.countryCode,
-      )
+      // 3) ip-api.com (HTTP JSON, returns query and countryCode)
+      val b3 = remainingMs()
+      if (b3 >= 500L) {
+        runCatching {
+          val req = Request.Builder()
+            .url(IP_API_URL)
+            .header("User-Agent", "TapTunnel-Geo/1.0")
+            .header("Cache-Control", "no-cache")
+            .get()
+            .build()
+          clientForBudget(b3.coerceAtMost(2_000L)).newCall(req).execute().use { resp ->
+            if (resp.isSuccessful) merge(parseIpApiJson(resp.body?.string().orEmpty()))
+          }
+        }
+      }
+      if (!ip.isNullOrBlank() && !country.isNullOrBlank()) return ExitGeoInfo(ip, country)
+
+      // 4) api.ipify.org (plain IP fallback if IP is still missing)
+      val b4 = remainingMs()
+      if (ip.isNullOrBlank() && b4 >= 450L) {
+        runCatching {
+          val req = Request.Builder()
+            .url(IPIFY_URL)
+            .header("User-Agent", "TapTunnel-Geo/1.0")
+            .header("Cache-Control", "no-cache")
+            .get()
+            .build()
+          clientForBudget(b4).newCall(req).execute().use { resp ->
+            if (resp.isSuccessful) {
+              val plainIp = resp.body?.string()?.trim().orEmpty()
+              if (plainIp.isNotEmpty() && plainIp.length <= 45 && !plainIp.contains('<')) {
+                ip = plainIp
+              }
+            }
+          }
+        }
+      }
+
+      return ExitGeoInfo(exitIp = ip, countryCode = country)
+    }
+
+    fun fetchDirectGeo(timeoutMs: Long = 3_500L): ExitGeoInfo {
+      val client = OkHttpClient.Builder()
+        .retryOnConnectionFailure(false)
+        .followRedirects(true)
+        .build()
+      return fetchGeoWithClient(client, timeoutMs)
+    }
+
+    fun fetchExitGeoThroughSocks(
+      localProxyPort: Int,
+      timeoutMs: Long = DEFAULT_GEO_TIMEOUT_MS,
+    ): ExitGeoInfo {
+      val client = OkHttpClient.Builder()
+        .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", localProxyPort)))
+        .retryOnConnectionFailure(false)
+        .followRedirects(true)
+        .build()
+      return fetchGeoWithClient(client, timeoutMs)
     }
   }
 
@@ -343,6 +403,187 @@ class FastNodeProber(private val context: Context) {
       totalCount = totalCount,
       lastError = lastError,
     )
+  }
+
+  /**
+   * Probes up to [perCountryLimit] best candidate nodes for each country group using temporary
+   * headless `CommandServer` batches (no `tun0`). Alive countries return their winning node,
+   * real HTTP 204 latency, and optional exit GeoIP as soon as the batch finishes.
+   */
+  suspend fun probeCountryRepresentatives(
+    countryGroups: List<RegionGroup>,
+    dnsServer: String,
+    debugLogging: Boolean = false,
+    perCountryLimit: Int = 3,
+    batchSize: Int = 18,
+    probeTimeoutMs: Long = 3_200L,
+    geoTimeoutMs: Long = 2_400L,
+    isCancelled: () -> Boolean = { false },
+    onCountryResult: suspend (countryCode: String, winner: VpnServer?, latencyMs: Long?, geo: ExitGeoInfo) -> Unit,
+  ) = withContext(Dispatchers.IO) {
+    if (countryGroups.isEmpty() || isCancelled()) return@withContext
+    LibboxRuntime.ensureInitialized(context)
+
+    val safePerCountry = perCountryLimit.coerceIn(1, 4)
+    val safeBatchSize = batchSize.coerceIn(4, 24)
+    val safeTimeout = probeTimeoutMs.coerceIn(1_500L, 5_000L)
+
+    // Build flat list of (countryCode, candidate) preserving country grouping
+    val planned = mutableListOf<Pair<String, VpnServer>>()
+    val emptyCountries = mutableListOf<String>()
+    for (group in countryGroups) {
+      val code = GeoIpResolver.sanitizeCountryCode(group.countryCode)
+      val picked = group.servers
+        .filter { SingBoxConfigBuilder.isConfigSupported(it) }
+        .distinctBy { it.uniqueConnectionKey }
+        .sortedWith(
+          compareByDescending<VpnServer> { it.verifyState == ServerVerifyState.VERIFIED }
+            .thenBy { if (it.isSuspiciousLowPing) 1 else 0 }
+            .thenBy { it.verifiedPingMs ?: it.pingMs ?: Long.MAX_VALUE },
+        )
+        .take(safePerCountry)
+      if (picked.isEmpty()) {
+        emptyCountries += code
+      } else {
+        picked.forEach { srv -> planned += code to srv }
+      }
+    }
+    emptyCountries.forEach { code ->
+      if (!isCancelled()) onCountryResult(code, null, null, ExitGeoInfo())
+    }
+
+    val settledCountries = Collections.synchronizedSet(mutableSetOf<String>())
+    val batches = planned.chunked(safeBatchSize)
+    for ((batchIdx, batch) in batches.withIndex()) {
+      coroutineContext.ensureActive()
+      if (isCancelled()) return@withContext
+
+      val filteredBatch = batch.filter { (code, _) -> code !in settledCountries }
+      if (filteredBatch.isEmpty()) continue
+
+      val validTargets = mutableListOf<Triple<String, VpnServer, Int>>()
+      val reservedPorts = mutableSetOf<Int>()
+      for ((code, srv) in filteredBatch) {
+        if (isCancelled()) return@withContext
+        val freePort = allocateUniqueFreePort(reservedPorts) ?: continue
+        val singleJson = SingBoxConfigBuilder.buildSpeedTestConfigJson(srv, localProxyPort = freePort, dnsServer = dnsServer) ?: continue
+        if (runCatching { Libbox.checkConfig(singleJson) }.isSuccess) {
+          reservedPorts += freePort
+          validTargets += Triple(code, srv, freePort)
+        }
+      }
+
+      val batchCountries = filteredBatch.map { it.first }.distinct()
+      val remainingCountries = batches.drop(batchIdx + 1).flatten().map { it.first }.toSet()
+      if (validTargets.isEmpty()) {
+        for (code in batchCountries) {
+          if (code !in settledCountries && code !in remainingCountries) {
+            settledCountries += code
+            onCountryResult(code, null, null, ExitGeoInfo())
+          }
+        }
+        continue
+      }
+
+      val serverTargets = validTargets.map { (_, srv, port) -> srv to port }
+      val batchConfigJson = SingBoxConfigBuilder.buildBatchSocksProbeConfigJson(
+        targets = serverTargets,
+        dnsServer = dnsServer,
+        debugLogging = debugLogging,
+      ) ?: run {
+        for (code in batchCountries) {
+          if (code !in settledCountries && code !in remainingCountries) {
+            settledCountries += code
+            onCountryResult(code, null, null, ExitGeoInfo())
+          }
+        }
+        continue
+      }
+
+      probeServerMutex.withLock {
+        if (isCancelled()) return@withLock
+        var commandServer: CommandServer? = null
+        val adapter = HeadlessProbePlatformAdapter(
+          context = context.applicationContext,
+          attemptId = 0L,
+        )
+        try {
+          if (runCatching { Libbox.checkConfig(batchConfigJson) }.isFailure) return@withLock
+          val serverInstance = Libbox.newCommandServer(adapter, adapter)
+          commandServer = serverInstance
+          serverInstance.start()
+          if (runCatching { serverInstance.startOrReloadService(batchConfigJson, OverrideOptions()) }.isFailure) {
+            return@withLock
+          }
+          if (!waitForLocalPort(serverTargets.first().second, maxWaitMs = 900L)) {
+            return@withLock
+          }
+
+          val baseClient = OkHttpClient.Builder()
+            .connectTimeout(safeTimeout, TimeUnit.MILLISECONDS)
+            .readTimeout(safeTimeout, TimeUnit.MILLISECONDS)
+            .callTimeout(safeTimeout, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(false)
+            .followRedirects(false)
+            .build()
+
+          val winnersByCountry = Collections.synchronizedMap(mutableMapOf<String, Triple<VpnServer, Int, Long>>())
+          withTimeoutOrNull(safeTimeout) {
+            coroutineScope {
+              val jobs = validTargets.map { (code, srv, port) ->
+                async(Dispatchers.IO) {
+                  if (isCancelled() || winnersByCountry.containsKey(code)) return@async
+                  val latency = executeSingleGenerate204(baseClient, port, safeTimeout).first ?: return@async
+                  if (isCancelled()) return@async
+                  synchronized(winnersByCountry) {
+                    val prev = winnersByCountry[code]
+                    if (prev == null || latency < prev.third) {
+                      winnersByCountry[code] = Triple(srv, port, latency)
+                    }
+                  }
+                }
+              }
+              jobs.forEach { job ->
+                try {
+                  job.await()
+                } catch (_: CancellationException) {
+                  // Expected if cancelled
+                }
+              }
+            }
+          }
+
+          if (isCancelled()) return@withLock
+          for (code in batchCountries) {
+            val win = winnersByCountry[code]
+            if (win != null) {
+              settledCountries += code
+              val (srv, port, latency) = win
+              val geo = withTimeoutOrNull(geoTimeoutMs + 250L) {
+                fetchExitGeoThroughSocks(port, geoTimeoutMs)
+              } ?: ExitGeoInfo()
+              onCountryResult(code, srv, latency, geo)
+            }
+          }
+        } catch (_: CancellationException) {
+          return@withContext
+        } finally {
+          commandServer?.let { srv ->
+            runCatching { srv.closeService() }
+            runCatching { srv.close() }
+          }
+          delay(BATCH_CLOSE_SETTLE_MS)
+        }
+      }
+
+      // Mark countries whose candidates were all checked across remaining batches as DEAD
+      for (code in batchCountries) {
+        if (code !in settledCountries && code !in remainingCountries) {
+          settledCountries += code
+          onCountryResult(code, null, null, ExitGeoInfo())
+        }
+      }
+    }
   }
 
   private sealed interface BatchProbeResult {
@@ -504,9 +745,17 @@ class FastNodeProber(private val context: Context) {
         } else {
           val rawCore = adapter.lastErrorMessage?.takeIf { it.isNotBlank() }
           val rawProbe = lastProbeErr.get()?.takeIf { it.isNotBlank() }
+          val extraCore = if (rawProbe?.contains("SOCKS server general failure", ignoreCase = true) == true) {
+            TunnelStateHolder.recentCoreIssues(attemptId, limit = 2)
+              .takeIf { it.isNotEmpty() }
+              ?.joinToString(" ; ")
+          } else {
+            null
+          }
           val detail = listOfNotNull(
             rawCore?.let { "libbox: $it" },
             rawProbe?.let { "probe: $it" },
+            extraCore?.let { "причина sing-box: $it" },
           ).joinToString(" | ").ifBlank { "0/${validTargets.size} узлов ответили HTTP 204 за ${safeTimeout} мс" }
           TunnelStateHolder.addLog(
             "Пачка не дала живых узлов: $detail",

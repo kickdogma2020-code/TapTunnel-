@@ -590,7 +590,10 @@ class TapTunnelVpnService : VpnService() {
     val startOutcome = serviceMutex.withLock {
       if (!TunnelStateHolder.isActiveAttempt(generation)) return@withLock false
       isStopping.set(false)
-      cleanupResourcesSync()
+      val hadOpenTun = cleanupResourcesSync()
+      if (hadOpenTun) {
+        delay(150L)
+      }
 
       if (configJson.isBlank()) {
         notifyMissingServerAndStop()
@@ -611,11 +614,18 @@ class TapTunnelVpnService : VpnService() {
       baselineRxBytes = TrafficStats.getTotalRxBytes().takeIf { it >= 0L } ?: 0L
 
       val shownHopAttempt = if (serverId.isNotBlank()) hopAttempt else 0
+      val safeHopMax = hopMax.coerceAtLeast(shownHopAttempt.coerceAtLeast(1))
+      val activeCountryCode = GeoIpResolver.sanitizeCountryCode(
+        lastKnownExitCountry ?: currentStrictCountryCode.orEmpty(),
+      ).takeIf { it != "UN" }
+      val activeCountryName = activeCountryCode?.let { GeoIpResolver.countryNameRu(it) } ?: serverLabel
       TunnelStateHolder.setConnecting(
         regionCode = serverLabel,
         autoHopAttempt = shownHopAttempt,
-        autoHopMaxAttempts = hopMax,
+        autoHopMaxAttempts = safeHopMax,
         attemptId = generation,
+        targetCountryCode = activeCountryCode,
+        targetRegionName = activeCountryName,
       )
       syncWidgetAndTile()
 
@@ -693,8 +703,10 @@ class TapTunnelVpnService : VpnService() {
         TunnelStateHolder.setVerifying(
           regionCode = serverLabel,
           autoHopAttempt = shownHopAttempt,
-          autoHopMaxAttempts = hopMax,
+          autoHopMaxAttempts = safeHopMax,
           attemptId = generation,
+          targetCountryCode = activeCountryCode,
+          targetRegionName = activeCountryName,
         )
         if (!lastKnownExitIp.isNullOrBlank() || !lastKnownExitCountry.isNullOrBlank()) {
           TunnelStateHolder.updateExitGeo(lastKnownExitIp, lastKnownExitCountry, generation)
@@ -813,8 +825,17 @@ class TapTunnelVpnService : VpnService() {
       verifyTunnelExitIp(mixedPort, serverId, latencyMs, generation)
       startWatchdogLoop(mixedPort, serverId, generation)
     } else if (serverId.isBlank()) {
+      val coreNote = if (failureDetail?.contains("SOCKS server general failure", ignoreCase = true) == true) {
+        TunnelStateHolder.recentCoreIssues(generation, limit = 2)
+          .takeIf { it.isNotEmpty() }
+          ?.joinToString(" ; ")
+          ?.let { " | причина sing-box: $it" }
+          .orEmpty()
+      } else {
+        ""
+      }
       TunnelStateHolder.addLog(
-        "Проверка 204 не прошла ($serverLabel): ${failureDetail ?: "нет ответа"} — оставляем пользовательский конфиг активным",
+        "Проверка 204 не прошла ($serverLabel): ${failureDetail ?: "нет ответа"}$coreNote — оставляем пользовательский конфиг активным",
         LogLevel.WARN,
         source = LogSource.APP,
         attemptId = generation,
@@ -825,7 +846,16 @@ class TapTunnelVpnService : VpnService() {
       startWatchdogLoop(mixedPort, serverId, generation)
     } else if (hopAttempt < hopMax) {
       recordNodeFailure(serverId)
-      val rawCause = failureDetail ?: "неизвестная ошибка проверки"
+      val coreNote = if (failureDetail?.contains("SOCKS server general failure", ignoreCase = true) == true) {
+        TunnelStateHolder.recentCoreIssues(generation, limit = 2)
+          .takeIf { it.isNotEmpty() }
+          ?.joinToString(" ; ")
+          ?.let { " | причина sing-box: $it" }
+          .orEmpty()
+      } else {
+        ""
+      }
+      val rawCause = (failureDetail ?: "неизвестная ошибка проверки") + coreNote
       TunnelStateHolder.addLog(
         "Сбой 204 на $serverLabel [$hopAttempt/$hopMax]: $rawCause — переключение…",
         LogLevel.WARN,
@@ -850,8 +880,17 @@ class TapTunnelVpnService : VpnService() {
       )
     } else {
       recordNodeFailure(serverId)
+      val coreNote = if (failureDetail?.contains("SOCKS server general failure", ignoreCase = true) == true) {
+        TunnelStateHolder.recentCoreIssues(generation, limit = 2)
+          .takeIf { it.isNotEmpty() }
+          ?.joinToString(" ; ")
+          ?.let { " | причина sing-box: $it" }
+          .orEmpty()
+      } else {
+        ""
+      }
       val strictCountry = currentStrictCountryCode
-      val detailSuffix = failureDetail?.let { " ($it)" }.orEmpty()
+      val detailSuffix = failureDetail?.let { " ($it$coreNote)" }.orEmpty()
       val finalError = if (strictCountry != null) {
         "${AutoHopSelector.noWorkingNodesInCountryMessage(strictCountry)}$detailSuffix"
       } else {
@@ -1083,7 +1122,7 @@ class TapTunnelVpnService : VpnService() {
     }
   }
 
-  private fun cleanupResourcesSync() {
+  private fun cleanupResourcesSync(): Boolean {
     probeJob?.cancel()
     probeJob = null
     statsPollingJob?.cancel()
@@ -1093,6 +1132,7 @@ class TapTunnelVpnService : VpnService() {
 
     val server = commandServer
     commandServer = null
+    val hadServer = server != null
     singBoxActive = false
     if (server != null) {
       runCatching { server.closeService() }
@@ -1102,8 +1142,14 @@ class TapTunnelVpnService : VpnService() {
     }
     singBoxAdapter = null
 
-    runCatching { tunInterface?.close() }
+    val pfd = tunInterface
     tunInterface = null
+    val hadTun = pfd != null
+    if (pfd != null) {
+      runCatching { pfd.close() }
+        .onFailure { TunnelStateHolder.addLog("tun close: ${it.message}", LogLevel.WARN) }
+    }
+    return hadServer || hadTun
   }
 
   private fun syncWidgetAndTile() {
@@ -1206,8 +1252,9 @@ class TapTunnelVpnService : VpnService() {
     latencyMs: Long,
     generation: Long,
   ) {
-    val geo = withTimeoutOrNull(FastNodeProber.DEFAULT_GEO_TIMEOUT_MS + 300L) {
-      FastNodeProber.fetchExitGeoThroughSocks(mixedPort, FastNodeProber.DEFAULT_GEO_TIMEOUT_MS)
+    val geoTimeoutMs = 4_500L
+    val geo = withTimeoutOrNull(geoTimeoutMs + 500L) {
+      FastNodeProber.fetchExitGeoThroughSocks(mixedPort, geoTimeoutMs)
     }
     if (!TunnelStateHolder.isActiveAttempt(generation)) return
     if (geo != null && (!geo.exitIp.isNullOrBlank() || !geo.countryCode.isNullOrBlank())) {
@@ -1233,9 +1280,23 @@ class TapTunnelVpnService : VpnService() {
         source = LogSource.APP,
         attemptId = generation,
       )
+    } else if (!lastKnownExitIp.isNullOrBlank() || !lastKnownExitCountry.isNullOrBlank()) {
+      TunnelStateHolder.updateExitGeo(
+        exitIp = lastKnownExitIp,
+        countryCode = lastKnownExitCountry,
+        attemptId = generation,
+      )
+      syncWidgetAndTile()
+      val countryText = lastKnownExitCountry?.let { GeoIpResolver.countryNameRu(it) }.orEmpty()
+      TunnelStateHolder.addLog(
+        "GeoIP через tun0 недоступен — использованы данные пробы: ${lastKnownExitIp ?: "—"}${if (countryText.isNotBlank()) " ($countryText / $lastKnownExitCountry)" else ""}",
+        LogLevel.INFO,
+        source = LogSource.APP,
+        attemptId = generation,
+      )
     } else {
       TunnelStateHolder.addLog(
-        "GeoIP через туннель недоступен (Cloudflare trace / ip-api)",
+        "GeoIP через туннель недоступен (cloudflare / ipinfo / ip-api / ipify)",
         LogLevel.WARN,
         source = LogSource.APP,
         attemptId = generation,

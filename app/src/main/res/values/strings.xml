@@ -37,7 +37,7 @@
     <string name="regions_subtitle">Выберите узел для шифрованной маршрутизации трафика</string>
     <string name="regions_search_hint">Поиск страны или кода…</string>
 
-    <string name="logs_title">Журнал туннеля</string>
+    <string name="logs_title">Журнал диагностики</string>
     <string name="logs_subtitle">Диагностика sing-box (libbox) и интерфейса tun0</string>
     <string name="logs_empty">Нажмите «Старт» на главном экране, чтобы запустить поток диагностики.</string>
     <string name="logs_filter_all">Все события</string>

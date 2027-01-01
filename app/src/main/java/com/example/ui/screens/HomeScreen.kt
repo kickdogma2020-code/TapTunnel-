@@ -39,10 +39,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.VerifiedUser
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -107,37 +104,56 @@ fun HomeScreen(
   val isActive = tunnelState.connectionState == VpnConnectionState.CONNECTED ||
     tunnelState.connectionState == VpnConnectionState.CONNECTING
 
-  val resolvedCountryCode = tunnelState.resolvedCountryCode?.takeIf { it.isNotBlank() }
-    ?: selectedCountryCode?.takeIf { it.isNotBlank() }
-    ?: selectedServer?.effectiveCountryCode
+  val search = tunnelState.searchProgress
+  val isSearchingAllCountries = isConnecting &&
+    tunnelState.phaseLabel.startsWith("Поиск") &&
+    search.targetCountryCode.isNullOrBlank()
+  val activeProbeCountryCode = search.targetCountryCode?.takeIf { it.isNotBlank() }
+
+  val resolvedCountryCode = when {
+    isConnected && !tunnelState.resolvedCountryCode.isNullOrBlank() -> tunnelState.resolvedCountryCode
+    isConnecting && activeProbeCountryCode != null -> activeProbeCountryCode
+    isConnecting && isSearchingAllCountries -> null
+    isConnecting && !tunnelState.resolvedCountryCode.isNullOrBlank() -> tunnelState.resolvedCountryCode
+    !isAutoFastestSelected -> selectedCountryCode?.takeIf { it.isNotBlank() } ?: selectedServer?.effectiveCountryCode
+    else -> null
+  }
   val selectedRegion = KnownRegions.findByCode(resolvedCountryCode ?: settings.selectedRegionCode)
 
   val regionFlag = when {
-    isActive && !tunnelState.resolvedCountryFlag.isNullOrBlank() -> tunnelState.resolvedCountryFlag
-    isAutoFastestSelected && selectedServer == null -> "🌐"
-    isAutoFastestSelected && !isActive -> "🌐"
-    selectedServer != null -> selectedServer.effectiveCountryFlag
+    isConnected && !tunnelState.resolvedCountryFlag.isNullOrBlank() -> tunnelState.resolvedCountryFlag
+    isSearchingAllCountries -> "🌐"
+    isConnecting && activeProbeCountryCode != null -> GeoIpResolver.flagEmoji(activeProbeCountryCode)
+    isAutoFastestSelected && !isConnected -> "🌐"
+    selectedServer != null && !isAutoFastestSelected -> selectedServer.effectiveCountryFlag
+    resolvedCountryCode != null -> GeoIpResolver.flagEmoji(resolvedCountryCode)
     else -> selectedRegion.flagEmoji
   }
 
   val regionTitle = when {
-    isActive && !tunnelState.resolvedCountryCode.isNullOrBlank() ->
+    isConnected && !tunnelState.resolvedCountryCode.isNullOrBlank() ->
       GeoIpResolver.countryNameRu(tunnelState.resolvedCountryCode)
-    isAutoFastestSelected && !isActive -> "Самый быстрый регион"
-    selectedServer != null -> GeoIpResolver.countryNameRu(selectedServer.effectiveCountryCode)
-    isAutoFastestSelected -> "Самый быстрый регион"
-    else -> selectedRegion.label
+    isSearchingAllCountries -> "Поиск по всем странам…"
+    isConnecting && activeProbeCountryCode != null -> GeoIpResolver.countryNameRu(activeProbeCountryCode)
+    isAutoFastestSelected && !isConnected -> "Самый быстрый регион"
+    selectedServer != null && !isAutoFastestSelected -> GeoIpResolver.countryNameRu(selectedServer.effectiveCountryCode)
+    resolvedCountryCode != null -> GeoIpResolver.countryNameRu(resolvedCountryCode)
+    else -> "Самый быстрый регион"
   }
 
-  val regionPingMs = tunnelState.pingMs
-    ?: selectedServer?.verifiedPingMs
-    ?: selectedServer?.pingMs
+  val regionPingMs = when {
+    isConnecting && isSearchingAllCountries -> null
+    isConnecting && activeProbeCountryCode != null -> null
+    isConnected -> tunnelState.pingMs
+    !isAutoFastestSelected -> selectedServer?.verifiedPingMs ?: selectedServer?.pingMs
+    else -> null
+  }
 
   val capsuleText = buildString {
     append(regionFlag)
     append(" ")
     append(regionTitle)
-    if (selectedServer != null && !isAutoFastestSelected && selectedServerNumber > 1 && tunnelState.resolvedCountryCode.isNullOrBlank()) {
+    if (selectedServer != null && !isAutoFastestSelected && !isActive && selectedServerNumber > 1) {
       append(" #$selectedServerNumber")
     }
     if (regionPingMs != null) {
@@ -163,17 +179,28 @@ fun HomeScreen(
     }
     isConnected -> "Канал проверен • Интернет работает"
     isConnecting -> {
-      val inPhrase = resolvedCountryCode?.let { GeoIpResolver.countryInPhraseRu(it) }
+      val attemptIdx = if (search.attemptIndex > 0) search.attemptIndex else tunnelState.autoHopAttempt
+      val attemptTot = if (search.attemptTotal > 0) search.attemptTotal else tunnelState.autoHopMaxAttempts
+      val checked = if (search.totalCount > 0) search.checkedCount else tunnelState.probeChecked
+      val total = if (search.totalCount > 0) search.totalCount else tunnelState.probeTotal
+      val targetInPhrase = activeProbeCountryCode?.let { GeoIpResolver.countryInPhraseRu(it) }
+        ?: selectedCountryCode?.takeIf { !isAutoFastestSelected && it.isNotBlank() }?.let { GeoIpResolver.countryInPhraseRu(it) }
       when {
-        tunnelState.probeTotal > 0 && tunnelState.phaseLabel.startsWith("Поиск") ->
-          "Проверено ${tunnelState.probeChecked}/${tunnelState.probeTotal}${inPhrase?.let { " $it" }.orEmpty()}…"
-        tunnelState.autoHopAttempt > 0 && inPhrase != null ->
-          "Проверка узла $inPhrase (${tunnelState.autoHopAttempt}/${tunnelState.autoHopMaxAttempts})…"
+        total > 0 && tunnelState.phaseLabel.startsWith("Поиск") ->
+          if (targetInPhrase != null) {
+            "Проверено $checked/$total $targetInPhrase…"
+          } else {
+            "Поиск по всем странам… проверено $checked/$total"
+          }
+        attemptIdx > 0 && targetInPhrase != null ->
+          "Проверка узла $targetInPhrase ($attemptIdx/$attemptTot)…"
+        attemptIdx > 0 ->
+          "Проверка узла ($attemptIdx/$attemptTot)…"
         else -> tunnelState.statusMessage.ifBlank { "Подключение к быстрому каналу…" }
       }
     }
     isDisconnecting -> "Закрытие туннеля…"
-    else -> "Нажмите на сферу или «Подключить»"
+    else -> "Нажмите на сферу для подключения"
   }
 
   val subtitleColor = when {
@@ -325,20 +352,15 @@ fun HomeScreen(
         )
       }
 
-      // Bottom: Psiphon-style floating pill control bar
+      // Bottom: compact centered actions (control lives strictly on the central sphere)
       BottomControlPill(
-        isActive = isActive,
-        isConnecting = isConnecting,
-        isDisconnecting = isDisconnecting,
         canSwitchNext = hasServersToSwitch && onNextServer != null,
-        onToggleConnect = onSingleTapToggle,
         onNextServer = { onNextServer?.invoke() },
         onOpenStats = onOpenStats,
         onOpenSettings = onOpenSettings,
         modifier = Modifier
-          .fillMaxWidth()
-          .widthIn(max = 460.dp)
-          .padding(bottom = 6.dp),
+          .widthIn(max = 420.dp)
+          .padding(bottom = 8.dp),
       )
     }
   }
@@ -554,107 +576,97 @@ private fun ConnectionSphere(
 
 @Composable
 private fun BottomControlPill(
-  isActive: Boolean,
-  isConnecting: Boolean,
-  isDisconnecting: Boolean,
   canSwitchNext: Boolean,
-  onToggleConnect: () -> Unit,
   onNextServer: () -> Unit,
   onOpenStats: () -> Unit,
   onOpenSettings: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  val buttonText = when {
-    isDisconnecting -> "Откл…"
-    isActive -> "Отключить"
-    else -> "Подключить"
-  }
-  val buttonContainerColor = when {
-    isConnecting -> AmberPulse
-    isActive -> CoralAlert
-    else -> ElectricCyan
-  }
-  val buttonContentColor = MaterialTheme.colorScheme.onPrimary
-
   Surface(
     modifier = modifier,
-    shape = RoundedCornerShape(32.dp),
+    shape = RoundedCornerShape(28.dp),
     color = MaterialTheme.colorScheme.surfaceContainer,
     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
     tonalElevation = 2.dp,
   ) {
     Row(
       modifier = Modifier
-        .fillMaxWidth()
-        .padding(start = 8.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+        .padding(horizontal = 8.dp, vertical = 6.dp),
       verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(4.dp),
+      horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
     ) {
-      Button(
-        onClick = onToggleConnect,
-        enabled = !isDisconnecting,
-        shape = CircleShape,
-        colors = ButtonDefaults.buttonColors(
-          containerColor = buttonContainerColor,
-          contentColor = buttonContentColor,
-        ),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
-        modifier = Modifier
-          .weight(1f)
-          .height(48.dp)
-          .testTag("bottom_connect_button"),
-      ) {
-        Text(
-          text = buttonText,
-          style = MaterialTheme.typography.titleMedium.copy(
-            fontWeight = FontWeight.Bold,
-            fontSize = 15.sp,
-          ),
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
-      }
-
-      IconButton(
-        onClick = onNextServer,
+      BottomActionChip(
+        icon = Icons.Rounded.Refresh,
+        label = "Следующий",
+        contentDescription = "Следующий узел",
         enabled = canSwitchNext,
+        onClick = onNextServer,
         modifier = Modifier.testTag("next_server_button"),
-      ) {
-        Icon(
-          imageVector = Icons.Rounded.Refresh,
-          contentDescription = "Следующий узел",
-          tint = if (canSwitchNext) {
-            MaterialTheme.colorScheme.onSurface
-          } else {
-            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
-          },
-          modifier = Modifier.size(22.dp),
-        )
-      }
-
-      IconButton(
+      )
+      BottomActionChip(
+        icon = Icons.Rounded.BarChart,
+        label = "Статистика",
+        contentDescription = "Статистика",
+        enabled = true,
         onClick = onOpenStats,
         modifier = Modifier.testTag("stats_sheet_button"),
-      ) {
-        Icon(
-          imageVector = Icons.Rounded.BarChart,
-          contentDescription = "Статистика",
-          tint = MaterialTheme.colorScheme.onSurface,
-          modifier = Modifier.size(22.dp),
-        )
-      }
-
-      IconButton(
+      )
+      BottomActionChip(
+        icon = Icons.Rounded.Settings,
+        label = "Настройки",
+        contentDescription = "Настройки",
+        enabled = true,
         onClick = onOpenSettings,
         modifier = Modifier.testTag("settings_button"),
-      ) {
-        Icon(
-          imageVector = Icons.Rounded.Settings,
-          contentDescription = "Настройки",
-          tint = MaterialTheme.colorScheme.onSurface,
-          modifier = Modifier.size(22.dp),
-        )
-      }
+      )
+    }
+  }
+}
+
+@Composable
+private fun BottomActionChip(
+  icon: androidx.compose.ui.graphics.vector.ImageVector,
+  label: String,
+  contentDescription: String,
+  enabled: Boolean,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val contentTint = if (enabled) {
+    MaterialTheme.colorScheme.onSurface
+  } else {
+    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+  }
+  Surface(
+    modifier = modifier
+      .minimumInteractiveComponentSize()
+      .clip(RoundedCornerShape(22.dp))
+      .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+    shape = RoundedCornerShape(22.dp),
+    color = Color.Transparent,
+  ) {
+    Row(
+      modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+      Icon(
+        imageVector = icon,
+        contentDescription = contentDescription,
+        tint = contentTint,
+        modifier = Modifier.size(18.dp),
+      )
+      Text(
+        text = label,
+        style = MaterialTheme.typography.labelLarge.copy(
+          fontWeight = FontWeight.Medium,
+          fontSize = 13.sp,
+        ),
+        color = contentTint,
+        maxLines = 1,
+        softWrap = false,
+        overflow = TextOverflow.Ellipsis,
+      )
     }
   }
 }

@@ -546,8 +546,8 @@ class ServerModuleTest {
   @Test
   fun serverRepository_includesFreshHourlyVpnKeysFeedsAndGitHubDiscovery() {
     assertEquals(15L, ServerRepository.TIMEOUT_SECONDS)
-    assertEquals(500, ServerRepository.MAX_CHECK_CANDIDATES)
-    assertEquals(500, ServerHealthChecker.MAX_TCP_CANDIDATES)
+    assertEquals(1200, ServerRepository.MAX_CHECK_CANDIDATES)
+    assertEquals(1200, ServerHealthChecker.MAX_TCP_CANDIDATES)
     val allUrls = ServerRepository.defaultFeeds.flatMap { it.urls }
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/aviamastersgh/vpn-free-russia@main/verified_configs.txt"))
     assertTrue(allUrls.contains("https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/verified_configs.txt"))
@@ -897,7 +897,7 @@ class ServerModuleTest {
     assertEquals("🇩🇪", connectedSnap.flag)
     assertEquals("Германия", connectedSnap.countryLabel)
     assertEquals("185.220.101.4", connectedSnap.statusSubtitle)
-    assertEquals("• VPN • $expectedClock", connectedSnap.topStatusText)
+    assertEquals("● VPN • $expectedClock", connectedSnap.topStatusText)
     assertEquals("185.220.101.4", connectedSnap.ipDisplayText)
     assertEquals("🇩🇪 Германия", connectedSnap.regionDisplayText)
 
@@ -913,7 +913,7 @@ class ServerModuleTest {
     )
     assertEquals(false, disconnectedSnap.isConnected)
     assertEquals("Отключено", disconnectedSnap.statusSubtitle)
-    assertEquals("• Выкл • $expectedClock", disconnectedSnap.topStatusText)
+    assertEquals("● Прямое • $expectedClock", disconnectedSnap.topStatusText)
     assertEquals("Отключено", disconnectedSnap.ipDisplayText)
     assertEquals("⚡ Самый быстрый", disconnectedSnap.regionDisplayText)
   }
@@ -1120,9 +1120,13 @@ class ServerModuleTest {
     assertEquals("NL", TunnelStateHolder.state.value.resolvedCountryCode)
 
     assertEquals(800, TunnelStateHolder.MAX_LOGS)
-    assertEquals(TunnelStateHolder.CATEGORY_TLS_REALITY, TunnelStateHolder.categorizeCoreError("reality handshake failed: EOF"))
+    assertEquals(TunnelStateHolder.CATEGORY_CONNECTION_RESET, TunnelStateHolder.categorizeCoreError("unexpected end of stream"))
+    assertEquals(TunnelStateHolder.CATEGORY_CONNECTION_RESET, TunnelStateHolder.categorizeCoreError("reality handshake failed: EOF"))
+    assertEquals(TunnelStateHolder.CATEGORY_TLS_REALITY, TunnelStateHolder.categorizeCoreError("reality handshake failed"))
+    assertEquals(TunnelStateHolder.CATEGORY_OUTBOUND_FAILURE, TunnelStateHolder.categorizeCoreError("SOCKS server general failure"))
+    assertEquals(TunnelStateHolder.CATEGORY_HTTP_TIMEOUT, TunnelStateHolder.categorizeCoreError("InterruptedIOException: timeout"))
+    assertEquals(TunnelStateHolder.CATEGORY_HTTP_TIMEOUT, TunnelStateHolder.categorizeCoreError("dial tcp i/o timeout"))
     assertEquals(TunnelStateHolder.CATEGORY_DNS, TunnelStateHolder.categorizeCoreError("dns lookup no such host"))
-    assertEquals(TunnelStateHolder.CATEGORY_TCP, TunnelStateHolder.categorizeCoreError("dial tcp i/o timeout"))
     assertEquals(TunnelStateHolder.CATEGORY_CONFIG, TunnelStateHolder.categorizeCoreError("checkConfig unknown field foo"))
 
     val traceGeo = FastNodeProber.parseCloudflareTrace("fl=123\nip=203.0.113.42\nloc=de\nts=1.0")
@@ -1133,9 +1137,58 @@ class ServerModuleTest {
     assertEquals("198.51.100.99", ipApiGeo.exitIp)
     assertEquals("NL", ipApiGeo.countryCode)
 
+    val ipInfoGeo = FastNodeProber.parseIpInfoJson("""{"ip":"198.51.100.55","country":"ch"}""")
+    assertEquals("198.51.100.55", ipInfoGeo.exitIp)
+    assertEquals("CH", ipInfoGeo.countryCode)
+
+    assertEquals("Коста-Рика", GeoIpResolver.countryNameRu("CR"))
+    assertEquals("Саудовская Аравия", GeoIpResolver.countryNameRu("SA"))
+    assertEquals("Сальвадор", GeoIpResolver.countryNameRu("SV"))
+    assertEquals("UN", GeoIpResolver.sanitizeCountryCode("Ю"))
+    assertEquals("Другие регионы", GeoIpResolver.countryNameRu("Ю"))
+
+    val mislabeled = ConfigParser.parseSubscription(
+      rawContent = "vless://11111111-1111-1111-1111-111111111111@no.example.net:443?security=reality&pbk=KEY#Norway\n",
+      sourceLabel = "test",
+    ).first().copy(
+      countryCode = "NO",
+      countryFlag = "🇳🇴",
+      isAvailable = true,
+      verifyState = ServerVerifyState.VERIFIED,
+      verifiedPingMs = 55L,
+      resolvedCountryCode = "DE",
+    )
+    val regrouped = ServerListUiState(allCheckedServers = listOf(mislabeled)).regionGroups
+    assertEquals(1, regrouped.size)
+    assertEquals("DE", regrouped.first().countryCode)
+
     TunnelStateHolder.clearLogs()
     TunnelStateHolder.addLog("warn line", LogLevel.WARN, source = LogSource.SING_BOX, attemptId = att)
     assertEquals(LogSource.SING_BOX, TunnelStateHolder.logs.value.last().source)
     assertEquals(att, TunnelStateHolder.logs.value.last().attemptId)
+  }
+
+  @Test
+  fun serverRepository_balancesCountryQuotasWhenSelectingCandidates() {
+    val lines = buildString {
+      repeat(100) { i ->
+        appendLine("vless://11111111-1111-1111-1111-111111111111@de$i.example.net:443?security=reality&sni=www.microsoft.com&pbk=KEY&type=tcp#Germany-$i")
+      }
+      listOf(
+        "DK" to "Denmark",
+        "ES" to "Spain",
+        "PL" to "Poland",
+        "FR" to "France",
+      ).forEach { (_, name) ->
+        repeat(5) { i ->
+          appendLine("vless://22222222-2222-2222-2222-222222222222@${name.lowercase()}$i.example.net:443?security=reality&sni=www.microsoft.com&pbk=KEY&type=tcp#$name-$i")
+        }
+      }
+    }
+    val parsed = ConfigParser.parseSubscription(lines, sourceLabel = "test")
+    val selected = ServerRepository().selectPriorityShuffledCandidates(parsed, limit = 60)
+    listOf("DK", "ES", "PL", "FR").forEach { cc ->
+      assertEquals(5, selected.count { it.countryCode == cc })
+    }
   }
 }

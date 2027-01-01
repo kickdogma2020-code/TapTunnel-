@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -161,23 +163,46 @@ fun LogsScreen(
       }
 
       Spacer(modifier = Modifier.height(10.dp))
-      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
         FilterChip(
           selected = selectedFilter == LogFilter.ALL,
           onClick = { selectedFilter = LogFilter.ALL },
-          label = { Text(stringResource(R.string.logs_filter_all)) },
+          label = {
+            Text(
+              text = stringResource(R.string.logs_filter_all),
+              maxLines = 1,
+              softWrap = false,
+            )
+          },
           modifier = Modifier.testTag("logs_filter_all"),
         )
         FilterChip(
           selected = selectedFilter == LogFilter.ERRORS,
           onClick = { selectedFilter = LogFilter.ERRORS },
-          label = { Text(stringResource(R.string.logs_filter_issues)) },
+          label = {
+            Text(
+              text = stringResource(R.string.logs_filter_issues),
+              maxLines = 1,
+              softWrap = false,
+            )
+          },
           modifier = Modifier.testTag("logs_filter_issues"),
         )
         FilterChip(
           selected = selectedFilter == LogFilter.SING_BOX,
           onClick = { selectedFilter = LogFilter.SING_BOX },
-          label = { Text(stringResource(R.string.logs_filter_singbox)) },
+          label = {
+            Text(
+              text = stringResource(R.string.logs_filter_singbox),
+              maxLines = 1,
+              softWrap = false,
+            )
+          },
           modifier = Modifier.testTag("logs_filter_singbox"),
         )
       }

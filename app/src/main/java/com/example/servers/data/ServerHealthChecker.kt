@@ -36,9 +36,9 @@ class ServerHealthChecker(
 ) {
 
   companion object {
-    const val DEFAULT_TCP_CONCURRENCY = 40
+    const val DEFAULT_TCP_CONCURRENCY = 60
     const val DEFAULT_TCP_TIMEOUT_MS = 1200
-    const val MAX_TCP_CANDIDATES = 500
+    const val MAX_TCP_CANDIDATES = 1200
     const val DEFAULT_PARALLEL_BATCH_SIZE = 10
     const val DEFAULT_BATCH_TIMEOUT_MS = 4_000L
     const val MAX_PARALLEL_CANDIDATES = 40
