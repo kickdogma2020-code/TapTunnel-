@@ -122,6 +122,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       bypassRuTraffic = bypassRuTraffic,
       tunStack = currentSettings.tunStack,
       debugLogging = currentSettings.debugLoggingEnabled,
+      keepLegacyRealityFingerprint = currentSettings.keepLegacyRealityFingerprint,
+      realityRecordFragment = currentSettings.realityRecordFragment,
     ) ?: run {
       TunnelStateHolder.setError("Сервер ${server.name} (${server.protocol.displayName}) не поддерживается или имеет некорректные параметры sing-box.")
       return null
@@ -168,6 +170,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       bypassRuTraffic = bypassRuTraffic,
       tunStack = currentSettings.tunStack,
       debugLogging = currentSettings.debugLoggingEnabled,
+      keepLegacyRealityFingerprint = currentSettings.keepLegacyRealityFingerprint,
+      realityRecordFragment = currentSettings.realityRecordFragment,
     ) ?: return
 
     val context = getApplication<Application>()

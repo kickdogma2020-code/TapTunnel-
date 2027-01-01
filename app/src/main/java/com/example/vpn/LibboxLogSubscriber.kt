@@ -6,6 +6,7 @@ import io.nekohasekai.libbox.CommandClient
 import io.nekohasekai.libbox.CommandClientHandler
 import io.nekohasekai.libbox.CommandClientOptions
 import io.nekohasekai.libbox.ConnectionEvents
+import io.nekohasekai.libbox.DnsQuery
 import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.libbox.LogEntry
 import io.nekohasekai.libbox.LogIterator
@@ -26,7 +27,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
- * Subscribes to real `sing-box` 1.14.10 runtime log stream via `CommandClient` +
+ * Subscribes to real `sing-box` 1.14.12-lx runtime log stream via `CommandClient` +
  * `Libbox.CommandLog` (`CommandClientHandler.writeLogs(LogIterator)`).
  *
  * Unlike `CommandServerHandler.writeDebugMessage(String)` (which only receives Go runtime
@@ -135,6 +136,7 @@ class LibboxLogSubscriber(
     override fun writeGroups(message: OutboundGroupIterator?) = Unit
     override fun writeOutbounds(message: OutboundGroupItemIterator?) = Unit
     override fun writeStatus(message: StatusMessage?) = Unit
+    override fun writeDNSQuery(query: DnsQuery?) = Unit
 
     override fun writeLogs(messageList: LogIterator?) {
       if (messageList == null || stopped.get()) return

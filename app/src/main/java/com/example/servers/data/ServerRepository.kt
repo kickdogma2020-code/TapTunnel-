@@ -1,5 +1,6 @@
 package com.example.servers.data
 
+import com.example.servers.model.FeedCategory
 import com.example.servers.model.SourceAnalyticsEntry
 import com.example.servers.model.SubscriptionFeed
 import com.example.servers.model.VpnProtocol
@@ -26,12 +27,15 @@ data class FeedFetchOutcome(
   val error: String?,
   val resolvedUrl: String? = null,
   val mirrorUsed: String = "",
+  val categoryTag: String = "",
+  val deferredXhttpCount: Int = 0,
 )
 
 data class FetchResult(
   val servers: List<VpnServer>,
   val totalParsedBeforeFilter: Int = servers.size,
   val filteredRuCount: Int = 0,
+  val deferredXhttpCount: Int = 0,
   val succeededSources: Int,
   val totalSources: Int,
   val errors: List<String>,
@@ -66,9 +70,23 @@ class ServerRepository(
       "flaafix/aetrisvpn-white-list-lite",
       "subzio/subzio",
       "igareck/vpn-configs-for-russia",
+      "au1rxx/free-vpn-subscriptions",
+      "matinghanbari/v2ray-configs",
+      "kort0881/vpn-vless-configs-russia",
     )
 
     val defaultFeeds: List<SubscriptionFeed> = listOf(
+      SubscriptionFeed(
+        id = "au1rxx_verified",
+        label = "Au1rxx Verified (Base64)",
+        urls = listOf(
+          "https://raw.githubusercontent.com/Au1rxx/free-vpn-subscriptions/main/output/v2ray-base64.txt",
+          "https://github.com/Au1rxx/free-vpn-subscriptions/raw/main/output/v2ray-base64.txt",
+          "https://cdn.jsdelivr.net/gh/Au1rxx/free-vpn-subscriptions@main/output/v2ray-base64.txt",
+          "https://raw.githack.com/Au1rxx/free-vpn-subscriptions/main/output/v2ray-base64.txt",
+        ),
+        category = FeedCategory.VERIFIED_GLOBAL,
+      ),
       SubscriptionFeed(
         id = "aviamasters_verified",
         label = "AviaMastersGH Verified",
@@ -76,6 +94,7 @@ class ServerRepository(
           "https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/verified_configs.txt",
           "https://cdn.jsdelivr.net/gh/aviamastersgh/vpn-free-russia@main/verified_configs.txt",
         ),
+        category = FeedCategory.VERIFIED_GLOBAL,
       ),
       SubscriptionFeed(
         id = "aviamasters_all",
@@ -84,6 +103,17 @@ class ServerRepository(
           "https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/all_configs.txt",
           "https://cdn.jsdelivr.net/gh/aviamastersgh/vpn-free-russia@main/all_configs.txt",
         ),
+        category = FeedCategory.GENERAL,
+      ),
+      SubscriptionFeed(
+        id = "aviamasters_ru",
+        label = "AviaMastersGH RU Whitelist",
+        urls = listOf(
+          "https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/ru_configs.txt",
+          "https://raw.githack.com/aviamastersgh/vpn-free-russia/main/ru_configs.txt",
+          "https://cdn.jsdelivr.net/gh/aviamastersgh/vpn-free-russia@main/ru_configs.txt",
+        ),
+        category = FeedCategory.WHITELIST,
       ),
       SubscriptionFeed(
         id = "luxxuria_speed",
@@ -92,6 +122,7 @@ class ServerRepository(
           "https://raw.githubusercontent.com/luxxuria/harvester/main/speed_tested.txt",
           "https://cdn.jsdelivr.net/gh/luxxuria/harvester@main/speed_tested.txt",
         ),
+        category = FeedCategory.VERIFIED_GLOBAL,
       ),
       SubscriptionFeed(
         id = "luxxuria_ping",
@@ -100,6 +131,7 @@ class ServerRepository(
           "https://raw.githubusercontent.com/luxxuria/harvester/main/ping_tested.txt",
           "https://cdn.jsdelivr.net/gh/luxxuria/harvester@main/ping_tested.txt",
         ),
+        category = FeedCategory.GENERAL,
       ),
       SubscriptionFeed(
         id = "luxxuria_non_ru",
@@ -108,6 +140,7 @@ class ServerRepository(
           "https://raw.githubusercontent.com/luxxuria/harvester/main/non_ru.txt",
           "https://cdn.jsdelivr.net/gh/luxxuria/harvester@main/non_ru.txt",
         ),
+        category = FeedCategory.GENERAL,
       ),
       SubscriptionFeed(
         id = "flaafix_aetris_lite",
@@ -116,6 +149,7 @@ class ServerRepository(
           "https://raw.githubusercontent.com/flaafix/AetrisVPN-white-list-lite/main/AetrisVPN.txt",
           "https://cdn.jsdelivr.net/gh/flaafix/AetrisVPN-white-list-lite@main/AetrisVPN.txt",
         ),
+        category = FeedCategory.BYPASS_BLACKLIST,
       ),
       SubscriptionFeed(
         id = "subzio_hysteria2",
@@ -124,6 +158,7 @@ class ServerRepository(
           "https://raw.githubusercontent.com/Subzio/subzio/main/HYSTERIA2.txt",
           "https://cdn.jsdelivr.net/gh/Subzio/subzio@main/HYSTERIA2.txt",
         ),
+        category = FeedCategory.GENERAL,
       ),
       SubscriptionFeed(
         id = "subzio_trojan",
@@ -132,6 +167,7 @@ class ServerRepository(
           "https://raw.githubusercontent.com/Subzio/subzio/main/TROJAN.txt",
           "https://cdn.jsdelivr.net/gh/Subzio/subzio@main/TROJAN.txt",
         ),
+        category = FeedCategory.GENERAL,
       ),
       SubscriptionFeed(
         id = "subzio_whitelist",
@@ -140,6 +176,7 @@ class ServerRepository(
           "https://raw.githubusercontent.com/Subzio/subzio/main/WHITE_LIST_PROXY_COLLECTION.txt",
           "https://cdn.jsdelivr.net/gh/Subzio/subzio@main/WHITE_LIST_PROXY_COLLECTION.txt",
         ),
+        category = FeedCategory.WHITELIST,
       ),
       SubscriptionFeed(
         id = "igareck_black_mobile",
@@ -149,6 +186,82 @@ class ServerRepository(
           "https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/BLACK_VLESS_RUS_mobile.txt",
           "https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/BLACK_VLESS_RUS_mobile.txt",
         ),
+        category = FeedCategory.BYPASS_BLACKLIST,
+      ),
+      SubscriptionFeed(
+        id = "igareck_vless_whitelist",
+        label = "Igareck White Lists Mobile",
+        urls = listOf(
+          "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
+          "https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/Vless-Reality-White-Lists-Rus-Mobile.txt",
+          "https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
+        ),
+        category = FeedCategory.WHITELIST,
+      ),
+      SubscriptionFeed(
+        id = "igareck_black_ss_all",
+        label = "Igareck SS+All RUS",
+        urls = listOf(
+          "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_SS%2BAll_RUS.txt",
+          "https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/BLACK_SS%2BAll_RUS.txt",
+          "https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/BLACK_SS%2BAll_RUS.txt",
+        ),
+        category = FeedCategory.GENERAL,
+      ),
+      SubscriptionFeed(
+        id = "matin_hysteria2",
+        label = "MatinGhanbari Hysteria2",
+        urls = listOf(
+          "https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/hysteria2.txt",
+          "https://cdn.jsdelivr.net/gh/MatinGhanbari/v2ray-configs@main/subscriptions/filtered/subs/hysteria2.txt",
+          "https://raw.githack.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/hysteria2.txt",
+        ),
+        category = FeedCategory.GENERAL,
+      ),
+      SubscriptionFeed(
+        id = "matin_vless",
+        label = "MatinGhanbari VLESS",
+        urls = listOf(
+          "https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/vless.txt",
+          "https://cdn.jsdelivr.net/gh/MatinGhanbari/v2ray-configs@main/subscriptions/filtered/subs/vless.txt",
+          "https://raw.githack.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/vless.txt",
+        ),
+        category = FeedCategory.GENERAL,
+      ),
+      SubscriptionFeed(
+        id = "matin_trojan",
+        label = "MatinGhanbari Trojan",
+        urls = listOf(
+          "https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/trojan.txt",
+          "https://cdn.jsdelivr.net/gh/MatinGhanbari/v2ray-configs@main/subscriptions/filtered/subs/trojan.txt",
+          "https://raw.githack.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/trojan.txt",
+        ),
+        category = FeedCategory.GENERAL,
+      ),
+    )
+
+    val optionalFeeds: List<SubscriptionFeed> = listOf(
+      SubscriptionFeed(
+        id = "matin_all_sub",
+        label = "MatinGhanbari All Sub",
+        urls = listOf(
+          "https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/v2ray/all_sub.txt",
+          "https://cdn.jsdelivr.net/gh/MatinGhanbari/v2ray-configs@main/subscriptions/v2ray/all_sub.txt",
+          "https://raw.githack.com/MatinGhanbari/v2ray-configs/main/subscriptions/v2ray/all_sub.txt",
+        ),
+        category = FeedCategory.GENERAL,
+        enabledByDefault = false,
+      ),
+      SubscriptionFeed(
+        id = "kort0881_vless",
+        label = "Kort0881 VLESS Clean",
+        urls = listOf(
+          "https://raw.githubusercontent.com/kort0881/vpn-vless-configs-russia/main/githubmirror/clean/vless.txt",
+          "https://cdn.jsdelivr.net/gh/kort0881/vpn-vless-configs-russia@main/githubmirror/clean/vless.txt",
+          "https://raw.githack.com/kort0881/vpn-vless-configs-russia/main/githubmirror/clean/vless.txt",
+        ),
+        category = FeedCategory.BYPASS_BLACKLIST,
+        enabledByDefault = false,
       ),
     )
 
@@ -156,6 +269,7 @@ class ServerRepository(
       id = "vpn_gate",
       label = "VPN Gate (OpenVPN)",
       urls = listOf("http://www.vpngate.net/api/iphone/"),
+      category = FeedCategory.GENERAL,
       isOpenVpnCsv = true,
     )
 
@@ -200,12 +314,21 @@ class ServerRepository(
       return "https://raw.githubusercontent.com/$user/$repo/$branch/$path"
     }
 
+    fun toRawGitHackUrl(url: String): String? {
+      val regex = Regex("""^https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/([^/]+)/(.+)$""")
+      val match = regex.matchEntire(url.trim()) ?: return null
+      val (user, repo, branch, path) = match.destructured
+      return "https://raw.githack.com/$user/$repo/$branch/$path"
+    }
+
     fun classifyMirror(url: String?): String {
       val lower = url?.trim()?.lowercase().orEmpty()
       return when {
         lower.contains("raw.githubusercontent.com") -> "raw"
         lower.contains("cdn.jsdelivr.net") -> "jsDelivr"
+        lower.contains("raw.githack.com") -> "githack"
         lower.contains("gitlab.com") -> "gitlab"
+        lower.contains("github.com") -> "github"
         lower.isBlank() -> "ошибка"
         else -> "direct"
       }
@@ -219,7 +342,7 @@ class ServerRepository(
       val next = LinkedHashMap<String, SourceAnalyticsEntry>(previous)
       for (outcome in outcomes) {
         val prev = next[outcome.feedId]
-        val succeeded = outcome.servers.isNotEmpty()
+        val succeeded = outcome.servers.isNotEmpty() || outcome.deferredXhttpCount > 0
         next[outcome.feedId] = SourceAnalyticsEntry(
           feedId = outcome.feedId,
           label = outcome.label,
@@ -229,6 +352,8 @@ class ServerRepository(
           lastError = if (succeeded) null else outcome.error,
           verifySuccessCount = prev?.verifySuccessCount ?: 0,
           verifyFailureCount = prev?.verifyFailureCount ?: 0,
+          categoryTag = outcome.categoryTag.ifBlank { prev?.categoryTag.orEmpty() },
+          deferredXhttpCount = if (succeeded) outcome.deferredXhttpCount else (prev?.deferredXhttpCount ?: 0),
         )
       }
       return next
@@ -311,21 +436,28 @@ class ServerRepository(
     discoveredUrls: List<String> = emptyList(),
     includeOpenVpn: Boolean = false,
     maxCandidates: Int = MAX_CHECK_CANDIDATES,
+    enabledOptionalFeedIds: Set<String> = emptySet(),
   ): FetchResult = coroutineScope {
     val customFeeds = customUrls.mapIndexed { index, rawUrl ->
       val trimmed = rawUrl.trim()
       val primaryRaw = toRawGitHubUrl(trimmed) ?: trimmed
       val fallbackMirror = toJsDelivrMirror(primaryRaw) ?: trimmed
-      val orderedUrls = listOf(primaryRaw, fallbackMirror, trimmed).distinct()
+      val fallbackGitHack = toRawGitHackUrl(primaryRaw)
+      val orderedUrls = listOfNotNull(primaryRaw, fallbackMirror, fallbackGitHack, trimmed).distinct()
       SubscriptionFeed(
         id = "custom_$index",
         label = "Пользовательский #${index + 1}",
         urls = orderedUrls,
+        category = FeedCategory.CUSTOM,
         isCustom = true,
       )
     }
 
-    val knownUrls = (defaultFeeds.flatMap { it.urls } + customUrls.map { it.trim() }).toSet()
+    val knownUrls = (
+      defaultFeeds.flatMap { it.urls } +
+        optionalFeeds.flatMap { it.urls } +
+        customUrls.map { it.trim() }
+      ).toSet()
     val discoveredFeeds = discoveredUrls
       .map { it.trim() }
       .filter { it.startsWith("http://") || it.startsWith("https://") }
@@ -339,12 +471,16 @@ class ServerRepository(
           id = "github_discovered_$index",
           label = "GitHub Auto #${index + 1}",
           urls = orderedUrls,
+          category = FeedCategory.GENERAL,
         )
       }
+
+    val activeOptionalFeeds = optionalFeeds.filter { it.id in enabledOptionalFeedIds }
 
     val allFeeds = buildList {
       addAll(customFeeds)
       addAll(defaultFeeds)
+      addAll(activeOptionalFeeds)
       addAll(discoveredFeeds)
       if (includeOpenVpn) add(vpnGateFeed)
     }
@@ -357,9 +493,11 @@ class ServerRepository(
     val combined = mutableListOf<VpnServer>()
     val errors = mutableListOf<String>()
     var succeeded = 0
+    var deferredXhttpTotal = 0
 
     for (outcome in outcomes) {
-      if (outcome.servers.isNotEmpty()) {
+      deferredXhttpTotal += outcome.deferredXhttpCount
+      if (outcome.servers.isNotEmpty() || outcome.deferredXhttpCount > 0) {
         succeeded++
         combined.addAll(outcome.servers)
       } else if (outcome.error != null) {
@@ -376,13 +514,14 @@ class ServerRepository(
       hideWsTlsWhenCountryHasReality = true,
     )
 
-    // Prioritize Reality and Hysteria2, and push/hide plain WS+TLS without Reality
+    // Prioritize Au1rxx -> verified_configs -> speed_tested -> Hysteria2 -> Trojan -> general
     val sampled = selectPriorityShuffledCandidates(prioritized, maxCandidates)
 
     FetchResult(
       servers = sampled,
       totalParsedBeforeFilter = deduped.size,
       filteredRuCount = filteredRuCount,
+      deferredXhttpCount = deferredXhttpTotal,
       succeededSources = succeeded,
       totalSources = allFeeds.size,
       errors = errors,
@@ -393,13 +532,15 @@ class ServerRepository(
   internal fun feedPriorityRank(server: VpnServer): Int {
     val label = server.sourceLabel.lowercase()
     return when {
-      label.contains("verified") -> 0
-      label.contains("speed tested") || label.contains("speed_tested") -> 1
-      label.contains("ping tested") || label.contains("ping_tested") -> 2
+      label.contains("au1rxx") -> 0
+      label.contains("verified") -> 1
+      label.contains("speed tested") || label.contains("speed_tested") -> 2
       label.contains("hysteria2") || server.protocol == VpnProtocol.HYSTERIA2 -> 3
       label.contains("trojan") || server.protocol == VpnProtocol.TROJAN -> 4
-      label.contains("non-ru") || label.contains("non_ru") -> 5
-      else -> 6
+      label.contains("ping tested") || label.contains("ping_tested") -> 5
+      label.contains("non-ru") || label.contains("non_ru") -> 6
+      server.isWhitelistSource || label.contains("white") || label.contains("ru whitelist") -> 7
+      else -> 8
     }
   }
 
@@ -460,22 +601,39 @@ class ServerRepository(
 
   private suspend fun fetchFeedWithFallback(feed: SubscriptionFeed): FeedFetchOutcome {
     var lastError: String? = null
+    val isWhitelist = feed.category == FeedCategory.WHITELIST
     for (url in feed.urls) {
       try {
         val body = downloadText(url)
         val parsed = if (feed.isOpenVpnCsv) {
           ConfigParser.parseVpnGateCsv(body, sourceLabel = feed.label)
         } else {
-          ConfigParser.parseSubscription(body, sourceLabel = feed.label)
+          ConfigParser.parseSubscription(
+            rawContent = body,
+            sourceLabel = feed.label,
+            isWhitelistSource = isWhitelist,
+          )
         }
         if (parsed.isNotEmpty()) {
+          val deferredXhttp = if (SingBoxConfigBuilder.supportsXhttp) {
+            0
+          } else {
+            parsed.count { it.isXhttp }
+          }
+          val readyServers = if (SingBoxConfigBuilder.supportsXhttp) {
+            parsed
+          } else {
+            parsed.filterNot { it.isXhttp }
+          }
           return FeedFetchOutcome(
             feedId = feed.id,
             label = feed.label,
-            servers = parsed,
+            servers = readyServers,
             error = null,
             resolvedUrl = url,
             mirrorUsed = classifyMirror(url),
+            categoryTag = feed.category.tag,
+            deferredXhttpCount = deferredXhttp,
           )
         } else {
           lastError = "${feed.label}: пустой список ($url)"
@@ -491,6 +649,8 @@ class ServerRepository(
       error = lastError,
       resolvedUrl = null,
       mirrorUsed = "ошибка",
+      categoryTag = feed.category.tag,
+      deferredXhttpCount = 0,
     )
   }
 

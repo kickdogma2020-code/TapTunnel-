@@ -355,6 +355,8 @@ class FastNodeProber(private val context: Context) {
     attemptId: Long,
     dnsServer: String,
     debugLogging: Boolean = false,
+    keepLegacyRealityFingerprint: Boolean = false,
+    realityRecordFragment: Boolean = false,
     batchSize: Int = DEFAULT_BATCH_SIZE,
     probeTimeoutMs: Long = DEFAULT_PROBE_TIMEOUT_MS,
     geoTimeoutMs: Long = DEFAULT_GEO_TIMEOUT_MS,
@@ -401,7 +403,13 @@ class FastNodeProber(private val context: Context) {
           lastError = "Не удалось выделить локальный порт для пробы"
           continue
         }
-        val singleJson = SingBoxConfigBuilder.buildSpeedTestConfigJson(server, localProxyPort = freePort, dnsServer = dnsServer)
+        val singleJson = SingBoxConfigBuilder.buildSpeedTestConfigJson(
+          server = server,
+          localProxyPort = freePort,
+          dnsServer = dnsServer,
+          keepLegacyRealityFingerprint = keepLegacyRealityFingerprint,
+          realityRecordFragment = realityRecordFragment,
+        )
         if (singleJson == null) {
           checkedCount++
           onNodeFailed(server, "Ошибка сборки JSON")
@@ -444,6 +452,8 @@ class FastNodeProber(private val context: Context) {
         attemptId = attemptId,
         dnsServer = dnsServer,
         debugLogging = debugLogging,
+        keepLegacyRealityFingerprint = keepLegacyRealityFingerprint,
+        realityRecordFragment = realityRecordFragment,
         probeTimeoutMs = probeTimeoutMs,
         geoTimeoutMs = geoTimeoutMs,
       )
@@ -523,6 +533,8 @@ class FastNodeProber(private val context: Context) {
     countryGroups: List<RegionGroup>,
     dnsServer: String,
     debugLogging: Boolean = false,
+    keepLegacyRealityFingerprint: Boolean = false,
+    realityRecordFragment: Boolean = false,
     perCountryLimit: Int = DEFAULT_PER_COUNTRY_LIMIT,
     batchSize: Int = 18,
     probeTimeoutMs: Long = 3_200L,
@@ -579,7 +591,13 @@ class FastNodeProber(private val context: Context) {
       for ((code, srv) in filteredBatch) {
         if (isCancelled()) return@withContext
         val freePort = allocateUniqueFreePort(reservedPorts) ?: continue
-        val singleJson = SingBoxConfigBuilder.buildSpeedTestConfigJson(srv, localProxyPort = freePort, dnsServer = dnsServer) ?: continue
+        val singleJson = SingBoxConfigBuilder.buildSpeedTestConfigJson(
+          server = srv,
+          localProxyPort = freePort,
+          dnsServer = dnsServer,
+          keepLegacyRealityFingerprint = keepLegacyRealityFingerprint,
+          realityRecordFragment = realityRecordFragment,
+        ) ?: continue
         if (runCatching { Libbox.checkConfig(singleJson) }.isSuccess) {
           reservedPorts += freePort
           validTargets += Triple(code, srv, freePort)
@@ -610,6 +628,8 @@ class FastNodeProber(private val context: Context) {
         targets = serverTargets,
         dnsServer = dnsServer,
         debugLogging = debugLogging,
+        keepLegacyRealityFingerprint = keepLegacyRealityFingerprint,
+        realityRecordFragment = realityRecordFragment,
       ) ?: run {
         for (code in batchCountries) {
           if (code !in settledCountries && code !in remainingCountries) {
@@ -767,6 +787,8 @@ class FastNodeProber(private val context: Context) {
     attemptId: Long,
     dnsServer: String,
     debugLogging: Boolean,
+    keepLegacyRealityFingerprint: Boolean,
+    realityRecordFragment: Boolean,
     probeTimeoutMs: Long,
     geoTimeoutMs: Long,
   ): BatchProbeResult {
@@ -774,6 +796,8 @@ class FastNodeProber(private val context: Context) {
       targets = validTargets,
       dnsServer = dnsServer,
       debugLogging = debugLogging,
+      keepLegacyRealityFingerprint = keepLegacyRealityFingerprint,
+      realityRecordFragment = realityRecordFragment,
     ) ?: return BatchProbeResult.Failed("Не удалось собрать batch JSON")
 
     return probeServerMutex.withLock {

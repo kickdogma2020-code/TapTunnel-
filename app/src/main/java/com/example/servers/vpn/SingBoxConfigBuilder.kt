@@ -5,17 +5,22 @@ import com.example.servers.model.VpnProtocol
 import com.example.servers.model.VpnServer
 import com.example.splittunnel.DefaultRuBypassPackages
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 
 /**
- * Converts a parsed [VpnServer] into a strict `sing-box` 1.14.10 JSON configuration
+ * Converts a parsed [VpnServer] into a strict `sing-box` / `sing-box-lx` 1.14 JSON configuration
  * ready for `libbox` (`CommandServer.startOrReloadService(...)`).
  *
  * Key 1.14 rules enforced:
@@ -28,6 +33,10 @@ import kotlinx.serialization.json.putJsonObject
  */
 object SingBoxConfigBuilder {
   private val prettyJson = Json { prettyPrint = true }
+  private val lenientJson = Json {
+    ignoreUnknownKeys = true
+    isLenient = true
+  }
 
   const val DEFAULT_TUN_MTU = TunnelSettings.DEFAULT_MTU // 1400
   const val MIN_TUN_MTU = TunnelSettings.MIN_MTU // 1280
@@ -49,6 +58,10 @@ object SingBoxConfigBuilder {
   private val validUtlsFingerprints = setOf(
     "chrome", "firefox", "edge", "safari", "360", "qq", "ios", "android", "random", "randomized",
   )
+  private val mlkemSafeRealityFingerprints = setOf(
+    "chrome", "firefox", "safari", "random", "randomized",
+  )
+  private val xhttpAllowedModes = setOf("auto", "packet-up", "stream-up", "stream-one")
 
   private val supportedShadowsocksMethods = setOf(
     "aes-128-gcm",
@@ -62,11 +75,16 @@ object SingBoxConfigBuilder {
     "none",
   )
 
-  private val supportedTransports = setOf("", "tcp", "raw", "ws", "websocket", "grpc", "http", "h2", "httpupgrade")
+  private val supportedTransports = setOf(
+    "", "tcp", "raw", "ws", "websocket", "grpc", "http", "h2", "httpupgrade", "xhttp", "splithttp",
+  )
   private val ipv4Regex = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
   private val hexRegex = Regex("""^[0-9a-fA-F]+$""")
 
   fun supportsSingBox(protocol: VpnProtocol): Boolean = protocol != VpnProtocol.OPENVPN
+
+  val supportsXhttp: Boolean
+    get() = com.example.BuildConfig.IS_SING_BOX_LX
 
   /**
    * Pre-validates scraped server entries so broken/unsupported URIs are skipped before
@@ -74,6 +92,7 @@ object SingBoxConfigBuilder {
    */
   fun isConfigSupported(server: VpnServer): Boolean {
     if (!supportsSingBox(server.protocol)) return false
+    if (server.isXhttp && !supportsXhttp) return false
     if (server.host.isBlank() || server.port !in 1..65535) return false
     val p = server.params
     val transport = server.transport.trim().lowercase()
@@ -124,6 +143,8 @@ object SingBoxConfigBuilder {
     tunStack: String = DEFAULT_TUN_STACK,
     debugLogging: Boolean = false,
     useTcpRemoteDnsFallback: Boolean = false,
+    keepLegacyRealityFingerprint: Boolean = false,
+    realityRecordFragment: Boolean = false,
   ): String? {
     if (!isConfigSupported(server)) return null
 
@@ -133,7 +154,12 @@ object SingBoxConfigBuilder {
     val directDnsServer = DEFAULT_DIRECT_DNS_RU
 
     val isWireGuard = server.protocol == VpnProtocol.WIREGUARD
-    val proxyOutbound = buildProxyOutbound(server, tag = "proxy")
+    val proxyOutbound = buildProxyOutbound(
+      server = server,
+      tag = "proxy",
+      keepLegacyRealityFingerprint = keepLegacyRealityFingerprint,
+      realityRecordFragment = realityRecordFragment,
+    )
     val wireGuardEndpoint = if (isWireGuard) buildWireGuardEndpoint(server, tag = "proxy") else null
     if (proxyOutbound == null && wireGuardEndpoint == null) return null
 
@@ -265,11 +291,18 @@ object SingBoxConfigBuilder {
     server: VpnServer,
     localProxyPort: Int,
     dnsServer: String = DEFAULT_DIRECT_DNS_GLOBAL,
+    keepLegacyRealityFingerprint: Boolean = false,
+    realityRecordFragment: Boolean = false,
   ): String? {
     if (!isConfigSupported(server)) return null
 
     val isWireGuard = server.protocol == VpnProtocol.WIREGUARD
-    val proxyOutbound = buildProxyOutbound(server, tag = "proxy")
+    val proxyOutbound = buildProxyOutbound(
+      server = server,
+      tag = "proxy",
+      keepLegacyRealityFingerprint = keepLegacyRealityFingerprint,
+      realityRecordFragment = realityRecordFragment,
+    )
     val wireGuardEndpoint = if (isWireGuard) buildWireGuardEndpoint(server, tag = "proxy") else null
     if (proxyOutbound == null && wireGuardEndpoint == null) return null
     val directDns = sanitizeDnsHost(dnsServer)
@@ -332,26 +365,34 @@ object SingBoxConfigBuilder {
     targets: List<Pair<VpnServer, Int>>,
     dnsServer: String = DEFAULT_DIRECT_DNS_GLOBAL,
     debugLogging: Boolean = false,
+    keepLegacyRealityFingerprint: Boolean = false,
+    realityRecordFragment: Boolean = false,
   ): String? = buildBatchProbeConfigInternal(
     targets = targets,
     dnsServer = dnsServer,
     inboundType = "mixed",
     debugLogging = debugLogging,
+    keepLegacyRealityFingerprint = keepLegacyRealityFingerprint,
+    realityRecordFragment = realityRecordFragment,
   )
 
   /**
-   * Builds a headless `sing-box` 1.14.10 config exposing one dedicated local `socks` inbound
+   * Builds a headless `sing-box` 1.14 config exposing one dedicated local `socks` inbound
    * (`127.0.0.1:<freePort>`) per candidate outbound, with `cache_file.enabled = false` and no `tun`.
    */
   fun buildBatchSocksProbeConfigJson(
     targets: List<Pair<VpnServer, Int>>,
     dnsServer: String = DEFAULT_DIRECT_DNS_GLOBAL,
     debugLogging: Boolean = false,
+    keepLegacyRealityFingerprint: Boolean = false,
+    realityRecordFragment: Boolean = false,
   ): String? = buildBatchProbeConfigInternal(
     targets = targets,
     dnsServer = dnsServer,
     inboundType = "socks",
     debugLogging = debugLogging,
+    keepLegacyRealityFingerprint = keepLegacyRealityFingerprint,
+    realityRecordFragment = realityRecordFragment,
   )
 
   private fun buildBatchProbeConfigInternal(
@@ -359,6 +400,8 @@ object SingBoxConfigBuilder {
     dnsServer: String,
     inboundType: String,
     debugLogging: Boolean,
+    keepLegacyRealityFingerprint: Boolean,
+    realityRecordFragment: Boolean,
   ): String? {
     val validTargets = targets.filter { (server, port) ->
       port in 1..65535 && isConfigSupported(server)
@@ -380,7 +423,12 @@ object SingBoxConfigBuilder {
           rules += inTag to outTag
         }
       } else {
-        val out = buildProxyOutbound(server, tag = outTag)
+        val out = buildProxyOutbound(
+          server = server,
+          tag = outTag,
+          keepLegacyRealityFingerprint = keepLegacyRealityFingerprint,
+          realityRecordFragment = realityRecordFragment,
+        )
         if (out != null) {
           proxyOutbounds += out
           rules += inTag to outTag
@@ -454,10 +502,15 @@ object SingBoxConfigBuilder {
     return prettyJson.encodeToString(JsonObject.serializer(), config)
   }
 
-  private fun buildProxyOutbound(server: VpnServer, tag: String): JsonObject? = when (server.protocol) {
-    VpnProtocol.VLESS -> buildVlessOutbound(server, tag)
-    VpnProtocol.VMESS -> buildVmessOutbound(server, tag)
-    VpnProtocol.TROJAN -> buildTrojanOutbound(server, tag)
+  private fun buildProxyOutbound(
+    server: VpnServer,
+    tag: String,
+    keepLegacyRealityFingerprint: Boolean = false,
+    realityRecordFragment: Boolean = false,
+  ): JsonObject? = when (server.protocol) {
+    VpnProtocol.VLESS -> buildVlessOutbound(server, tag, keepLegacyRealityFingerprint, realityRecordFragment)
+    VpnProtocol.VMESS -> buildVmessOutbound(server, tag, keepLegacyRealityFingerprint, realityRecordFragment)
+    VpnProtocol.TROJAN -> buildTrojanOutbound(server, tag, keepLegacyRealityFingerprint, realityRecordFragment)
     VpnProtocol.SHADOWSOCKS -> buildShadowsocksOutbound(server, tag)
     VpnProtocol.HYSTERIA2 -> buildHysteria2Outbound(server, tag)
     VpnProtocol.WIREGUARD -> null
@@ -467,7 +520,12 @@ object SingBoxConfigBuilder {
   fun extractOpenVpnProfile(server: VpnServer): String? =
     if (server.protocol == VpnProtocol.OPENVPN) server.rawConfig else null
 
-  private fun buildVlessOutbound(server: VpnServer, tag: String): JsonObject {
+  private fun buildVlessOutbound(
+    server: VpnServer,
+    tag: String,
+    keepLegacyRealityFingerprint: Boolean,
+    realityRecordFragment: Boolean,
+  ): JsonObject {
     val p = server.params
     val transport = server.transport.trim().lowercase()
     val isTlsEnabled = server.security.equals("tls", true) ||
@@ -495,12 +553,22 @@ object SingBoxConfigBuilder {
         put("flow", sanitizedFlow)
       }
       put("packet_encoding", "xudp")
-      putTlsObject(server, defaultEnabled = isTlsEnabled)
+      putTlsObject(
+        server = server,
+        defaultEnabled = isTlsEnabled,
+        keepLegacyRealityFingerprint = keepLegacyRealityFingerprint,
+        realityRecordFragment = realityRecordFragment,
+      )
       putTransportObject(server)
     }
   }
 
-  private fun buildVmessOutbound(server: VpnServer, tag: String): JsonObject {
+  private fun buildVmessOutbound(
+    server: VpnServer,
+    tag: String,
+    keepLegacyRealityFingerprint: Boolean,
+    realityRecordFragment: Boolean,
+  ): JsonObject {
     val p = server.params
     val allowedCiphers = setOf("auto", "aes-128-gcm", "chacha20-poly1305", "none", "zero")
     val rawCipher = p["cipher"]?.trim()?.lowercase().orEmpty()
@@ -515,20 +583,36 @@ object SingBoxConfigBuilder {
       put("security", safeCipher)
       put("alter_id", p["alterId"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0)
       put("packet_encoding", "xudp")
-      putTlsObject(server, defaultEnabled = server.security.equals("tls", true))
+      putTlsObject(
+        server = server,
+        defaultEnabled = server.security.equals("tls", true) || server.isReality,
+        keepLegacyRealityFingerprint = keepLegacyRealityFingerprint,
+        realityRecordFragment = realityRecordFragment,
+      )
       putTransportObject(server)
     }
   }
 
-  private fun buildTrojanOutbound(server: VpnServer, tag: String): JsonObject {
+  private fun buildTrojanOutbound(
+    server: VpnServer,
+    tag: String,
+    keepLegacyRealityFingerprint: Boolean,
+    realityRecordFragment: Boolean,
+  ): JsonObject {
     val p = server.params
+    val isTlsEnabled = !server.security.equals("none", true)
     return buildJsonObject {
       put("type", "trojan")
       put("tag", tag)
       put("server", server.host.trim())
       put("server_port", server.port)
       put("password", p["password"].orEmpty())
-      putTlsObject(server, defaultEnabled = true)
+      putTlsObject(
+        server = server,
+        defaultEnabled = isTlsEnabled,
+        keepLegacyRealityFingerprint = keepLegacyRealityFingerprint,
+        realityRecordFragment = realityRecordFragment,
+      )
       putTransportObject(server)
     }
   }
@@ -620,6 +704,8 @@ object SingBoxConfigBuilder {
   private fun JsonObjectBuilder.putTlsObject(
     server: VpnServer,
     defaultEnabled: Boolean,
+    keepLegacyRealityFingerprint: Boolean = false,
+    realityRecordFragment: Boolean = false,
   ) {
     if (!defaultEnabled) return
     val p = server.params
@@ -628,7 +714,11 @@ object SingBoxConfigBuilder {
       if (!isReality) p["host"] else ""
     }?.ifBlank { server.host }.orEmpty()
     val sni = rawSni.trim()
-    val fp = sanitizeFingerprint(p["fp"].orEmpty())
+    val fp = if (isReality) {
+      sanitizeRealityFingerprint(p["fp"].orEmpty(), keepLegacy = keepLegacyRealityFingerprint)
+    } else {
+      sanitizeFingerprint(p["fp"].orEmpty())
+    }
     val insecure = p["allowinsecure"] == "1" || p["insecure"] == "1" || p["insecure"].equals("true", true)
 
     putJsonObject("tls") {
@@ -643,6 +733,10 @@ object SingBoxConfigBuilder {
         if (alpn.isNotEmpty()) {
           putJsonArray("alpn") { alpn.forEach { add(it) } }
         }
+      }
+
+      if (isReality && realityRecordFragment) {
+        put("record_fragment", true)
       }
 
       if (isReality || p["fp"]?.isNotBlank() == true) {
@@ -728,6 +822,166 @@ object SingBoxConfigBuilder {
           }
         }
       }
+      "xhttp", "splithttp" -> {
+        if (!supportsXhttp) return
+        val extraObj = parseExtraJsonObject(p["extra"])
+        // downloadSettings / download_settings from Xray URIs are ignored by sing-box-lx
+        val rawMode = (p["mode"] ?: extraObj.stringField("mode")).orEmpty().trim().lowercase()
+        val mode = if (rawMode in xhttpAllowedModes) rawMode else "auto"
+        val xhttpHost = (p["host"] ?: extraObj.stringField("host")).orEmpty().trim()
+        val xhttpPath = (p["path"] ?: extraObj.stringField("path")).orEmpty().trim()
+
+        putJsonObject("transport") {
+          put("type", "xhttp")
+          put("mode", mode)
+          if (xhttpHost.isNotEmpty()) {
+            put("host", xhttpHost)
+          }
+          if (xhttpPath.isNotEmpty()) {
+            put("path", xhttpPath)
+          }
+
+          val headersObj = extraObj?.objectField("headers", "Headers")
+          if (headersObj != null && headersObj.isNotEmpty()) {
+            val cleanHeaders = headersObj.mapNotNull { (k, v) ->
+              val key = k.trim()
+              val value = (v as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull?.trim()
+              if (key.isNotEmpty() && !value.isNullOrEmpty()) key to value else null
+            }
+            if (cleanHeaders.isNotEmpty()) {
+              putJsonObject("headers") {
+                cleanHeaders.forEach { (k, v) -> put(k, v) }
+              }
+            }
+          }
+
+          val noGrpcHeader = extraObj?.boolField("no_grpc_header", "noGRPCHeader", "noGrpcHeader")
+            ?: p["nogrpcheader"]?.trim()?.lowercase()?.let { it == "true" || it == "1" }
+          if (noGrpcHeader != null) {
+            put("no_grpc_header", noGrpcHeader)
+          }
+
+          sanitizeRangeString(extraObj?.anyField("x_padding_bytes", "xPaddingBytes"), requirePositive = false)
+            ?.let { put("x_padding_bytes", it) }
+
+          extraObj?.boolField("x_padding_obfs_mode", "xPaddingObfsMode")
+            ?.let { put("x_padding_obfs_mode", it) }
+
+          extraObj?.stringField("x_padding_placement", "xPaddingPlacement")
+            ?.trim()?.takeIf { it.isNotEmpty() }?.let { put("x_padding_placement", it) }
+
+          extraObj?.stringField("x_padding_key", "xPaddingKey")
+            ?.trim()?.takeIf { it.isNotEmpty() }?.let { put("x_padding_key", it) }
+
+          extraObj?.stringField("x_padding_header", "xPaddingHeader")
+            ?.trim()?.takeIf { it.isNotEmpty() }?.let { put("x_padding_header", it) }
+
+          extraObj?.stringField("x_padding_method", "xPaddingMethod")
+            ?.trim()?.takeIf { it.isNotEmpty() }?.let { put("x_padding_method", it) }
+
+          sanitizeRangeString(extraObj?.anyField("sc_max_each_post_bytes", "scMaxEachPostBytes"), requirePositive = true)
+            ?.let { put("sc_max_each_post_bytes", it) }
+
+          sanitizeRangeString(extraObj?.anyField("sc_min_posts_interval_ms", "scMinPostsIntervalMs"), requirePositive = false)
+            ?.let { put("sc_min_posts_interval_ms", it) }
+
+          sanitizeRangeString(extraObj?.anyField("sc_max_buffered_posts", "scMaxBufferedPosts"), requirePositive = true)
+            ?.let { put("sc_max_buffered_posts", it) }
+
+          val xmuxObj = extraObj?.objectField("xmux", "XMUX")
+          if (xmuxObj != null && xmuxObj.isNotEmpty()) {
+            val maxConcurrency = sanitizeRangeString(xmuxObj.anyField("max_concurrency", "maxConcurrency"), requirePositive = true)
+            val maxConnections = sanitizeRangeString(xmuxObj.anyField("max_connections", "maxConnections"), requirePositive = true)
+            val cMaxReuseTimes = sanitizeRangeString(xmuxObj.anyField("c_max_reuse_times", "cMaxReuseTimes"), requirePositive = true)
+            val hMaxRequestTimes = sanitizeRangeString(xmuxObj.anyField("h_max_request_times", "hMaxRequestTimes"), requirePositive = true)
+            val hMaxReusableSecs = sanitizeRangeString(xmuxObj.anyField("h_max_reusable_secs", "hMaxReusableSecs"), requirePositive = true)
+            val hKeepAlivePeriod = xmuxObj.longField("h_keep_alive_period", "hKeepAlivePeriod")
+            if (listOf(maxConcurrency, maxConnections, cMaxReuseTimes, hMaxRequestTimes, hMaxReusableSecs).any { it != null } ||
+              hKeepAlivePeriod != null
+            ) {
+              putJsonObject("xmux") {
+                maxConcurrency?.let { put("max_concurrency", it) }
+                maxConnections?.let { put("max_connections", it) }
+                cMaxReuseTimes?.let { put("c_max_reuse_times", it) }
+                hMaxRequestTimes?.let { put("h_max_request_times", it) }
+                hMaxReusableSecs?.let { put("h_max_reusable_secs", it) }
+                hKeepAlivePeriod?.let { put("h_keep_alive_period", it) }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private fun parseExtraJsonObject(rawExtra: String?): JsonObject? {
+    val trimmed = rawExtra?.trim().orEmpty()
+    if (!trimmed.startsWith("{")) return null
+    return runCatching { lenientJson.parseToJsonElement(trimmed).jsonObject }.getOrNull()
+  }
+
+  private fun JsonObject?.anyField(vararg keys: String): JsonElement? {
+    if (this == null) return null
+    for (k in keys) {
+      this[k]?.let { return it }
+    }
+    return null
+  }
+
+  private fun JsonObject?.objectField(vararg keys: String): JsonObject? =
+    anyField(*keys) as? JsonObject
+
+  private fun JsonObject?.stringField(vararg keys: String): String? =
+    (anyField(*keys) as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
+
+  private fun JsonObject?.boolField(vararg keys: String): Boolean? {
+    val prim = anyField(*keys) as? kotlinx.serialization.json.JsonPrimitive ?: return null
+    return prim.booleanOrNull ?: when (prim.contentOrNull?.trim()?.lowercase()) {
+      "true", "1" -> true
+      "false", "0" -> false
+      else -> null
+    }
+  }
+
+  private fun JsonObject?.longField(vararg keys: String): Long? {
+    val prim = anyField(*keys) as? kotlinx.serialization.json.JsonPrimitive ?: return null
+    return prim.longOrNull ?: prim.contentOrNull?.trim()?.toLongOrNull()
+  }
+
+  private fun sanitizeRangeString(elem: JsonElement?, requirePositive: Boolean): String? {
+    if (elem == null) return null
+    when (elem) {
+      is JsonObject -> {
+        val from = (elem["from"] as? kotlinx.serialization.json.JsonPrimitive)?.let { it.longOrNull ?: it.contentOrNull?.toLongOrNull() }
+          ?: return null
+        val to = (elem["to"] as? kotlinx.serialization.json.JsonPrimitive)?.let { it.longOrNull ?: it.contentOrNull?.toLongOrNull() }
+          ?: return null
+        val minVal = minOf(from, to)
+        val maxVal = maxOf(from, to)
+        if (requirePositive && (minVal <= 0L || maxVal <= 0L)) return null
+        if (minVal < 0L || maxVal < 0L) return null
+        return "$minVal-$maxVal"
+      }
+      is kotlinx.serialization.json.JsonPrimitive -> {
+        val num = elem.longOrNull ?: elem.contentOrNull?.trim()?.toLongOrNull()
+        if (num != null) {
+          if (requirePositive && num <= 0L) return null
+          if (num < 0L) return null
+          return num.toString()
+        }
+        val text = elem.contentOrNull?.trim().orEmpty()
+        if (!text.contains('-')) return null
+        val parts = text.split('-')
+        if (parts.size != 2) return null
+        val a = parts[0].trim().toLongOrNull() ?: return null
+        val b = parts[1].trim().toLongOrNull() ?: return null
+        val minVal = minOf(a, b)
+        val maxVal = maxOf(a, b)
+        if (requirePositive && (minVal <= 0L || maxVal <= 0L)) return null
+        if (minVal < 0L || maxVal < 0L) return null
+        return "$minVal-$maxVal"
+      }
+      else -> return null
     }
   }
 
@@ -740,6 +994,12 @@ object SingBoxConfigBuilder {
       rawPath
     }
     return cleaned to maxEarlyData
+  }
+
+  internal fun sanitizeRealityFingerprint(raw: String, keepLegacy: Boolean = false): String {
+    val normalized = sanitizeFingerprint(raw)
+    if (keepLegacy) return normalized
+    return if (normalized in mlkemSafeRealityFingerprints) normalized else "chrome"
   }
 
   private fun sanitizeFingerprint(raw: String): String {

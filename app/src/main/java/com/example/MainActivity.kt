@@ -475,6 +475,8 @@ fun TapTunnelApp(
             refreshInterval = serverListState.refreshInterval,
             sourceAnalytics = serverListState.sourceAnalytics,
             onSelectRefreshInterval = serverListViewModel::setRefreshInterval,
+            enabledOptionalFeedIds = serverListState.enabledOptionalFeedIds,
+            onToggleOptionalFeed = serverListViewModel::setOptionalFeedEnabled,
           )
         }
 

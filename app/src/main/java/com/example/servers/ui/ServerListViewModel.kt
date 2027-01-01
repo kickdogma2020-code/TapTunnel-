@@ -78,7 +78,10 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
         cachedDiscoveredUrls = prefs.discoveredUrls
         lastDiscoveryUpdatedMillis = prefs.discoveryLastUpdatedMillis
         feedCacheMap = prefs.feedCacheMap
-        sourceAnalyticsMap = mergeDefaultSourceAnalytics(prefs.sourceAnalyticsMap)
+        sourceAnalyticsMap = mergeDefaultSourceAnalytics(
+          stored = prefs.sourceAnalyticsMap,
+          enabledOptionalIds = prefs.enabledOptionalFeedIds,
+        )
         val refreshOption = RefreshIntervalOption.fromHours(prefs.refreshIntervalHours)
         val manualParsed = parseManualLinks(prefs.manualLinks)
         if (!hasHydratedFromPrefs) {
@@ -132,6 +135,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
               refreshInterval = refreshOption,
               sourceAnalytics = orderedSourceAnalytics(sourceAnalyticsMap),
               cachedCountryWinners = prefs.countryWinnersMap,
+              enabledOptionalFeedIds = prefs.enabledOptionalFeedIds,
             )
           }
           val currentState = _uiState.value
@@ -152,6 +156,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
               refreshInterval = refreshOption,
               sourceAnalytics = orderedSourceAnalytics(sourceAnalyticsMap),
               cachedCountryWinners = if (current.cachedCountryWinners.isEmpty()) prefs.countryWinnersMap else current.cachedCountryWinners,
+              enabledOptionalFeedIds = prefs.enabledOptionalFeedIds,
             )
           }
           syncTunnelCandidatePool(_uiState.value)
@@ -174,6 +179,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
 
     val customUrls = _uiState.value.customSubscriptionUrls
     val includeOpenVpn = _uiState.value.openVpnEnabled
+    val enabledOptionalIds = _uiState.value.enabledOptionalFeedIds
 
     refreshJob = viewModelScope.launch {
       _uiState.update {
@@ -213,6 +219,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
           customUrls = customUrls,
           discoveredUrls = discoveredUrls,
           includeOpenVpn = includeOpenVpn,
+          enabledOptionalFeedIds = enabledOptionalIds,
         )
 
         result.errors.forEach { err ->
@@ -225,7 +232,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
           outcomes = result.feedOutcomes,
           nowMillis = nowMillis,
         )
-        sourceAnalyticsMap = mergeDefaultSourceAnalytics(nextAnalytics)
+        sourceAnalyticsMap = mergeDefaultSourceAnalytics(nextAnalytics, enabledOptionalIds)
         _uiState.update { it.copy(sourceAnalytics = orderedSourceAnalytics(sourceAnalyticsMap)) }
         viewModelScope.launch {
           prefsRepository.saveSourceAnalytics(sourceAnalyticsMap)
@@ -269,19 +276,24 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
 
         val ruNote = if (result.filteredRuCount > 0) " (отсеяно РФ: ${result.filteredRuCount})" else ""
         val cacheNote = if (retainedCount > 0) " • кэш сбойных источников: +$retainedCount" else ""
+        val xhttpNote = if (result.deferredXhttpCount > 0) {
+          " • отложено XHTTP до sing-box-lx: ${result.deferredXhttpCount}"
+        } else {
+          ""
+        }
         _uiState.update {
           it.copy(
             isFetching = false,
             totalParsedCount = result.totalParsedBeforeFilter,
             succeededSources = result.succeededSources,
             totalSources = result.totalSources,
-            fetchStatusMessage = "TCP-фильтр: проверка ${candidatesToCheck.size} узлов$ruNote$cacheNote • источники ${result.succeededSources}/${result.totalSources}",
+            fetchStatusMessage = "TCP-фильтр: проверка ${candidatesToCheck.size} узлов$ruNote$cacheNote$xhttpNote • источники ${result.succeededSources}/${result.totalSources}",
             healthProgress = HealthCheckProgress(0, candidatesToCheck.size, 0, isRunning = true),
           )
         }
 
         TunnelStateHolder.addLog(
-          "Подписки: ${result.succeededSources}/${result.totalSources} источников, спарсено ${result.totalParsedBeforeFilter} (отсеяно РФ: ${result.filteredRuCount}), отобрано ${candidatesToCheck.size}$cacheNote",
+          "Подписки: ${result.succeededSources}/${result.totalSources} источников, спарсено ${result.totalParsedBeforeFilter} (отсеяно РФ: ${result.filteredRuCount}), отобрано ${candidatesToCheck.size}$cacheNote$xhttpNote",
           LogLevel.INFO,
         )
 
@@ -679,6 +691,8 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
           countryGroups = snapshotGroups,
           dnsServer = settings.dnsServer,
           debugLogging = settings.debugLoggingEnabled,
+          keepLegacyRealityFingerprint = settings.keepLegacyRealityFingerprint,
+          realityRecordFragment = settings.realityRecordFragment,
           perCountryLimit = FastNodeProber.DEFAULT_PER_COUNTRY_LIMIT,
           batchSize = 18,
           probeTimeoutMs = 3_200L,
@@ -783,7 +797,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
             val (okDelta, failDelta) = counts
             val matchedKey = updatedAnalytics.entries.firstOrNull { (_, entry) ->
               entry.label.equals(label, ignoreCase = true)
-            }?.key ?: ServerRepository.defaultFeeds.firstOrNull { feed ->
+            }?.key ?: (ServerRepository.defaultFeeds + ServerRepository.optionalFeeds).firstOrNull { feed ->
               feed.label.equals(label, ignoreCase = true)
             }?.id ?: continue
             val existing = updatedAnalytics[matchedKey] ?: SourceAnalyticsEntry(feedId = matchedKey, label = label)
@@ -792,7 +806,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
               verifyFailureCount = existing.verifyFailureCount + failDelta,
             )
           }
-          sourceAnalyticsMap = mergeDefaultSourceAnalytics(updatedAnalytics)
+          sourceAnalyticsMap = mergeDefaultSourceAnalytics(updatedAnalytics, _uiState.value.enabledOptionalFeedIds)
           _uiState.update { it.copy(sourceAnalytics = orderedSourceAnalytics(sourceAnalyticsMap)) }
           prefsRepository.saveSourceAnalytics(sourceAnalyticsMap)
         }
@@ -1169,7 +1183,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
         prefsRepository.saveLastWorkingServer(srv)
         persistServerCache(snapshot.allCheckedServers)
         val nextAnalytics = prefsRepository.incrementSourceOutcome(srv.sourceLabel, success = true)
-        sourceAnalyticsMap = mergeDefaultSourceAnalytics(nextAnalytics)
+        sourceAnalyticsMap = mergeDefaultSourceAnalytics(nextAnalytics, _uiState.value.enabledOptionalFeedIds)
         _uiState.update { it.copy(sourceAnalytics = orderedSourceAnalytics(sourceAnalyticsMap)) }
       }
     }
@@ -1209,7 +1223,7 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
     if (failedSourceLabel.isNotBlank()) {
       viewModelScope.launch {
         val nextAnalytics = prefsRepository.incrementSourceOutcome(failedSourceLabel, success = false)
-        sourceAnalyticsMap = mergeDefaultSourceAnalytics(nextAnalytics)
+        sourceAnalyticsMap = mergeDefaultSourceAnalytics(nextAnalytics, _uiState.value.enabledOptionalFeedIds)
         _uiState.update { it.copy(sourceAnalytics = orderedSourceAnalytics(sourceAnalyticsMap)) }
       }
     }
@@ -1260,15 +1274,46 @@ class ServerListViewModel(application: Application) : AndroidViewModel(applicati
     )
   }
 
+  fun setOptionalFeedEnabled(feedId: String, enabled: Boolean) {
+    val currentIds = _uiState.value.enabledOptionalFeedIds
+    val nextIds = if (enabled) currentIds + feedId else currentIds - feedId
+    sourceAnalyticsMap = mergeDefaultSourceAnalytics(sourceAnalyticsMap, nextIds)
+    _uiState.update {
+      it.copy(
+        enabledOptionalFeedIds = nextIds,
+        sourceAnalytics = orderedSourceAnalytics(sourceAnalyticsMap),
+      )
+    }
+    viewModelScope.launch {
+      prefsRepository.saveEnabledOptionalFeedIds(nextIds)
+    }
+    val feedLabel = ServerRepository.optionalFeeds.firstOrNull { it.id == feedId }?.label ?: feedId
+    TunnelStateHolder.addLog(
+      "Доп. источник «$feedLabel»: ${if (enabled) "включён (будет загружен при обновлении)" else "выключен"}",
+      LogLevel.INFO,
+    )
+  }
+
   private fun mergeDefaultSourceAnalytics(
     stored: Map<String, SourceAnalyticsEntry>,
+    enabledOptionalIds: Set<String> = emptySet(),
   ): Map<String, SourceAnalyticsEntry> {
     val merged = LinkedHashMap<String, SourceAnalyticsEntry>()
-    for (feed in ServerRepository.defaultFeeds) {
-      merged[feed.id] = stored[feed.id] ?: SourceAnalyticsEntry(
-        feedId = feed.id,
-        label = feed.label,
-      )
+    val activeFeeds = ServerRepository.defaultFeeds +
+      ServerRepository.optionalFeeds.filter { it.id in enabledOptionalIds }
+    for (feed in activeFeeds) {
+      val existing = stored[feed.id]
+      merged[feed.id] = if (existing != null) {
+        existing.copy(
+          categoryTag = existing.categoryTag.ifBlank { feed.category.tag },
+        )
+      } else {
+        SourceAnalyticsEntry(
+          feedId = feed.id,
+          label = feed.label,
+          categoryTag = feed.category.tag,
+        )
+      }
     }
     for ((key, value) in stored) {
       if (key !in merged) {

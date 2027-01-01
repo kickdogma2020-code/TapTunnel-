@@ -3,7 +3,7 @@ package com.example.servers.data
 import com.example.servers.model.CountryFlagResolver
 import com.example.servers.model.VpnProtocol
 import com.example.servers.model.VpnServer
-import java.net.URLDecoder
+import java.io.ByteArrayOutputStream
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -19,7 +19,7 @@ object ConfigParser {
     isLenient = true
   }
 
-  private val allowedSingBoxTransports = setOf("tcp", "ws", "grpc", "http", "httpupgrade")
+  private val allowedSingBoxTransports = setOf("tcp", "ws", "grpc", "http", "httpupgrade", "xhttp", "splithttp")
 
   private val supportedPrefixes = listOf(
     "vless://",
@@ -58,8 +58,12 @@ object ConfigParser {
    * Parses raw subscription text (plain URI lines, JSON payload like `keys.json`, or Base64-encoded list)
    * and returns deduplicated [VpnServer] entries keyed by host:port.
    */
-  fun parseSubscription(rawContent: String, sourceLabel: String = ""): List<VpnServer> {
-    val trimmed = rawContent.trim()
+  fun parseSubscription(
+    rawContent: String,
+    sourceLabel: String = "",
+    isWhitelistSource: Boolean = false,
+  ): List<VpnServer> {
+    val trimmed = rawContent.trim().trimStart('\uFEFF')
     if (trimmed.isEmpty()) return emptyList()
 
     val candidateLines: Sequence<String> = if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
@@ -71,7 +75,7 @@ object ConfigParser {
     val parsed = candidateLines
       .map { it.trim() }
       .filter { it.isNotEmpty() && !it.startsWith("#") && !it.startsWith("//") }
-      .mapNotNull { line -> parseLine(line, sourceLabel) }
+      .mapNotNull { line -> parseLine(line, sourceLabel, isWhitelistSource) }
       .toList()
 
     val deduped = deduplicateServers(parsed)
@@ -169,16 +173,20 @@ object ConfigParser {
     return deduplicateServers(results)
   }
 
-  fun parseLine(rawLine: String, sourceLabel: String = ""): VpnServer? {
+  fun parseLine(
+    rawLine: String,
+    sourceLabel: String = "",
+    isWhitelistSource: Boolean = false,
+  ): VpnServer? {
     val line = rawLine.trim()
     val lower = line.lowercase()
     val parsed = when {
-      lower.startsWith("vless://") -> parseVless(line, sourceLabel)
-      lower.startsWith("vmess://") -> parseVmess(line, sourceLabel)
-      lower.startsWith("trojan://") -> parseTrojan(line, sourceLabel)
-      lower.startsWith("ss://") -> parseShadowsocks(line, sourceLabel)
-      lower.startsWith("hy2://") || lower.startsWith("hysteria2://") -> parseHysteria2(line, sourceLabel)
-      lower.startsWith("wireguard://") || lower.startsWith("wg://") -> parseWireGuard(line, sourceLabel)
+      lower.startsWith("vless://") -> parseVless(line, sourceLabel, isWhitelistSource)
+      lower.startsWith("vmess://") -> parseVmess(line, sourceLabel, isWhitelistSource)
+      lower.startsWith("trojan://") -> parseTrojan(line, sourceLabel, isWhitelistSource)
+      lower.startsWith("ss://") -> parseShadowsocks(line, sourceLabel, isWhitelistSource)
+      lower.startsWith("hy2://") || lower.startsWith("hysteria2://") -> parseHysteria2(line, sourceLabel, isWhitelistSource)
+      lower.startsWith("wireguard://") || lower.startsWith("wg://") -> parseWireGuard(line, sourceLabel, isWhitelistSource)
       else -> null
     } ?: return null
 
@@ -267,11 +275,14 @@ object ConfigParser {
       "h2" -> "http"
       else -> lower
     }
-    if (normalized == "xhttp" || normalized == "splithttp") return null
     return normalized.takeIf { it in allowedSingBoxTransports }
   }
 
-  private fun parseVless(uri: String, sourceLabel: String): VpnServer? {
+  private fun parseVless(
+    uri: String,
+    sourceLabel: String,
+    isWhitelistSource: Boolean,
+  ): VpnServer? {
     val parts = splitUriComponents(uri.removePrefix("vless://").removePrefix("VLESS://")) ?: return null
     val uuid = parts.userInfo.trim()
     if (uuid.isEmpty() || parts.host.isEmpty() || parts.port !in 1..65535) return null
@@ -302,10 +313,15 @@ object ConfigParser {
       params = params,
       isRuRelay = CountryFlagResolver.isRussianServer(countryCode, displayName, parts.host),
       sourceLabel = sourceLabel,
+      isWhitelistSource = isWhitelistSource,
     )
   }
 
-  private fun parseVmess(uri: String, sourceLabel: String): VpnServer? {
+  private fun parseVmess(
+    uri: String,
+    sourceLabel: String,
+    isWhitelistSource: Boolean,
+  ): VpnServer? {
     val encoded = uri.substringAfter("://").substringBefore("#").trim()
     val jsonText = decodeBase64ToString(encoded) ?: return null
     val obj = runCatching { json.parseToJsonElement(jsonText).jsonObject }.getOrNull() ?: return null
@@ -317,7 +333,13 @@ object ConfigParser {
 
     val transport = normalizeAndValidateTransport(obj.stringValue("net")) ?: return null
     val tlsValue = obj.stringValue("tls")?.lowercase().orEmpty()
-    val security = if (tlsValue == "tls" || tlsValue == "true" || tlsValue == "1") "tls" else "none"
+    val rawSecurity = obj.stringValue("security")?.lowercase().orEmpty()
+    val security = when {
+      rawSecurity == "reality" -> "reality"
+      tlsValue == "reality" -> "reality"
+      tlsValue == "tls" || tlsValue == "true" || tlsValue == "1" -> "tls"
+      else -> "none"
+    }
     val rawName = obj.stringValue("ps")?.trim().orEmpty()
     val displayName = rawName.ifBlank { "$host:$port" }
     val (countryCode, flag) = CountryFlagResolver.resolve(displayName)
@@ -328,11 +350,18 @@ object ConfigParser {
       put("cipher", obj.stringValue("scy")?.ifBlank { "auto" } ?: "auto")
       put("net", transport)
       obj.stringValue("type")?.takeIf { it.isNotBlank() }?.let { put("headerType", it) }
+      obj.stringValue("mode")?.takeIf { it.isNotBlank() }?.let { put("mode", it) }
       obj.stringValue("host")?.takeIf { it.isNotBlank() }?.let { put("host", it) }
       obj.stringValue("path")?.takeIf { it.isNotBlank() }?.let { put("path", it) }
       obj.stringValue("sni")?.takeIf { it.isNotBlank() }?.let { put("sni", it) }
       obj.stringValue("fp")?.takeIf { it.isNotBlank() }?.let { put("fp", it) }
       obj.stringValue("alpn")?.takeIf { it.isNotBlank() }?.let { put("alpn", it) }
+      obj.stringValue("pbk")?.takeIf { it.isNotBlank() }?.let { put("pbk", it) }
+      obj.stringValue("sid")?.takeIf { it.isNotBlank() }?.let { put("sid", it) }
+      obj["extra"]?.let { elem ->
+        val rawExtra = (elem as? JsonPrimitive)?.contentOrNull ?: elem.toString()
+        if (rawExtra.isNotBlank()) put("extra", rawExtra)
+      }
     }
 
     return VpnServer(
@@ -349,10 +378,15 @@ object ConfigParser {
       params = params,
       isRuRelay = CountryFlagResolver.isRussianServer(countryCode, displayName, host),
       sourceLabel = sourceLabel,
+      isWhitelistSource = isWhitelistSource,
     )
   }
 
-  private fun parseTrojan(uri: String, sourceLabel: String): VpnServer? {
+  private fun parseTrojan(
+    uri: String,
+    sourceLabel: String,
+    isWhitelistSource: Boolean,
+  ): VpnServer? {
     val parts = splitUriComponents(uri.substringAfter("://")) ?: return null
     val password = parts.userInfo.trim()
     if (password.isEmpty() || parts.host.isEmpty() || parts.port !in 1..65535) return null
@@ -383,10 +417,15 @@ object ConfigParser {
       params = params,
       isRuRelay = CountryFlagResolver.isRussianServer(countryCode, displayName, parts.host),
       sourceLabel = sourceLabel,
+      isWhitelistSource = isWhitelistSource,
     )
   }
 
-  private fun parseShadowsocks(uri: String, sourceLabel: String): VpnServer? {
+  private fun parseShadowsocks(
+    uri: String,
+    sourceLabel: String,
+    isWhitelistSource: Boolean,
+  ): VpnServer? {
     val withoutScheme = uri.substringAfter("://")
     val fragmentRaw = withoutScheme.substringAfter("#", "")
     val fragment = urlDecode(fragmentRaw).trim()
@@ -450,10 +489,15 @@ object ConfigParser {
       params = params,
       isRuRelay = CountryFlagResolver.isRussianServer(countryCode, displayName, host),
       sourceLabel = sourceLabel,
+      isWhitelistSource = isWhitelistSource,
     )
   }
 
-  private fun parseHysteria2(uri: String, sourceLabel: String): VpnServer? {
+  private fun parseHysteria2(
+    uri: String,
+    sourceLabel: String,
+    isWhitelistSource: Boolean,
+  ): VpnServer? {
     val parts = splitUriComponents(uri.substringAfter("://")) ?: return null
     val auth = parts.userInfo.trim()
     if (auth.isEmpty() || parts.host.isEmpty() || parts.port !in 1..65535) return null
@@ -481,10 +525,15 @@ object ConfigParser {
       params = params,
       isRuRelay = CountryFlagResolver.isRussianServer(countryCode, displayName, parts.host),
       sourceLabel = sourceLabel,
+      isWhitelistSource = isWhitelistSource,
     )
   }
 
-  private fun parseWireGuard(uri: String, sourceLabel: String): VpnServer? {
+  private fun parseWireGuard(
+    uri: String,
+    sourceLabel: String,
+    isWhitelistSource: Boolean,
+  ): VpnServer? {
     val parts = splitUriComponents(uri.substringAfter("://")) ?: return null
     val privateKey = parts.userInfo.trim()
     if (privateKey.isEmpty() || parts.host.isEmpty() || parts.port !in 1..65535) return null
@@ -512,6 +561,7 @@ object ConfigParser {
       params = params,
       isRuRelay = CountryFlagResolver.isRussianServer(countryCode, displayName, parts.host),
       sourceLabel = sourceLabel,
+      isWhitelistSource = isWhitelistSource,
     )
   }
 
@@ -521,7 +571,13 @@ object ConfigParser {
       .any { line -> supportedPrefixes.any { prefix -> line.startsWith(prefix, ignoreCase = true) } }
     if (looksLikePlainList) return trimmed
 
-    val decoded = decodeBase64ToString(trimmed) ?: return trimmed
+    val base64Candidate = trimmed.lineSequence()
+      .map { it.trim() }
+      .filter { it.isNotEmpty() && !it.startsWith("#") && !it.startsWith("//") }
+      .joinToString("")
+      .ifBlank { trimmed }
+
+    val decoded = decodeBase64ToString(base64Candidate) ?: return trimmed
     val decodedHasLinks = decoded.lineSequence()
       .map { it.trim() }
       .any { line -> supportedPrefixes.any { prefix -> line.startsWith(prefix, ignoreCase = true) } }
@@ -543,7 +599,7 @@ object ConfigParser {
         when (ch) {
           '-' -> append('+')
           '_' -> append('/')
-          ' ', '\n', '\r', '\t' -> Unit
+          ' ', '\n', '\r', '\t', '\uFEFF' -> Unit
           else -> append(ch)
         }
       }
@@ -661,8 +717,25 @@ object ConfigParser {
   }
 
   private fun urlDecode(value: String): String {
-    if (value.isEmpty()) return ""
-    return runCatching { URLDecoder.decode(value, "UTF-8") }.getOrDefault(value)
+    if (value.isEmpty() || !value.contains('%')) return value
+    val out = ByteArrayOutputStream(value.length)
+    var i = 0
+    while (i < value.length) {
+      val ch = value[i]
+      if (ch == '%' && i + 2 < value.length) {
+        val hi = Character.digit(value[i + 1], 16)
+        val lo = Character.digit(value[i + 2], 16)
+        if (hi >= 0 && lo >= 0) {
+          out.write((hi shl 4) or lo)
+          i += 3
+          continue
+        }
+      }
+      val bytes = ch.toString().toByteArray(Charsets.UTF_8)
+      out.write(bytes)
+      i++
+    }
+    return String(out.toByteArray(), Charsets.UTF_8)
   }
 
   private fun JsonObject.stringValue(key: String): String? =

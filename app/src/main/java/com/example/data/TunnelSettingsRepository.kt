@@ -27,6 +27,8 @@ class TunnelSettingsRepository(private val context: Context) {
     val DNS_SERVER = stringPreferencesKey("dns_server")
     val TUN_STACK = stringPreferencesKey("tun_stack")
     val DEBUG_LOGGING_ENABLED = booleanPreferencesKey("debug_logging_enabled")
+    val KEEP_LEGACY_REALITY_FP = booleanPreferencesKey("keep_legacy_reality_fp")
+    val REALITY_RECORD_FRAGMENT = booleanPreferencesKey("reality_record_fragment")
   }
 
   val settingsFlow: Flow<TunnelSettings> = context.tunnelDataStore.data.map { prefs ->
@@ -53,6 +55,8 @@ class TunnelSettingsRepository(private val context: Context) {
         ?: TunnelSettings.DEFAULT_DNS_SERVER,
       tunStack = safeStack,
       debugLoggingEnabled = prefs[Keys.DEBUG_LOGGING_ENABLED] ?: false,
+      keepLegacyRealityFingerprint = prefs[Keys.KEEP_LEGACY_REALITY_FP] ?: false,
+      realityRecordFragment = prefs[Keys.REALITY_RECORD_FRAGMENT] ?: false,
     )
   }
 
@@ -75,6 +79,8 @@ class TunnelSettingsRepository(private val context: Context) {
       prefs[Keys.DNS_SERVER] = settings.dnsServer.trim().ifBlank { TunnelSettings.DEFAULT_DNS_SERVER }
       prefs[Keys.TUN_STACK] = safeStack
       prefs[Keys.DEBUG_LOGGING_ENABLED] = settings.debugLoggingEnabled
+      prefs[Keys.KEEP_LEGACY_REALITY_FP] = settings.keepLegacyRealityFingerprint
+      prefs[Keys.REALITY_RECORD_FRAGMENT] = settings.realityRecordFragment
     }
   }
 }

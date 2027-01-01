@@ -44,6 +44,8 @@ data class TunnelSettings(
   val dnsServer: String = DEFAULT_DNS_SERVER,
   val tunStack: String = DEFAULT_TUN_STACK,
   val debugLoggingEnabled: Boolean = false,
+  val keepLegacyRealityFingerprint: Boolean = false,
+  val realityRecordFragment: Boolean = false,
 ) {
   companion object {
     const val DEFAULT_MTU = 1400

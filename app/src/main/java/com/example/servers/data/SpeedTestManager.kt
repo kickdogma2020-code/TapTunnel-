@@ -3,6 +3,7 @@ package com.example.servers.data
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import com.example.data.TunnelSettingsRepository
 import com.example.model.LogLevel
 import com.example.servers.model.VpnServer
 import com.example.servers.vpn.SingBoxConfigBuilder
@@ -169,12 +170,21 @@ class SpeedTestManager(private val context: Context) {
 
     LibboxRuntime.ensureInitialized(context)
 
+    val settings = runCatching { TunnelSettingsRepository(context.applicationContext).getCurrentSettings() }.getOrNull()
+    val keepLegacyFp = settings?.keepLegacyRealityFingerprint ?: false
+    val recordFragment = settings?.realityRecordFragment ?: false
+
     val validTargets = mutableListOf<Pair<VpnServer, Int>>()
     val reservedPorts = mutableSetOf<Int>()
     for (server in batch) {
       if (!SingBoxConfigBuilder.isConfigSupported(server)) continue
       val freePort = allocateUniqueFreePort(reservedPorts) ?: continue
-      val singleJson = SingBoxConfigBuilder.buildSpeedTestConfigJson(server, localProxyPort = freePort) ?: continue
+      val singleJson = SingBoxConfigBuilder.buildSpeedTestConfigJson(
+        server = server,
+        localProxyPort = freePort,
+        keepLegacyRealityFingerprint = keepLegacyFp,
+        realityRecordFragment = recordFragment,
+      ) ?: continue
       val valid = runCatching { Libbox.checkConfig(singleJson) }.isSuccess
       if (valid) {
         reservedPorts += freePort
@@ -186,8 +196,11 @@ class SpeedTestManager(private val context: Context) {
 
     if (validTargets.isEmpty()) return@withContext emptyMap()
 
-    val batchConfigJson = SingBoxConfigBuilder.buildBatchProbeConfigJson(validTargets)
-      ?: return@withContext emptyMap()
+    val batchConfigJson = SingBoxConfigBuilder.buildBatchProbeConfigJson(
+      targets = validTargets,
+      keepLegacyRealityFingerprint = keepLegacyFp,
+      realityRecordFragment = recordFragment,
+    ) ?: return@withContext emptyMap()
 
     commandServerMutex.withLock {
       var commandServer: CommandServer? = null
@@ -368,9 +381,12 @@ class SpeedTestManager(private val context: Context) {
         return@withLock null
       }
 
+      val settings = runCatching { TunnelSettingsRepository(context.applicationContext).getCurrentSettings() }.getOrNull()
       val configJson = SingBoxConfigBuilder.buildSpeedTestConfigJson(
         server = server,
         localProxyPort = freePort,
+        keepLegacyRealityFingerprint = settings?.keepLegacyRealityFingerprint ?: false,
+        realityRecordFragment = settings?.realityRecordFragment ?: false,
       ) ?: run {
         logProbeError(server, "CONFIG", "Не удалось собрать JSON для ${server.protocol.displayName}", forceLog = logErrors)
         return@withLock null
@@ -533,9 +549,12 @@ class SpeedTestManager(private val context: Context) {
         return@withLock SpeedResult(server.id, server.pingMs, null, error = e.message)
       }
 
+      val settings = runCatching { TunnelSettingsRepository(context.applicationContext).getCurrentSettings() }.getOrNull()
       val configJson = SingBoxConfigBuilder.buildSpeedTestConfigJson(
         server = server,
         localProxyPort = localPort,
+        keepLegacyRealityFingerprint = settings?.keepLegacyRealityFingerprint ?: false,
+        realityRecordFragment = settings?.realityRecordFragment ?: false,
       ) ?: return@withLock SpeedResult(server.id, server.pingMs, null, error = "Не удалось собрать конфиг")
 
       var commandServer: CommandServer? = null

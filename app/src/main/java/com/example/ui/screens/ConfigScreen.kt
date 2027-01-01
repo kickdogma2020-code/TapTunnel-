@@ -43,6 +43,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
 import com.example.model.TunnelSettings
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.EmeraldSignal
@@ -157,8 +158,13 @@ fun ConfigScreen(
         }
       }
 
+      val coreLabel = if (BuildConfig.IS_SING_BOX_LX) {
+        "TapTunnel • Ядро sing-box-lx (libbox 1.14.12-lx.65 • XHTTP + REALITY MLKEM768)"
+      } else {
+        "TapTunnel • Ядро sing-box (libbox 1.14.10)"
+      }
       Text(
-        text = "TapTunnel • Ядро sing-box (libbox 1.14.10)",
+        text = coreLabel,
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.padding(horizontal = 6.dp),

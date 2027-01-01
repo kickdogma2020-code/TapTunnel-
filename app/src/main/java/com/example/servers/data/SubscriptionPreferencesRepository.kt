@@ -50,6 +50,7 @@ data class SubscriptionPrefs(
   val refreshIntervalHours: Int = 6,
   val countryWinnersMap: Map<String, CountryWinnerCacheEntry> = emptyMap(),
   val sourceAnalyticsMap: Map<String, SourceAnalyticsEntry> = emptyMap(),
+  val enabledOptionalFeedIds: Set<String> = emptySet(),
 )
 
 class SubscriptionPreferencesRepository(private val context: Context) {
@@ -73,6 +74,7 @@ class SubscriptionPreferencesRepository(private val context: Context) {
     val REFRESH_INTERVAL_HOURS = intPreferencesKey("auto_refresh_interval_hours")
     val COUNTRY_WINNERS_MAP = stringPreferencesKey("country_winners_cache_map_json")
     val SOURCE_ANALYTICS_MAP = stringPreferencesKey("source_analytics_map_json")
+    val ENABLED_OPTIONAL_FEEDS = stringPreferencesKey("enabled_optional_feeds_json")
   }
 
   val prefsFlow: Flow<SubscriptionPrefs> = context.subscriptionDataStore.data.map { prefs ->
@@ -104,6 +106,9 @@ class SubscriptionPreferencesRepository(private val context: Context) {
     val sourceAnalytics = prefs[Keys.SOURCE_ANALYTICS_MAP]
       ?.let { raw -> runCatching { json.decodeFromString<Map<String, SourceAnalyticsEntry>>(raw) }.getOrNull() }
       .orEmpty()
+    val enabledOptional = prefs[Keys.ENABLED_OPTIONAL_FEEDS]
+      ?.let { raw -> runCatching { json.decodeFromString<Set<String>>(raw) }.getOrNull() }
+      .orEmpty()
     SubscriptionPrefs(
       customUrls = urls,
       manualLinks = manualLinks,
@@ -121,6 +126,7 @@ class SubscriptionPreferencesRepository(private val context: Context) {
       refreshIntervalHours = prefs[Keys.REFRESH_INTERVAL_HOURS] ?: 6,
       countryWinnersMap = countryWinners,
       sourceAnalyticsMap = sourceAnalytics,
+      enabledOptionalFeedIds = enabledOptional,
     )
   }
 
@@ -308,6 +314,12 @@ class SubscriptionPreferencesRepository(private val context: Context) {
     }
   }
 
+  suspend fun saveEnabledOptionalFeedIds(ids: Set<String>) {
+    context.subscriptionDataStore.edit { prefs ->
+      prefs[Keys.ENABLED_OPTIONAL_FEEDS] = json.encodeToString(ids)
+    }
+  }
+
   suspend fun incrementSourceOutcome(
     sourceLabel: String,
     success: Boolean,
@@ -324,7 +336,7 @@ class SubscriptionPreferencesRepository(private val context: Context) {
         .toMutableMap()
       val matchedKey = current.entries.firstOrNull { (_, entry) ->
         entry.label.equals(normalized, ignoreCase = true)
-      }?.key ?: ServerRepository.defaultFeeds.firstOrNull { feed ->
+      }?.key ?: (ServerRepository.defaultFeeds + ServerRepository.optionalFeeds).firstOrNull { feed ->
         feed.label.equals(normalized, ignoreCase = true)
       }?.id ?: return@edit
 

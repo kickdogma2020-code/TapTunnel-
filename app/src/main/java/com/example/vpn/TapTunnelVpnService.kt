@@ -179,6 +179,17 @@ class TapTunnelVpnService : VpnService() {
 
     internal fun shouldWatchdogTriggerAutoHop(consecutiveFailures: Int): Boolean =
       consecutiveFailures >= WATCHDOG_FAILURE_THRESHOLD
+
+    internal fun isRealityHandshakeDrop(detail: String): Boolean {
+      val lower = detail.lowercase()
+      return lower.contains("eof") ||
+        lower.contains("handshake") ||
+        lower.contains("connection reset") ||
+        lower.contains("broken pipe") ||
+        lower.contains("bad record") ||
+        lower.contains("tls:") ||
+        lower.contains("reality")
+    }
   }
 
   private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -430,6 +441,8 @@ class TapTunnelVpnService : VpnService() {
         bypassRuTraffic = splitSettings.bypassRuTraffic,
         tunStack = settings.tunStack,
         debugLogging = settings.debugLoggingEnabled,
+        keepLegacyRealityFingerprint = settings.keepLegacyRealityFingerprint,
+        realityRecordFragment = settings.realityRecordFragment,
       )
       if (!configJson.isNullOrBlank()) {
         triedHopServerIds.clear()
@@ -589,6 +602,7 @@ class TapTunnelVpnService : VpnService() {
     hopMax: Int,
     generation: Long,
     isReconnect: Boolean = false,
+    usedRecordFragmentRetry: Boolean = false,
   ) {
     val startOutcome = serviceMutex.withLock {
       if (!TunnelStateHolder.isActiveAttempt(generation)) return@withLock false
@@ -827,6 +841,7 @@ class TapTunnelVpnService : VpnService() {
         hopAttempt = hopAttempt,
         hopMax = hopMax,
         generation = generation,
+        usedRecordFragmentRetry = usedRecordFragmentRetry,
       )
     }
   }
@@ -838,6 +853,7 @@ class TapTunnelVpnService : VpnService() {
     hopAttempt: Int,
     hopMax: Int,
     generation: Long,
+    usedRecordFragmentRetry: Boolean = false,
   ) {
     val probeResult = withTimeoutOrNull(AUTO_HOP_PROBE_TIMEOUT_MS + 200L) {
       probeGenerate204WithDetail(mixedPort, AUTO_HOP_PROBE_TIMEOUT_MS)
@@ -887,13 +903,49 @@ class TapTunnelVpnService : VpnService() {
       verifyTunnelExitIp(mixedPort, serverId, 0L, generation)
       startWatchdogLoop(mixedPort, serverId, generation)
     } else if (hopAttempt < hopMax) {
-      recordNodeFailure(serverId)
       val coreNote = if (failureDetail?.contains("SOCKS server general failure", ignoreCase = true) == true) {
         collectCoreIssueSummary(generation)
       } else {
         ""
       }
       val rawCause = (failureDetail ?: "неизвестная ошибка проверки") + coreNote
+      if (!usedRecordFragmentRetry && !currentSettings.realityRecordFragment && serverId.isNotBlank()) {
+        val candidate = TunnelStateHolder.getCandidatePool().firstOrNull { it.id == serverId }
+        if (candidate?.isReality == true && isRealityHandshakeDrop(rawCause)) {
+          val fragmentConfig = SingBoxConfigBuilder.buildConfigJson(
+            server = candidate,
+            tunMtu = currentSettings.mtu,
+            mixedProxyPort = mixedPort,
+            dnsServer = currentSettings.dnsServer,
+            bypassRuTraffic = currentSplitSettings.bypassRuTraffic,
+            tunStack = currentSettings.tunStack,
+            debugLogging = currentSettings.debugLoggingEnabled,
+            keepLegacyRealityFingerprint = currentSettings.keepLegacyRealityFingerprint,
+            realityRecordFragment = true,
+          )
+          if (!fragmentConfig.isNullOrBlank()) {
+            TunnelStateHolder.addLog(
+              "REALITY рукопожатие прервалось на $serverLabel — повтор с record_fragment=true…",
+              LogLevel.WARN,
+              source = LogSource.APP,
+              attemptId = generation,
+            )
+            startSingBoxTunnelInternal(
+              configJson = fragmentConfig,
+              serverLabel = serverLabel,
+              mixedPort = mixedPort,
+              serverId = serverId,
+              hopAttempt = hopAttempt,
+              hopMax = hopMax,
+              generation = generation,
+              isReconnect = true,
+              usedRecordFragmentRetry = true,
+            )
+            return
+          }
+        }
+      }
+      recordNodeFailure(serverId)
       TunnelStateHolder.addLog(
         "Сбой 204 на $serverLabel [$hopAttempt/$hopMax]: $rawCause — переключение…",
         LogLevel.WARN,
@@ -992,6 +1044,8 @@ class TapTunnelVpnService : VpnService() {
         bypassRuTraffic = currentSplitSettings.bypassRuTraffic,
         tunStack = currentSettings.tunStack,
         debugLogging = currentSettings.debugLoggingEnabled,
+        keepLegacyRealityFingerprint = currentSettings.keepLegacyRealityFingerprint,
+        realityRecordFragment = currentSettings.realityRecordFragment,
       )
       if (configJson.isNullOrBlank()) {
         TunnelStateHolder.recordSessionFailedServer(candidate)

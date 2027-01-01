@@ -15,6 +15,7 @@ import com.example.servers.data.ServerHealthChecker
 import com.example.servers.data.ServerRepository
 import com.example.servers.data.SpeedTestManager
 import com.example.servers.data.SubscriptionPrefs
+import com.example.servers.model.FeedCategory
 import com.example.servers.model.HealthCheckProgress
 import com.example.servers.model.ServerListUiState
 import com.example.servers.model.ServerVerifyState
@@ -32,6 +33,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -553,6 +555,8 @@ class ServerModuleTest {
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/aviamastersgh/vpn-free-russia@main/verified_configs.txt"))
     assertTrue(allUrls.contains("https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/verified_configs.txt"))
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/aviamastersgh/vpn-free-russia@main/all_configs.txt"))
+    assertTrue(allUrls.contains("https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/ru_configs.txt"))
+    assertTrue(allUrls.contains("https://raw.githack.com/aviamastersgh/vpn-free-russia/main/ru_configs.txt"))
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/luxxuria/harvester@main/speed_tested.txt"))
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/luxxuria/harvester@main/ping_tested.txt"))
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/luxxuria/harvester@main/non_ru.txt"))
@@ -562,7 +566,24 @@ class ServerModuleTest {
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/Subzio/subzio@main/WHITE_LIST_PROXY_COLLECTION.txt"))
     assertTrue(allUrls.contains("https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/BLACK_VLESS_RUS_mobile.txt"))
     assertTrue(allUrls.contains("https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/BLACK_VLESS_RUS_mobile.txt"))
-    assertEquals(10, ServerRepository.defaultFeeds.size)
+    assertTrue(allUrls.contains("https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile.txt"))
+    assertTrue(allUrls.contains("https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_SS%2BAll_RUS.txt"))
+    assertTrue(allUrls.contains("https://raw.githubusercontent.com/Au1rxx/free-vpn-subscriptions/main/output/v2ray-base64.txt"))
+    assertTrue(allUrls.contains("https://github.com/Au1rxx/free-vpn-subscriptions/raw/main/output/v2ray-base64.txt"))
+    assertTrue(allUrls.contains("https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/hysteria2.txt"))
+    assertTrue(allUrls.contains("https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/vless.txt"))
+    assertTrue(allUrls.contains("https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/trojan.txt"))
+    assertEquals(17, ServerRepository.defaultFeeds.size)
+    assertEquals(2, ServerRepository.optionalFeeds.size)
+    assertTrue(ServerRepository.optionalFeeds.all { !it.enabledByDefault })
+    assertTrue(
+      ServerRepository.optionalFeeds.flatMap { it.urls }.containsAll(
+        listOf(
+          "https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/v2ray/all_sub.txt",
+          "https://raw.githubusercontent.com/kort0881/vpn-vless-configs-russia/main/githubmirror/clean/vless.txt",
+        ),
+      ),
+    )
     ServerRepository.defaultFeeds.forEach { feed ->
       assertTrue(
         "Expected raw.githubusercontent.com first for ${feed.id}, got ${feed.urls.firstOrNull()}",
@@ -731,27 +752,65 @@ class ServerModuleTest {
   }
 
   @Test
-  fun configParser_extractsTiagorrgJsonAndRejectsXhttpAndSplitHttp() {
+  fun configParser_extractsTiagorrgJsonParsesXhttpAndGuardsSingBoxCore() {
     val jsonKeysPayload = """
       {
         "updated_at": "2026-01-01T00:00:00Z",
         "keys": [
           "vless://22222222-2222-2222-2222-222222222222@good-reality.example.net:443?security=reality&sni=www.microsoft.com&pbk=pubKey123&type=tcp#%F0%9F%87%A9%F0%9F%87%AA%20GoodTcp",
           "vless://22222222-2222-2222-2222-222222222222@good-upgrade.example.net:443?security=tls&sni=good-upgrade.example.net&type=httpupgrade&path=%2Fup#%F0%9F%87%B3%F0%9F%87%B1%20GoodUpgrade",
-          "vless://22222222-2222-2222-2222-222222222222@bad-xhttp.example.net:443?security=reality&sni=www.microsoft.com&pbk=pubKey123&type=xhttp#BadXhttp",
-          "vless://22222222-2222-2222-2222-222222222222@bad-split.example.net:443?security=tls&sni=bad-split.example.net&type=splithttp#BadSplitHttp",
+          "vless://22222222-2222-2222-2222-222222222222@parsed-xhttp.example.net:443?security=reality&sni=cdn.example.net&pbk=pubKey123&sid=a1b2&fp=chrome&alpn=h2&mode=packet-up&host=x.cdn.net&path=%2Fxhttp&extra=%7B%22scMaxEachPostBytes%22%3A1000000%7D&type=xhttp#%F0%9F%87%AB%F0%9F%87%AE%20ParsedXhttp",
+          "trojan://pass123@parsed-split.example.net:443?security=tls&sni=parsed-split.example.net&type=splithttp&mode=stream-one&host=split.example.net&path=%2Fsplit#%F0%9F%87%B8%F0%9F%87%AA%20ParsedSplitHttp",
           "vless://22222222-2222-2222-2222-222222222222@bad-kcp.example.net:443?security=none&type=kcp#BadKcp"
         ]
       }
     """.trimIndent()
 
     val parsed = ConfigParser.parseSubscription(jsonKeysPayload, sourceLabel = "Tiagorrg")
-    assertEquals(2, parsed.size)
+    assertEquals(4, parsed.size)
     assertTrue(parsed.any { it.host == "good-reality.example.net" && it.transport == "tcp" })
     val upgradeNode = parsed.first { it.host == "good-upgrade.example.net" }
     assertEquals("httpupgrade", upgradeNode.transport)
-    assertTrue(parsed.none { it.host == "bad-xhttp.example.net" })
-    assertTrue(parsed.none { it.host == "bad-split.example.net" })
+
+    val xhttpNode = parsed.first { it.host == "parsed-xhttp.example.net" }
+    assertTrue(xhttpNode.isXhttp)
+    assertEquals("xhttp", xhttpNode.transport)
+    assertEquals("packet-up", xhttpNode.params["mode"])
+    assertEquals("x.cdn.net", xhttpNode.params["host"])
+    assertEquals("/xhttp", xhttpNode.params["path"])
+    assertEquals("h2", xhttpNode.params["alpn"])
+    assertEquals("chrome", xhttpNode.params["fp"])
+    assertEquals("cdn.example.net", xhttpNode.params["sni"])
+    assertEquals("pubKey123", xhttpNode.params["pbk"])
+    assertEquals("a1b2", xhttpNode.params["sid"])
+    assertEquals("{\"scMaxEachPostBytes\":1000000}", xhttpNode.params["extra"])
+    assertTrue(xhttpNode.protocolBadge.contains("XHTTP"))
+
+    val splitNode = parsed.first { it.host == "parsed-split.example.net" }
+    assertTrue(splitNode.isXhttp)
+    assertEquals("splithttp", splitNode.transport)
+    assertEquals("stream-one", splitNode.params["mode"])
+
+    // With IS_SING_BOX_LX = true (sing-box-lx 1.14.12-lx.65), xhttp/splithttp build strict xhttp transport configs
+    assertTrue(SingBoxConfigBuilder.supportsXhttp)
+    assertTrue(SingBoxConfigBuilder.isConfigSupported(xhttpNode))
+    assertTrue(SingBoxConfigBuilder.isConfigSupported(splitNode))
+
+    val xhttpConfig = Json.parseToJsonElement(SingBoxConfigBuilder.buildConfigJson(xhttpNode)!!).jsonObject
+    val xhttpTransport = xhttpConfig["outbounds"]!!.jsonArray.first().jsonObject["transport"]!!.jsonObject
+    assertEquals("xhttp", xhttpTransport["type"]?.jsonPrimitive?.content)
+    assertEquals("packet-up", xhttpTransport["mode"]?.jsonPrimitive?.content)
+    assertEquals("x.cdn.net", xhttpTransport["host"]?.jsonPrimitive?.content)
+    assertEquals("/xhttp", xhttpTransport["path"]?.jsonPrimitive?.content)
+    assertEquals("1000000", xhttpTransport["sc_max_each_post_bytes"]?.jsonPrimitive?.content)
+
+    val splitConfig = Json.parseToJsonElement(SingBoxConfigBuilder.buildSpeedTestConfigJson(splitNode, 18099)!!).jsonObject
+    val splitTransport = splitConfig["outbounds"]!!.jsonArray.first().jsonObject["transport"]!!.jsonObject
+    assertEquals("xhttp", splitTransport["type"]?.jsonPrimitive?.content)
+    assertEquals("stream-one", splitTransport["mode"]?.jsonPrimitive?.content)
+    assertEquals("split.example.net", splitTransport["host"]?.jsonPrimitive?.content)
+    assertEquals("/split", splitTransport["path"]?.jsonPrimitive?.content)
+
     assertTrue(parsed.none { it.host == "bad-kcp.example.net" })
 
     val upgradeJson = Json.parseToJsonElement(SingBoxConfigBuilder.buildSpeedTestConfigJson(upgradeNode, 18099)!!).jsonObject
@@ -1422,5 +1481,195 @@ class ServerModuleTest {
     val uiState = ServerListUiState(allCheckedServers = servers)
     assertEquals(setOf("DE", "JP", "NL"), uiState.primaryRegionGroups.map { it.countryCode }.toSet())
     assertEquals(exotic.toSet(), uiState.otherRegionGroups.map { it.countryCode }.toSet())
+  }
+
+  @Test
+  fun au1rxxBase64AndMatinGhanbari_decodeCleanlyWithUrlSafePaddingAndComments() {
+    val subscriptionBody = listOf(
+      "# Au1rxx verified subscription",
+      "vless://11111111-1111-1111-1111-111111111111@de-au1rxx.example.net:443?security=reality&sni=www.microsoft.com&pbk=pubKey#%F0%9F%87%A9%F0%9F%87%AA%20DE%2BAu1rxx",
+      "hy2://pw123@nl-matin.example.net:443?sni=nl-matin.example.net#%F0%9F%87%B3%F0%9F%87%B1%20NL%20Hy2",
+      "trojan://trPass@fi-matin.example.net:443?security=tls&sni=fi-matin.example.net#%F0%9F%87%AB%F0%9F%87%AE%20FI%20Trojan",
+    ).joinToString("\n")
+    // URL-safe base64 without '=' padding + leading comment + line wrapping
+    val urlSafeNoPad = Base64.getUrlEncoder()
+      .withoutPadding()
+      .encodeToString(subscriptionBody.toByteArray(Charsets.UTF_8))
+      .chunked(64)
+      .joinToString("\n")
+    val wrappedSubscription = "#profile-title: Au1rxx\n#profile-update-interval: 6\n\n$urlSafeNoPad"
+
+    val parsed = ConfigParser.parseSubscription(
+      rawContent = wrappedSubscription,
+      sourceLabel = "Au1rxx Verified (Base64)",
+    )
+    assertEquals(3, parsed.size)
+    assertEquals("DE+Au1rxx", parsed[0].name.removePrefix("🇩🇪 ").trim())
+    assertEquals(VpnProtocol.HYSTERIA2, parsed[1].protocol)
+    assertEquals(VpnProtocol.TROJAN, parsed[2].protocol)
+
+    // VMess XHTTP preserves host, path, mode, pbk, sid, alpn, fp, extra
+    val vmessXhttpJson = """
+      {"v":"2","ps":"🇯🇵 JP XHTTP","add":"jp-xhttp.example.net","port":"443","id":"22222222-2222-2222-2222-222222222222","aid":"0","net":"xhttp","mode":"auto","host":"cdn.jp.net","path":"/xh","tls":"tls","sni":"jp-xhttp.example.net","alpn":"h2","fp":"firefox"}
+    """.trimIndent()
+    val parsedVmess = ConfigParser.parseSubscription("vmess://${b64(vmessXhttpJson)}", sourceLabel = "MatinGhanbari VLESS")
+    assertEquals(1, parsedVmess.size)
+    assertTrue(parsedVmess[0].isXhttp)
+    assertEquals("auto", parsedVmess[0].params["mode"])
+    assertEquals("cdn.jp.net", parsedVmess[0].params["host"])
+    assertEquals("/xh", parsedVmess[0].params["path"])
+    assertEquals("h2", parsedVmess[0].params["alpn"])
+    assertEquals("firefox", parsedVmess[0].params["fp"])
+    assertTrue(parsedVmess[0].protocolBadge.contains("XHTTP"))
+
+    // Whitelist nodes are NOT flagged as suspiciously low ping (<18ms), carry WL badge,
+    // and AutoFastest still picks confirmed verified foreign nodes ahead of whitelist nodes.
+    val wlParsed = ConfigParser.parseSubscription(
+      "vless://33333333-3333-3333-3333-333333333333@wl-edge.example.net:443?security=reality&sni=yandex.ru&pbk=pubKey#%F0%9F%87%A9%F0%9F%87%AA%20WL%20Node",
+      sourceLabel = "Igareck White Lists Mobile",
+      isWhitelistSource = true,
+    ).single().copy(isAvailable = true, pingMs = 8L, verifyState = ServerVerifyState.VERIFIED, verifiedPingMs = 9L)
+    assertTrue(wlParsed.isWhitelistSource)
+    assertFalse(wlParsed.isSuspiciousLowPing)
+    assertTrue(wlParsed.protocolBadge.contains("WL"))
+
+    val foreignVerified = parsed[0].copy(
+      isAvailable = true,
+      pingMs = 65L,
+      verifyState = ServerVerifyState.VERIFIED,
+      verifiedPingMs = 95L,
+    )
+    val autoPick = AutoHopSelector.pickNextCandidate(
+      servers = listOf(wlParsed, foreignVerified),
+      strictCountryCode = null,
+      excludedIds = emptySet(),
+      isAutoFastest = true,
+    )
+    assertEquals("de-au1rxx.example.net", autoPick?.host)
+
+    // Verify source priority order and deferred XHTTP analytics tracking
+    val repo = ServerRepository()
+    val aviaVerified = foreignVerified.copy(sourceLabel = "AviaMastersGH Verified")
+    val luxSpeed = foreignVerified.copy(sourceLabel = "Luxxuria Speed Tested")
+    val matinHy2 = parsed[1].copy(sourceLabel = "MatinGhanbari Hysteria2")
+    val matinTrojan = parsed[2].copy(sourceLabel = "MatinGhanbari Trojan")
+    val igareckGeneral = foreignVerified.copy(sourceLabel = "Igareck SS+All RUS")
+    assertEquals(0, repo.feedPriorityRank(foreignVerified))
+    assertTrue(repo.feedPriorityRank(foreignVerified) < repo.feedPriorityRank(aviaVerified))
+    assertTrue(repo.feedPriorityRank(aviaVerified) < repo.feedPriorityRank(luxSpeed))
+    assertTrue(repo.feedPriorityRank(luxSpeed) < repo.feedPriorityRank(matinHy2))
+    assertTrue(repo.feedPriorityRank(matinHy2) < repo.feedPriorityRank(matinTrojan))
+    assertTrue(repo.feedPriorityRank(matinTrojan) < repo.feedPriorityRank(wlParsed))
+    assertTrue(repo.feedPriorityRank(wlParsed) < repo.feedPriorityRank(igareckGeneral))
+
+    val analytics = ServerRepository.updateSourceAnalytics(
+      previous = emptyMap(),
+      outcomes = listOf(
+        FeedFetchOutcome(
+          feedId = "matin_vless",
+          label = "MatinGhanbari VLESS",
+          servers = listOf(foreignVerified),
+          error = null,
+          resolvedUrl = "https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/vless.txt",
+          mirrorUsed = "raw",
+          categoryTag = FeedCategory.GENERAL.tag,
+          deferredXhttpCount = 14,
+        ),
+      ),
+      nowMillis = 1_750_000_000_000L,
+    )
+    val matinEntry = analytics["matin_vless"]!!
+    assertEquals(14, matinEntry.deferredXhttpCount)
+    assertEquals("general", matinEntry.categoryTag)
+    val uiState = ServerListUiState(sourceAnalytics = analytics.values.toList())
+    assertEquals(14, uiState.deferredXhttpTotal)
+  }
+
+  @Test
+  fun singBoxLx_xhttpExtraFieldsAlpnRealityMlkemFingerprintAndRecordFragment() {
+    val fullExtra = """
+      {
+        "headers": {"User-Agent": "CustomUA/1.0", "X-Test": "ok"},
+        "noGRPCHeader": true,
+        "xPaddingBytes": "100-1000",
+        "scMaxEachPostBytes": 1000000,
+        "scMinPostsIntervalMs": "30-50",
+        "xmux": {
+          "maxConcurrency": "16-32",
+          "hMaxReusableSecs": "1800-3000",
+          "hKeepAlivePeriod": 45
+        },
+        "downloadSettings": {"address": "ignored.example.net", "port": 443}
+      }
+    """.trimIndent().replace("\n", "")
+    val encodedExtra = java.net.URLEncoder.encode(fullExtra, "UTF-8").replace("+", "%20")
+    val xhttpTlsH3 = ConfigParser.parseSubscription(
+      "vless://22222222-2222-2222-2222-222222222222@xhttp-h3.example.net:443?security=tls&sni=xhttp-h3.example.net&alpn=h3%2Chttp%2F1.1&fp=edge&type=xhttp&host=edge.cdn.net&path=%2Fapi&extra=$encodedExtra#%F0%9F%87%A9%F0%9F%87%AA%20XHTTP%20H3",
+    ).single()
+
+    val xhttpRoot = Json.parseToJsonElement(SingBoxConfigBuilder.buildConfigJson(xhttpTlsH3)!!).jsonObject
+    val xhttpOutbound = xhttpRoot["outbounds"]!!.jsonArray.first().jsonObject
+    val xhttpTransport = xhttpOutbound["transport"]!!.jsonObject
+    assertEquals("xhttp", xhttpTransport["type"]?.jsonPrimitive?.content)
+    assertEquals("auto", xhttpTransport["mode"]?.jsonPrimitive?.content)
+    assertEquals("edge.cdn.net", xhttpTransport["host"]?.jsonPrimitive?.content)
+    assertEquals("/api", xhttpTransport["path"]?.jsonPrimitive?.content)
+    assertEquals("true", xhttpTransport["no_grpc_header"]?.jsonPrimitive?.content)
+    assertEquals("100-1000", xhttpTransport["x_padding_bytes"]?.jsonPrimitive?.content)
+    assertEquals("1000000", xhttpTransport["sc_max_each_post_bytes"]?.jsonPrimitive?.content)
+    assertEquals("30-50", xhttpTransport["sc_min_posts_interval_ms"]?.jsonPrimitive?.content)
+    assertEquals("CustomUA/1.0", xhttpTransport["headers"]!!.jsonObject["User-Agent"]?.jsonPrimitive?.content)
+    assertFalse("downloadSettings" in xhttpTransport)
+    assertFalse("download_settings" in xhttpTransport)
+
+    val xmux = xhttpTransport["xmux"]!!.jsonObject
+    assertEquals("16-32", xmux["max_concurrency"]?.jsonPrimitive?.content)
+    assertEquals("1800-3000", xmux["h_max_reusable_secs"]?.jsonPrimitive?.content)
+    assertEquals("45", xmux["h_keep_alive_period"]?.jsonPrimitive?.content)
+
+    val tlsH3 = xhttpOutbound["tls"]!!.jsonObject
+    val alpnArray = tlsH3["alpn"]!!.jsonArray.map { it.jsonPrimitive.content }
+    assertEquals(listOf("h3", "http/1.1"), alpnArray)
+    // Non-REALITY TLS keeps requested uTLS fp & never sets record_fragment for REALITY setting
+    assertEquals("edge", tlsH3["utls"]!!.jsonObject["fingerprint"]?.jsonPrimitive?.content)
+    assertFalse("record_fragment" in tlsH3)
+
+    // Zero sc_max_each_post_bytes must be dropped so sing-box-lx never panics
+    val zeroRangeExtra = java.net.URLEncoder.encode("""{"scMaxEachPostBytes":"0-0"}""", "UTF-8")
+    val zeroXhttp = ConfigParser.parseSubscription(
+      "vless://22222222-2222-2222-2222-222222222222@zero-xhttp.example.net:443?security=tls&sni=zero-xhttp.example.net&type=xhttp&extra=$zeroRangeExtra#%F0%9F%87%AB%F0%9F%87%AE%20Zero",
+    ).single()
+    val zeroTransport = Json.parseToJsonElement(SingBoxConfigBuilder.buildSpeedTestConfigJson(zeroXhttp, 18080)!!)
+      .jsonObject["outbounds"]!!.jsonArray.first().jsonObject["transport"]!!.jsonObject
+    assertFalse("sc_max_each_post_bytes" in zeroTransport)
+
+    // REALITY uTLS MLKEM768 fix: edge/ios/android/360/qq/empty map to "chrome" unless legacy enabled
+    listOf("edge", "ios", "android", "360", "qq", "").forEach { badFp ->
+      val fpParam = if (badFp.isNotEmpty()) "&fp=$badFp" else ""
+      val node = ConfigParser.parseSubscription(
+        "vless://22222222-2222-2222-2222-222222222222@r.example.net:443?security=reality&sni=www.apple.com&pbk=pubKey$fpParam&type=tcp#%F0%9F%87%A9%F0%9F%87%AA%20R",
+      ).single()
+      val tlsDefault = Json.parseToJsonElement(SingBoxConfigBuilder.buildConfigJson(node)!!)
+        .jsonObject["outbounds"]!!.jsonArray.first().jsonObject["tls"]!!.jsonObject
+      assertEquals("chrome", tlsDefault["utls"]!!.jsonObject["fingerprint"]?.jsonPrimitive?.content)
+      assertFalse("record_fragment" in tlsDefault)
+
+      val tlsFragmented = Json.parseToJsonElement(
+        SingBoxConfigBuilder.buildConfigJson(node, realityRecordFragment = true)!!,
+      ).jsonObject["outbounds"]!!.jsonArray.first().jsonObject["tls"]!!.jsonObject
+      assertEquals("true", tlsFragmented["record_fragment"]?.jsonPrimitive?.content)
+    }
+
+    // Firefox stays firefox, and legacy opt-in preserves ios
+    val iosNode = ConfigParser.parseSubscription(
+      "vless://22222222-2222-2222-2222-222222222222@r-ios.example.net:443?security=reality&sni=www.apple.com&pbk=pubKey&fp=ios&type=tcp#%F0%9F%87%A9%F0%9F%87%AA%20R",
+    ).single()
+    val iosLegacyTls = Json.parseToJsonElement(
+      SingBoxConfigBuilder.buildConfigJson(iosNode, keepLegacyRealityFingerprint = true)!!,
+    ).jsonObject["outbounds"]!!.jsonArray.first().jsonObject["tls"]!!.jsonObject
+    assertEquals("ios", iosLegacyTls["utls"]!!.jsonObject["fingerprint"]?.jsonPrimitive?.content)
+
+    assertTrue(com.example.vpn.TapTunnelVpnService.isRealityHandshakeDrop("SOCKS server general failure | tls: EOF"))
+    assertFalse(com.example.vpn.TapTunnelVpnService.isRealityHandshakeDrop("SocketTimeoutException: connect timed out"))
   }
 }

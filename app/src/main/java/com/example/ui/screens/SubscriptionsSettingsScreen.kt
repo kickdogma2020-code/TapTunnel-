@@ -39,6 +39,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -55,6 +56,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.servers.data.ServerRepository
+import com.example.servers.model.FeedCategory
 import com.example.servers.model.RefreshIntervalOption
 import com.example.servers.model.SourceAnalyticsEntry
 import com.example.ui.theme.CoralAlert
@@ -83,6 +85,8 @@ fun SubscriptionsSettingsScreen(
   refreshInterval: RefreshIntervalOption = RefreshIntervalOption.SIX_HOURS,
   sourceAnalytics: List<SourceAnalyticsEntry> = emptyList(),
   onSelectRefreshInterval: (RefreshIntervalOption) -> Unit = {},
+  enabledOptionalFeedIds: Set<String> = emptySet(),
+  onToggleOptionalFeed: (String, Boolean) -> Unit = { _, _ -> },
 ) {
   val context = LocalContext.current
   var newSubUrl by remember { mutableStateOf("") }
@@ -267,8 +271,15 @@ fun SubscriptionsSettingsScreen(
       val analyticsItems = remember(sourceAnalytics) {
         if (sourceAnalytics.isNotEmpty()) sourceAnalytics
         else ServerRepository.defaultFeeds.map { feed ->
-          SourceAnalyticsEntry(feedId = feed.id, label = feed.label)
+          SourceAnalyticsEntry(
+            feedId = feed.id,
+            label = feed.label,
+            categoryTag = feed.category.tag,
+          )
         }
+      }
+      val deferredXhttpTotal = remember(analyticsItems) {
+        analyticsItems.sumOf { it.deferredXhttpCount }
       }
       val timeFormatter = remember { SimpleDateFormat("dd.MM HH:mm", Locale.getDefault()) }
       Card(
@@ -287,10 +298,18 @@ fun SubscriptionsSettingsScreen(
             color = MaterialTheme.colorScheme.onSurface,
           )
           Text(
-            text = "Зеркало, число ключей, время обновления и статистика проверок узлов (✓ успешных / ✕ сбоев).",
+            text = "Зеркало, категория, число ключей, время обновления и статистика проверок узлов (✓ успешных / ✕ сбоев).",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
+          if (deferredXhttpTotal > 0) {
+            Text(
+              text = "Отложено до перехода на sing-box-lx: $deferredXhttpTotal шт. (xhttp / splithttp)",
+              style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+              color = ElectricCyan,
+              modifier = Modifier.testTag("deferred_xhttp_summary"),
+            )
+          }
           analyticsItems.forEachIndexed { idx, entry ->
             if (idx > 0) {
               HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.22f))
@@ -298,14 +317,14 @@ fun SubscriptionsSettingsScreen(
             val mirrorLabel = entry.lastMirror.ifBlank { "—" }
             val mirrorColor = when (mirrorLabel) {
               "raw" -> EmeraldSignal
-              "jsDelivr" -> ElectricCyan
-              "gitlab" -> ElectricCyan
+              "jsDelivr", "githack", "gitlab", "github" -> ElectricCyan
               "ошибка" -> CoralAlert
               else -> MaterialTheme.colorScheme.onSurfaceVariant
             }
             val updatedText = entry.lastSuccessMillis?.let { ts ->
               timeFormatter.format(Date(ts))
             } ?: "не обновлялся"
+            val categoryLabel = FeedCategory.entries.firstOrNull { it.tag == entry.categoryTag }?.labelRu
             Row(
               modifier = Modifier
                 .fillMaxWidth()
@@ -322,12 +341,26 @@ fun SubscriptionsSettingsScreen(
                   overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                  text = "${entry.lastKeyCount} ключей • $updatedText",
+                  text = buildString {
+                    append("${entry.lastKeyCount} ключей • $updatedText")
+                    if (!categoryLabel.isNullOrBlank()) {
+                      append(" • $categoryLabel")
+                    }
+                  },
                   style = MaterialTheme.typography.labelSmall,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
-                  maxLines = 1,
+                  maxLines = 2,
                   overflow = TextOverflow.Ellipsis,
                 )
+                if (entry.deferredXhttpCount > 0) {
+                  Text(
+                    text = "отложено до перехода на sing-box-lx: ${entry.deferredXhttpCount} шт.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = ElectricCyan,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                }
               }
               Column(horizontalAlignment = Alignment.End) {
                 Surface(
@@ -352,6 +385,60 @@ fun SubscriptionsSettingsScreen(
                   softWrap = false,
                 )
               }
+            }
+          }
+        }
+      }
+
+      Card(
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+        modifier = Modifier.testTag("optional_feeds_card"),
+      ) {
+        Column(
+          modifier = Modifier.padding(16.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Text(
+            text = "Дополнительные списки",
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+          )
+          Text(
+            text = "Крупные зеркала выключены по умолчанию, чтобы не замедлять парсинг. Включите при нехватке узлов и нажмите «Обновить списки».",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          ServerRepository.optionalFeeds.forEachIndexed { idx, feed ->
+            if (idx > 0) {
+              HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.22f))
+            }
+            val isEnabled = feed.id in enabledOptionalFeedIds
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 4.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+              Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                Text(
+                  text = feed.label,
+                  style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                  color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                  text = feed.category.labelRu,
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+              Switch(
+                checked = isEnabled,
+                onCheckedChange = { onToggleOptionalFeed(feed.id, it) },
+                modifier = Modifier.testTag("optional_feed_${feed.id}"),
+              )
             }
           }
         }

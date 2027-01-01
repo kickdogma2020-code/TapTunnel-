@@ -61,6 +61,7 @@ data class VpnServer(
   val sourceLabel: String = "",
   val resolvedCountryCode: String? = null,
   val resolvedExitIp: String? = null,
+  val isWhitelistSource: Boolean = false,
 ) {
   companion object {
     const val MIN_FAST_SPEED_KBPS = 80L
@@ -102,10 +103,14 @@ data class VpnServer(
     get() = sourceLabel == "Вручную"
 
   val isSuspiciousLowPing: Boolean
-    get() = !isManualSource && pingMs != null && pingMs < 18L
+    get() = !isManualSource && !isWhitelistSource && pingMs != null && pingMs < 18L
 
   val isConfirmedRuExit: Boolean
     get() = resolvedCountryCode.equals("RU", ignoreCase = true)
+
+  val isXhttp: Boolean
+    get() = transport.equals("xhttp", ignoreCase = true) ||
+      transport.equals("splithttp", ignoreCase = true)
 
   val effectiveCountryCode: String
     get() = resolvedCountryCode?.trim()?.uppercase()?.takeIf { it.length == 2 }
@@ -123,6 +128,9 @@ data class VpnServer(
     get() = buildString {
       append(protocol.shortTag)
       when {
+        isXhttp && isReality -> append(" • XHTTP • REALITY")
+        isXhttp && security.equals("tls", ignoreCase = true) -> append(" • XHTTP • TLS")
+        isXhttp -> append(" • XHTTP")
         isReality -> append(" • REALITY")
         security.equals("tls", ignoreCase = true) && transport.isNotBlank() && !transport.equals("tcp", ignoreCase = true) -> {
           append(" • ${transport.uppercase()} • TLS")
@@ -131,6 +139,9 @@ data class VpnServer(
         transport.isNotBlank() && !transport.equals("tcp", ignoreCase = true) && !transport.equals("udp", ignoreCase = true) -> {
           append(" • ${transport.uppercase()}")
         }
+      }
+      if (isWhitelistSource) {
+        append(" • WL")
       }
     }
 
@@ -146,10 +157,23 @@ data class VpnServer(
   }
 }
 
+enum class FeedCategory(
+  val tag: String,
+  val labelRu: String,
+) {
+  VERIFIED_GLOBAL("verified_global", "Проверенные зарубежные"),
+  BYPASS_BLACKLIST("bypass", "Обход ЧС"),
+  WHITELIST("whitelist", "Белые списки РФ"),
+  GENERAL("general", "Зарубежные списки"),
+  CUSTOM("custom", "Свои URL"),
+}
+
 data class SubscriptionFeed(
   val id: String,
   val label: String,
   val urls: List<String>,
+  val category: FeedCategory = FeedCategory.GENERAL,
+  val enabledByDefault: Boolean = true,
   val isOpenVpnCsv: Boolean = false,
   val isCustom: Boolean = false,
 )
@@ -192,6 +216,8 @@ data class SourceAnalyticsEntry(
   val lastError: String? = null,
   val verifySuccessCount: Int = 0,
   val verifyFailureCount: Int = 0,
+  val categoryTag: String = "",
+  val deferredXhttpCount: Int = 0,
 )
 
 data class HealthCheckProgress(
@@ -260,13 +286,18 @@ data class ServerListUiState(
   val refreshInterval: RefreshIntervalOption = RefreshIntervalOption.SIX_HOURS,
   val sourceAnalytics: List<SourceAnalyticsEntry> = emptyList(),
   val cachedCountryWinners: Map<String, CountryWinnerCacheEntry> = emptyMap(),
+  val enabledOptionalFeedIds: Set<String> = emptySet(),
 ) {
+  val deferredXhttpTotal: Int
+    get() = sourceAnalytics.sumOf { it.deferredXhttpCount }
+
   val visibleServers: List<VpnServer>
     get() {
       val query = searchQuery.trim().lowercase()
       return allCheckedServers
         .asSequence()
         .filter { !it.isRuRelay && !it.effectiveCountryCode.equals("RU", ignoreCase = true) }
+        .filter { !it.isXhttp || com.example.servers.vpn.SingBoxConfigBuilder.supportsXhttp }
         .filter {
           it.isAvailable == true && (
             it.pingMs != null ||

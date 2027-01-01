@@ -150,6 +150,8 @@ object ConnectionController {
               attemptId = attemptId,
               dnsServer = settings.dnsServer,
               debugLogging = settings.debugLoggingEnabled,
+              keepLegacyRealityFingerprint = settings.keepLegacyRealityFingerprint,
+              realityRecordFragment = settings.realityRecordFragment,
               batchSize = eligibleCachedWinners.size.coerceIn(1, FastNodeProber.DEFAULT_BATCH_SIZE),
               probeTimeoutMs = FastNodeProber.DEFAULT_PROBE_TIMEOUT_MS,
               geoTimeoutMs = FastNodeProber.DEFAULT_GEO_TIMEOUT_MS,
@@ -216,6 +218,8 @@ object ConnectionController {
               attemptId = attemptId,
               dnsServer = settings.dnsServer,
               debugLogging = settings.debugLoggingEnabled,
+              keepLegacyRealityFingerprint = settings.keepLegacyRealityFingerprint,
+              realityRecordFragment = settings.realityRecordFragment,
               batchSize = FastNodeProber.DEFAULT_BATCH_SIZE,
               probeTimeoutMs = FastNodeProber.DEFAULT_PROBE_TIMEOUT_MS,
               geoTimeoutMs = FastNodeProber.DEFAULT_GEO_TIMEOUT_MS,
@@ -452,6 +456,8 @@ object ConnectionController {
       bypassRuTraffic = bypassRuTraffic,
       tunStack = settings.tunStack,
       debugLogging = settings.debugLoggingEnabled,
+      keepLegacyRealityFingerprint = settings.keepLegacyRealityFingerprint,
+      realityRecordFragment = settings.realityRecordFragment,
     )
     if (configJson.isNullOrBlank()) {
       val msg = "Сервер ${server.name} (${server.protocol.displayName}) не поддерживается sing-box."
@@ -538,7 +544,9 @@ object ConnectionController {
     return pool.sortedWith(
       compareBy<VpnServer> { cooldown.sortPenalty(it.uniqueConnectionKey) }
         .thenBy { if (isAutoFastest && it.isConfirmedRuExit) 1 else 0 }
+        .thenByDescending { it.verifyState == com.example.servers.model.ServerVerifyState.VERIFIED && !it.isWhitelistSource }
         .thenByDescending { it.verifyState == com.example.servers.model.ServerVerifyState.VERIFIED }
+        .thenBy { if (isAutoFastest && it.isWhitelistSource) 1 else 0 }
         .thenBy { it.isSlowSpeed }
         .thenBy { if (isAutoFastest && !AutoHopSelector.isAutoFastestPreferredProtocol(it)) 1 else 0 }
         .thenBy { if (it.isSuspiciousLowPing) 1 else 0 }

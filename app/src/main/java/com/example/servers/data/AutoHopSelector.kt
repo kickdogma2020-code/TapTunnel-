@@ -88,7 +88,9 @@ object AutoHopSelector {
 
     val comparator = compareBy<VpnServer> { cooldownPenalty(it) }
       .thenBy { isAutoFastest && it.isConfirmedRuExit }
+      .thenByDescending { it.verifyState == ServerVerifyState.VERIFIED && !it.isConfirmedRuExit && !it.isWhitelistSource }
       .thenByDescending { it.verifyState == ServerVerifyState.VERIFIED && !it.isConfirmedRuExit }
+      .thenBy { isAutoFastest && it.isWhitelistSource }
       .thenBy { it.isSlowSpeed }
       .thenBy { it.isSuspiciousLowPing }
       .thenByDescending { it.isReality }

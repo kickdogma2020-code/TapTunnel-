@@ -76,6 +76,8 @@ fun ConnectionSettingsScreen(
   var tunStack by remember(settings) { mutableStateOf(settings.tunStack) }
   var splitBypassSelf by remember(settings) { mutableStateOf(settings.splitTunnelBypassSelf) }
   var debugLogging by remember(settings) { mutableStateOf(settings.debugLoggingEnabled) }
+  var keepLegacyRealityFp by remember(settings) { mutableStateOf(settings.keepLegacyRealityFingerprint) }
+  var realityRecordFragment by remember(settings) { mutableStateOf(settings.realityRecordFragment) }
   var mtuText by remember(settings) { mutableStateOf(settings.mtu.toString()) }
   var dnsServer by remember(settings) { mutableStateOf(settings.dnsServer) }
 
@@ -84,6 +86,8 @@ fun ConnectionSettingsScreen(
     tunStack = settings.tunStack
     splitBypassSelf = settings.splitTunnelBypassSelf
     debugLogging = settings.debugLoggingEnabled
+    keepLegacyRealityFp = settings.keepLegacyRealityFingerprint
+    realityRecordFragment = settings.realityRecordFragment
     mtuText = settings.mtu.toString()
     dnsServer = settings.dnsServer
   }
@@ -284,6 +288,54 @@ fun ConnectionSettingsScreen(
             )
           }
 
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+              Text(
+                text = "Фрагментация REALITY (record_fragment)",
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              Text(
+                text = "Разбивает TLS ClientHello на фрагменты для обхода DPI при X25519MLKEM768",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Switch(
+              checked = realityRecordFragment,
+              onCheckedChange = { realityRecordFragment = it },
+              modifier = Modifier.testTag("reality_record_fragment_switch"),
+            )
+          }
+
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+              Text(
+                text = "Старые отпечатки uTLS для REALITY",
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              Text(
+                text = "По умолчанию edge/ios/android/360/qq меняются на chrome (MLKEM768); включите только для старых серверов",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Switch(
+              checked = keepLegacyRealityFp,
+              onCheckedChange = { keepLegacyRealityFp = it },
+              modifier = Modifier.testTag("legacy_reality_fp_switch"),
+            )
+          }
+
           val socksLabel = if (tunnelState.socksProxyPort > 0) tunnelState.socksProxyPort.toString() else "2080 (авто)"
           val httpLabel = if (tunnelState.httpProxyPort > 0) tunnelState.httpProxyPort.toString() else "2080 (авто)"
           Text(
@@ -405,6 +457,8 @@ fun ConnectionSettingsScreen(
                 dnsServer = dnsServer.trim().ifBlank { TunnelSettings.DEFAULT_DNS_SERVER },
                 tunStack = tunStack,
                 debugLoggingEnabled = debugLogging,
+                keepLegacyRealityFingerprint = keepLegacyRealityFp,
+                realityRecordFragment = realityRecordFragment,
               ),
             )
             onShowMessage(savedMessage)
